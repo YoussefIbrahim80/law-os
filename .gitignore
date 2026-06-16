@@ -43,3 +43,7 @@ next-env.d.ts
 # environment
 .env.local
 .env*.local
+
+# private internship context (never commit)
+CLAUDE.local.md
+SETUP-NOTES.md
