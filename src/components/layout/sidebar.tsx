@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
+import { createClient } from "@/lib/supabase/client";
 import {
   LayoutDashboard,
   Briefcase,
@@ -489,8 +490,9 @@ export function Sidebar({ open, onClose }: SidebarProps) {
     }
   }, [infoTooltip]);
 
-  const handleLogout = () => {
-    localStorage.removeItem("ecase_user");
+  const handleLogout = async () => {
+    const supabase = createClient();
+    await supabase.auth.signOut();
     window.location.href = `/${locale}/login`;
   };
 

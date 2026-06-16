@@ -6,6 +6,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { Globe, Bell, Moon, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { createClient } from "@/lib/supabase/client";
 
 interface HeaderProps {
   onMenuClick: () => void;
@@ -16,12 +17,25 @@ export function Header({ onMenuClick }: HeaderProps) {
   const router = useRouter();
   const pathname = usePathname();
   const [isDark, setIsDark] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   useEffect(() => {
+    // Theme is a UI preference, not tenant data — it stays in localStorage.
     const saved = localStorage.getItem("ecase_theme");
     const prefersDark = saved === "dark" || (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
     setIsDark(prefersDark);
     document.documentElement.classList.toggle("dark", prefersDark);
+  }, []);
+
+  useEffect(() => {
+    const supabase = createClient();
+    (async () => {
+      const { count } = await supabase
+        .from("notifications")
+        .select("id", { count: "exact", head: true })
+        .eq("is_read", false);
+      setUnreadCount(count ?? 0);
+    })();
   }, []);
 
   const toggleDarkMode = () => {
@@ -65,9 +79,11 @@ export function Header({ onMenuClick }: HeaderProps) {
       {/* Notifications */}
       <Button variant="ghost" size="icon" className="relative h-8 w-8">
         <Bell className="w-4 h-4 text-muted-foreground" />
-        <Badge className="absolute -top-0.5 -end-0.5 h-4 w-4 flex items-center justify-center p-0 text-[9px] bg-red-500 text-white">
-          3
-        </Badge>
+        {unreadCount > 0 && (
+          <Badge className="absolute -top-0.5 -end-0.5 h-4 w-4 flex items-center justify-center p-0 text-[9px] bg-red-500 text-white">
+            {unreadCount}
+          </Badge>
+        )}
       </Button>
     </header>
   );

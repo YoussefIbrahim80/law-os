@@ -7,6 +7,7 @@ import Link from "next/link";
 import { Scale, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { createClient } from "@/lib/supabase/client";
 
 const DEMO_CREDENTIALS = {
   email: "admin@ecase.ae",
@@ -28,27 +29,21 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
 
-    if (
-      (email === DEMO_CREDENTIALS.email && password === DEMO_CREDENTIALS.password) ||
-      (email && password)
-    ) {
-      localStorage.setItem(
-        "ecase_user",
-        JSON.stringify({
-          id: "demo-user-001",
-          email: email || DEMO_CREDENTIALS.email,
-          name: "Ahmed Al Mansouri",
-          role: "admin",
-          tenant_id: "demo-tenant-001",
-        })
-      );
-      await new Promise((r) => setTimeout(r, 600));
-      router.push(`/${locale}/dashboard`);
+    const supabase = createClient();
+    const { error: signInError } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    });
+
+    if (signInError) {
+      setError(signInError.message);
+      setLoading(false);
       return;
     }
 
-    setError("Please enter your email and password");
-    setLoading(false);
+    // Full navigation so the proxy re-reads the new session cookie before the
+    // protected dashboard route renders.
+    window.location.href = `/${locale}/dashboard`;
   };
 
   const handleDemoLogin = () => {

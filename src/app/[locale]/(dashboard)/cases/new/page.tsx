@@ -1,9 +1,25 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useTranslations } from "next-intl";
 import { useRouter, usePathname } from "next/navigation";
-import { ArrowLeft, ArrowRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Loader2 } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import {
+  getLookups,
+  getClients,
+  getOpponents,
+  getProfiles,
+  getBuildings,
+  getUnits,
+  localizedName,
+  type LookupOption,
+  type ClientOption,
+  type OpponentOption,
+  type ProfileOption,
+  type BuildingOption,
+  type UnitOption,
+} from "@/lib/supabase/queries";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -24,13 +40,29 @@ export default function NewCasePage() {
   const tCommon = useTranslations("common");
   const router = useRouter();
   const pathname = usePathname();
-  const locale = pathname.split("/")[1];
+  const locale = pathname.split("/")[1] || "en";
+  const isAr = locale === "ar";
+  const BackIcon = isAr ? ArrowRight : ArrowLeft;
+  const FwdIcon = isAr ? ArrowLeft : ArrowRight;
+  const supabase = createClient();
+
   const [currentStep, setCurrentStep] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [caseTypes, setCaseTypes] = useState<LookupOption[]>([]);
+  const [courts, setCourts] = useState<LookupOption[]>([]);
+  const [clients, setClients] = useState<ClientOption[]>([]);
+  const [opponents, setOpponents] = useState<OpponentOption[]>([]);
+  const [profiles, setProfiles] = useState<ProfileOption[]>([]);
+  const [buildings, setBuildings] = useState<BuildingOption[]>([]);
+  const [units, setUnits] = useState<UnitOption[]>([]);
+
   const [formData, setFormData] = useState({
     file_number: "",
     subject: "",
-    case_type: "",
-    court: "",
+    case_type_id: "",
+    court_id: "",
     filing_date: "",
     notes: "",
     client_id: "",
@@ -44,6 +76,18 @@ export default function NewCasePage() {
     financial_claim: "",
   });
 
+  useEffect(() => {
+    getLookups(supabase).then(({ caseTypes, courts }) => {
+      setCaseTypes(caseTypes);
+      setCourts(courts);
+    }).catch(() => {});
+    getClients(supabase).then(setClients).catch(() => {});
+    getOpponents(supabase).then(setOpponents).catch(() => {});
+    getProfiles(supabase).then(setProfiles).catch(() => {});
+    getBuildings(supabase).then(setBuildings).catch(() => {});
+    getUnits(supabase).then(setUnits).catch(() => {});
+  }, [supabase]);
+
   const updateField = (field: string, value: string | null) => {
     setFormData((prev) => ({ ...prev, [field]: value || "" }));
   };
@@ -52,8 +96,69 @@ export default function NewCasePage() {
   const prevStep = () => setCurrentStep((prev) => Math.max(prev - 1, 0));
 
   const handleSubmit = async () => {
+    setError(null);
+    if (!formData.file_number.trim() || !formData.subject.trim()) {
+      setError("File number and subject are required.");
+      setCurrentStep(0);
+      return;
+    }
+    setSaving(true);
+
+    // tenant_id + created_by are set by DB triggers/defaults; the client never sends them.
+    const { data: created, error: insErr } = await supabase
+      .from("cases")
+      .insert({
+        file_number: formData.file_number.trim(),
+        subject: formData.subject.trim(),
+        case_type_id: formData.case_type_id || null,
+        court_id: formData.court_id || null,
+        status: "open",
+        filing_date: formData.filing_date || null,
+        financial_claim: formData.financial_claim ? Number(formData.financial_claim) : null,
+        contract_no: formData.contract_no || null,
+        building_id: formData.building_id || null,
+        unit_id: formData.unit_id || null,
+        notes: formData.notes || null,
+      })
+      .select("id")
+      .single();
+
+    if (insErr || !created) {
+      setError(insErr?.message ?? "Failed to create case.");
+      setSaving(false);
+      return;
+    }
+
+    // Parties (many-to-many via case_parties).
+    const parties: { case_id: string; party_type: string; party_id: string }[] = [];
+    if (formData.client_id) parties.push({ case_id: created.id, party_type: "client", party_id: formData.client_id });
+    if (formData.opponent_id) parties.push({ case_id: created.id, party_type: "opponent", party_id: formData.opponent_id });
+    if (parties.length) await supabase.from("case_parties").insert(parties);
+
+    // Team assignments via case_teams.
+    const team: { case_id: string; user_id: string; role: string }[] = [];
+    if (formData.consultant_id) team.push({ case_id: created.id, user_id: formData.consultant_id, role: "consultant" });
+    if (formData.lawyer_id) team.push({ case_id: created.id, user_id: formData.lawyer_id, role: "lawyer" });
+    if (formData.secretary_id) team.push({ case_id: created.id, user_id: formData.secretary_id, role: "secretary" });
+    if (team.length) await supabase.from("case_teams").insert(team);
+
     router.push(`/${locale}/cases`);
   };
+
+  const unitsForBuilding = formData.building_id
+    ? units.filter((u) => u.building_id === formData.building_id)
+    : units;
+
+  // Base UI's <SelectValue> renders the selected value unless the root is given an
+  // items map (value -> label). Our values are ids, so build label maps.
+  const profileLabel = (p: ProfileOption) => (locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en);
+  const caseTypeItems = Object.fromEntries(caseTypes.map((c) => [c.id, localizedName(c, locale)]));
+  const courtItems = Object.fromEntries(courts.map((c) => [c.id, localizedName(c, locale)]));
+  const clientItems = Object.fromEntries(clients.map((c) => [c.id, localizedName(c, locale)]));
+  const opponentItems = Object.fromEntries(opponents.map((o) => [o.id, localizedName(o, locale)]));
+  const buildingItems = Object.fromEntries(buildings.map((b) => [b.id, `${b.name} (${b.building_no})`]));
+  const unitItems = Object.fromEntries(units.map((u) => [u.id, u.unit_no]));
+  const profileItems = Object.fromEntries(profiles.map((p) => [p.id, profileLabel(p)]));
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -64,6 +169,10 @@ export default function NewCasePage() {
         </Button>
         <h1 className="text-2xl font-bold">{t("newCase")}</h1>
       </div>
+
+      {error && (
+        <div className="bg-red-50 text-red-600 text-sm p-3 rounded-lg max-w-4xl">{error}</div>
+      )}
 
       {/* Step Indicator */}
       <div className="flex items-center justify-center gap-2">
@@ -96,7 +205,7 @@ export default function NewCasePage() {
           <CardTitle>
             {currentStep === 0 && t("caseDetails")}
             {currentStep === 1 && t("parties")}
-            {currentStep === 2 && "Property Details"}
+            {currentStep === 2 && t("propertyDetails")}
             {currentStep === 3 && t("assignedTeam")}
             {currentStep === 4 && t("financialClaim")}
           </CardTitle>
@@ -134,38 +243,36 @@ export default function NewCasePage() {
                 <div className="space-y-2">
                   <Label>{t("caseType")}</Label>
                   <Select
-                    value={formData.case_type}
-                    onValueChange={(v) => updateField("case_type", v)}
+                    items={caseTypeItems}
+                    value={formData.case_type_id}
+                    onValueChange={(v) => updateField("case_type_id", v)}
                   >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger><SelectValue placeholder={t("selectType")} /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="civil">Civil</SelectItem>
-                      <SelectItem value="commercial">Commercial</SelectItem>
-                      <SelectItem value="labor">Labor</SelectItem>
-                      <SelectItem value="real_estate">Real Estate</SelectItem>
-                      <SelectItem value="criminal">Criminal</SelectItem>
+                      {caseTypes.map((ct) => (
+                        <SelectItem key={ct.id} value={ct.id}>{localizedName(ct, locale)}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-2">
                   <Label>{t("court")}</Label>
                   <Select
-                    value={formData.court}
-                    onValueChange={(v) => updateField("court", v)}
+                    items={courtItems}
+                    value={formData.court_id}
+                    onValueChange={(v) => updateField("court_id", v)}
                   >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger><SelectValue placeholder={t("selectCourt")} /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="civil_first">Civil Court of First Instance</SelectItem>
-                      <SelectItem value="civil_appeal">Civil Court of Appeal</SelectItem>
-                      <SelectItem value="labor">Labor Court</SelectItem>
-                      <SelectItem value="commercial">Commercial Court</SelectItem>
-                      <SelectItem value="real_estate">Real Estate Court</SelectItem>
+                      {courts.map((c) => (
+                        <SelectItem key={c.id} value={c.id}>{localizedName(c, locale)}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
               </div>
               <div className="space-y-2">
-                <Label>Notes</Label>
+                <Label>{t("notes")}</Label>
                 <Textarea
                   value={formData.notes}
                   onChange={(e) => updateField("notes", e.target.value)}
@@ -181,27 +288,34 @@ export default function NewCasePage() {
               <div className="space-y-4">
                 <h3 className="font-semibold">{t("client")}</h3>
                 <Select
+                  items={clientItems}
                   value={formData.client_id}
                   onValueChange={(v) => updateField("client_id", v)}
                 >
-                  <SelectTrigger><SelectValue placeholder="Select client" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder={t("selectClient")} /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="1">Mohammed Al Rashid</SelectItem>
-                    <SelectItem value="2">Sarah Holdings LLC</SelectItem>
-                    <SelectItem value="3">Deyaar Development</SelectItem>
+                    {clients.map((c) => (
+                      <SelectItem key={c.id} value={c.id}>{localizedName(c, locale)}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-4">
                 <h3 className="font-semibold">{t("opponent")}</h3>
                 <Select
+                  items={opponentItems}
                   value={formData.opponent_id}
                   onValueChange={(v) => updateField("opponent_id", v)}
                 >
-                  <SelectTrigger><SelectValue placeholder="Select opponent" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder={t("selectOpponent")} /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="1">Ahmad Khaled</SelectItem>
-                    <SelectItem value="2">National Properties Co.</SelectItem>
+                    {opponents.length === 0 ? (
+                      <SelectItem value="none" disabled>{t("noOpponents")}</SelectItem>
+                    ) : (
+                      opponents.map((o) => (
+                        <SelectItem key={o.id} value={o.id}>{localizedName(o, locale)}</SelectItem>
+                      ))
+                    )}
                   </SelectContent>
                 </Select>
               </div>
@@ -214,26 +328,38 @@ export default function NewCasePage() {
               <div className="space-y-2">
                 <Label>{t("buildingNo")}</Label>
                 <Select
+                  items={buildingItems}
                   value={formData.building_id}
-                  onValueChange={(v) => updateField("building_id", v)}
+                  onValueChange={(v) => setFormData((p) => ({ ...p, building_id: v || "", unit_id: "" }))}
                 >
-                  <SelectTrigger><SelectValue placeholder="Select building" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder={t("selectBuilding")} /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="1">Building A - Al Barsha</SelectItem>
-                    <SelectItem value="2">Tower B - Marina</SelectItem>
+                    {buildings.length === 0 ? (
+                      <SelectItem value="none" disabled>{t("noBuildings")}</SelectItem>
+                    ) : (
+                      buildings.map((b) => (
+                        <SelectItem key={b.id} value={b.id}>{b.name} ({b.building_no})</SelectItem>
+                      ))
+                    )}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
                 <Label>{t("unitNo")}</Label>
                 <Select
+                  items={unitItems}
                   value={formData.unit_id}
                   onValueChange={(v) => updateField("unit_id", v)}
                 >
-                  <SelectTrigger><SelectValue placeholder="Select unit" /></SelectTrigger>
+                  <SelectTrigger><SelectValue placeholder={t("selectUnit")} /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="1">Unit 101</SelectItem>
-                    <SelectItem value="2">Unit 202</SelectItem>
+                    {unitsForBuilding.length === 0 ? (
+                      <SelectItem value="none" disabled>{t("noUnits")}</SelectItem>
+                    ) : (
+                      unitsForBuilding.map((u) => (
+                        <SelectItem key={u.id} value={u.id}>{u.unit_no}</SelectItem>
+                      ))
+                    )}
                   </SelectContent>
                 </Select>
               </div>
@@ -250,43 +376,29 @@ export default function NewCasePage() {
           {/* Step 3: Team */}
           {currentStep === 3 && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>{t("consultant")}</Label>
-                <Select
-                  value={formData.consultant_id}
-                  onValueChange={(v) => updateField("consultant_id", v)}
-                >
-                  <SelectTrigger><SelectValue placeholder="Select consultant" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="1">Dr. Ahmad Legal</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>{t("lawyer")}</Label>
-                <Select
-                  value={formData.lawyer_id}
-                  onValueChange={(v) => updateField("lawyer_id", v)}
-                >
-                  <SelectTrigger><SelectValue placeholder="Select lawyer" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="1">Fatima Al Hashimi</SelectItem>
-                    <SelectItem value="2">Omar Al Suwaidi</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>{t("secretary")}</Label>
-                <Select
-                  value={formData.secretary_id}
-                  onValueChange={(v) => updateField("secretary_id", v)}
-                >
-                  <SelectTrigger><SelectValue placeholder="Select secretary" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="1">Noor Admin</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+              {(["consultant_id", "lawyer_id", "secretary_id"] as const).map((field, i) => (
+                <div key={field} className="space-y-2">
+                  <Label>{t(["consultant", "lawyer", "secretary"][i])}</Label>
+                  <Select
+                    items={profileItems}
+                    value={formData[field]}
+                    onValueChange={(v) => updateField(field, v)}
+                  >
+                    <SelectTrigger><SelectValue placeholder={t("selectMember")} /></SelectTrigger>
+                    <SelectContent>
+                      {profiles.length === 0 ? (
+                        <SelectItem value="none" disabled>{t("noMembers")}</SelectItem>
+                      ) : (
+                        profiles.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en}
+                          </SelectItem>
+                        ))
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ))}
             </div>
           )}
 
@@ -305,24 +417,26 @@ export default function NewCasePage() {
             </div>
           )}
 
-          {/* Navigation Buttons */}
+          {/* Navigation Buttons. In RTL the directional arrows flip: "back" points
+              right (BackIcon) and "next" points left (FwdIcon). Button positions
+              already mirror via flex + dir="rtl". */}
           <div className="flex items-center justify-between pt-4 border-t">
             <Button
               variant="outline"
               onClick={prevStep}
               disabled={currentStep === 0}
             >
-              <ArrowLeft className="w-4 h-4 me-2" />
+              <BackIcon className="w-4 h-4 me-2" />
               {tCommon("previous")}
             </Button>
             {currentStep < steps.length - 1 ? (
               <Button onClick={nextStep} className="bg-[#000000] hover:bg-[#111111]">
                 {tCommon("next")}
-                <ArrowRight className="w-4 h-4 ms-2" />
+                <FwdIcon className="w-4 h-4 ms-2" />
               </Button>
             ) : (
-              <Button onClick={handleSubmit} className="bg-green-600 hover:bg-green-700">
-                <Check className="w-4 h-4 me-2" />
+              <Button onClick={handleSubmit} disabled={saving} className="bg-green-600 hover:bg-green-700">
+                {saving ? <Loader2 className="w-4 h-4 me-2 animate-spin" /> : <Check className="w-4 h-4 me-2" />}
                 {tCommon("save")}
               </Button>
             )}
