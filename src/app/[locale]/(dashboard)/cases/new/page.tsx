@@ -77,16 +77,17 @@ export default function NewCasePage() {
   });
 
   useEffect(() => {
+    const onLoadError = () => setError(tCommon("loadError"));
     getLookups(supabase).then(({ caseTypes, courts }) => {
       setCaseTypes(caseTypes);
       setCourts(courts);
-    }).catch(() => {});
-    getClients(supabase).then(setClients).catch(() => {});
-    getOpponents(supabase).then(setOpponents).catch(() => {});
-    getProfiles(supabase).then(setProfiles).catch(() => {});
-    getBuildings(supabase).then(setBuildings).catch(() => {});
-    getUnits(supabase).then(setUnits).catch(() => {});
-  }, [supabase]);
+    }).catch(onLoadError);
+    getClients(supabase).then(setClients).catch(onLoadError);
+    getOpponents(supabase).then(setOpponents).catch(onLoadError);
+    getProfiles(supabase).then(setProfiles).catch(onLoadError);
+    getBuildings(supabase).then(setBuildings).catch(onLoadError);
+    getUnits(supabase).then(setUnits).catch(onLoadError);
+  }, [supabase, tCommon]);
 
   const updateField = (field: string, value: string | null) => {
     setFormData((prev) => ({ ...prev, [field]: value || "" }));
@@ -118,7 +119,6 @@ export default function NewCasePage() {
         contract_no: formData.contract_no || null,
         building_id: formData.building_id || null,
         unit_id: formData.unit_id || null,
-        notes: formData.notes || null,
       })
       .select("id")
       .single();
@@ -129,18 +129,44 @@ export default function NewCasePage() {
       return;
     }
 
+    // Notes live in the separate case_notes table, not on the cases row.
+    if (formData.notes.trim()) {
+      const { error: noteErr } = await supabase
+        .from("case_notes")
+        .insert({ case_id: created.id, text: formData.notes.trim() });
+      if (noteErr) {
+        setError(noteErr.message);
+        setSaving(false);
+        return;
+      }
+    }
+
     // Parties (many-to-many via case_parties).
     const parties: { case_id: string; party_type: string; party_id: string }[] = [];
     if (formData.client_id) parties.push({ case_id: created.id, party_type: "client", party_id: formData.client_id });
     if (formData.opponent_id) parties.push({ case_id: created.id, party_type: "opponent", party_id: formData.opponent_id });
-    if (parties.length) await supabase.from("case_parties").insert(parties);
+    if (parties.length) {
+      const { error: partiesErr } = await supabase.from("case_parties").insert(parties);
+      if (partiesErr) {
+        setError(partiesErr.message);
+        setSaving(false);
+        return;
+      }
+    }
 
     // Team assignments via case_teams.
     const team: { case_id: string; user_id: string; role: string }[] = [];
     if (formData.consultant_id) team.push({ case_id: created.id, user_id: formData.consultant_id, role: "consultant" });
     if (formData.lawyer_id) team.push({ case_id: created.id, user_id: formData.lawyer_id, role: "lawyer" });
     if (formData.secretary_id) team.push({ case_id: created.id, user_id: formData.secretary_id, role: "secretary" });
-    if (team.length) await supabase.from("case_teams").insert(team);
+    if (team.length) {
+      const { error: teamErr } = await supabase.from("case_teams").insert(team);
+      if (teamErr) {
+        setError(teamErr.message);
+        setSaving(false);
+        return;
+      }
+    }
 
     router.push(`/${locale}/cases`);
   };
@@ -164,7 +190,7 @@ export default function NewCasePage() {
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" onClick={() => router.back()}>
-          <ArrowLeft className="w-4 h-4 me-2" />
+          <BackIcon className="w-4 h-4 me-2" />
           {tCommon("back")}
         </Button>
         <h1 className="text-2xl font-bold">{t("newCase")}</h1>

@@ -172,18 +172,20 @@ export default function FinancialsPage() {
       setViewNotes([]);
       return;
     }
+    let active = true;
     supabase
       .from("payments")
       .select("id, amount, payment_date, payment_method")
       .eq("invoice_id", viewInvoice.id)
       .order("payment_date", { ascending: true })
-      .then(({ data }) => setViewPayments((data ?? []).map((p) => ({ ...p, amount: Number(p.amount) }))));
+      .then(({ data }) => { if (active) setViewPayments((data ?? []).map((p) => ({ ...p, amount: Number(p.amount) }))); });
     supabase
       .from("case_notes")
       .select("id, text, created_at")
       .eq("invoice_id", viewInvoice.id)
       .order("created_at", { ascending: true })
-      .then(({ data }) => setViewNotes(data ?? []));
+      .then(({ data }) => { if (active) setViewNotes(data ?? []); });
+    return () => { active = false; };
   }, [viewInvoice, supabase]);
 
   const totalBilled = invoices.reduce((sum, inv) => sum + inv.amount, 0);
@@ -196,8 +198,15 @@ export default function FinancialsPage() {
       return;
     }
     setSaving(true);
+    const year = new Date().getFullYear();
+    const prefix = `INV-${year}-`;
+    const maxSeq = invoices.reduce((max, inv) => {
+      if (!inv.invoice_number.startsWith(prefix)) return max;
+      const seq = parseInt(inv.invoice_number.slice(prefix.length), 10);
+      return Number.isNaN(seq) ? max : Math.max(max, seq);
+    }, 0);
     const { error: insErr } = await supabase.from("invoices").insert({
-      invoice_number: newInvoice.invoice_number || `INV-${new Date().getFullYear()}-${String(invoices.length + 1).padStart(3, "0")}`,
+      invoice_number: newInvoice.invoice_number || `${prefix}${String(maxSeq + 1).padStart(3, "0")}`,
       case_id: newInvoice.case_id,
       amount: parseFloat(newInvoice.amount) || 0,
       status: "draft",
@@ -205,7 +214,8 @@ export default function FinancialsPage() {
     });
     setSaving(false);
     if (insErr) {
-      setError(insErr.message);
+      const isDuplicate = insErr.code === "23505" || insErr.message.toLowerCase().includes("duplicate");
+      setError(isDuplicate ? t("duplicateInvoiceNumber") : insErr.message);
       return;
     }
     setNewInvoice({ invoice_number: "", case_id: "", amount: "", due_date: "" });
@@ -216,6 +226,10 @@ export default function FinancialsPage() {
   const handleRecordPayment = async () => {
     const inv = invoices.find((i) => i.id === paymentInvoiceId);
     if (!inv) return;
+    if (!paymentDate) {
+      setError(t("paymentDateRequired"));
+      return;
+    }
     const amt = parseFloat(paymentAmount) || 0;
     setSaving(true);
     const { error: payErr } = await supabase.from("payments").insert({
@@ -252,6 +266,9 @@ export default function FinancialsPage() {
         amount: editInvoice.amount,
         status: editInvoice.status,
         due_date: editInvoice.due_date || null,
+        paid_date: editInvoice.status === "paid"
+          ? (editInvoice.paid_date || new Date().toISOString().slice(0, 10))
+          : null,
       })
       .eq("id", editInvoice.id);
     setSaving(false);
@@ -292,7 +309,7 @@ export default function FinancialsPage() {
   const invoiceItems = Object.fromEntries(
     invoices.filter((i) => i.status !== "paid").map((i) => [i.id, `${i.invoice_number} - AED ${i.amount.toLocaleString()}`])
   );
-  const invoiceStatusItems = Object.fromEntries(["draft", "sent", "paid", "overdue"].map((s) => [s, statusLabel(s)]));
+  const invoiceStatusItems = Object.fromEntries(["draft", "pending", "sent", "paid", "overdue"].map((s) => [s, statusLabel(s)]));
   // Payment-method values stay English (stored in DB); only the displayed label is localized.
   const paymentMethodItems: Record<string, string> = {
     "Bank Transfer": t("bankTransfer"),
@@ -511,13 +528,14 @@ export default function FinancialsPage() {
                 </Select>
               </div>
               <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2"><Label>{t("amount")} (AED)</Label><Input type="number" value={editInvoice.amount} onChange={(e) => setEditInvoice({ ...editInvoice, amount: parseInt(e.target.value) || 0 })} /></div>
+                <div className="space-y-2"><Label>{t("amount")} (AED)</Label><Input type="number" value={editInvoice.amount} onChange={(e) => setEditInvoice({ ...editInvoice, amount: parseFloat(e.target.value) || 0 })} /></div>
                 <div className="space-y-2">
                   <Label>{tCommon("status")}</Label>
                   <Select items={invoiceStatusItems} value={editInvoice.status} onValueChange={(v) => setEditInvoice({ ...editInvoice, status: v ?? "" })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="draft">{tStatus("draft")}</SelectItem>
+                      <SelectItem value="pending">{statusLabel("pending")}</SelectItem>
                       <SelectItem value="sent">{tStatus("sent")}</SelectItem>
                       <SelectItem value="paid">{tStatus("paid")}</SelectItem>
                       <SelectItem value="overdue">{tStatus("overdue")}</SelectItem>

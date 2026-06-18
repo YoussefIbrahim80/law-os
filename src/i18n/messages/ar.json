@@ -2,6 +2,7 @@
   "common": {
     "appName": "إي-كيس",
     "loading": "جاري التحميل...",
+    "loadError": "تعذر تحميل بيانات النموذج",
     "retry": "إعادة المحاولة",
     "exportCsv": "تصدير CSV",
     "save": "حفظ",
@@ -119,7 +120,11 @@
     "noCases": "لا توجد قضايا بعد. أنشئ قضيتك الأولى.",
     "deleteCase": "حذف القضية",
     "deleteConfirm": "هل أنت متأكد من حذف القضية {fileNumber}؟ لا يمكن التراجع عن هذا الإجراء.",
+    "deleteCascadeWarning": "تحذير: حذف هذه القضية سيؤدي أيضًا إلى حذف فواتيرها ومدفوعاتها والسجلات المرتبطة بها نهائيًا.",
     "notes": "ملاحظات",
+    "noNotesYet": "لا توجد ملاحظات بعد.",
+    "addNotePlaceholder": "أضف ملاحظة...",
+    "addNote": "إضافة ملاحظة",
     "propertyDetails": "تفاصيل العقار",
     "selectType": "اختر النوع",
     "selectCourt": "اختر المحكمة",
@@ -273,6 +278,8 @@
     "outstanding": "المستحق",
     "newInvoice": "فاتورة جديدة",
     "recordPayment": "تسجيل دفعة",
+    "duplicateInvoiceNumber": "يوجد بالفعل فاتورة بهذا الرقم. الرجاء استخدام رقم فاتورة مختلف.",
+    "paymentDateRequired": "الرجاء تحديد تاريخ الدفع.",
     "invoiceNumber": "رقم الفاتورة",
     "amount": "المبلغ",
     "dueDate": "تاريخ الاستحقاق",
@@ -305,7 +312,8 @@
       "draft": "مسودة",
       "sent": "مُرسلة",
       "paid": "مدفوعة",
-      "overdue": "متأخرة"
+      "overdue": "متأخرة",
+      "pending": "قيد الانتظار"
     }
   },
   "buildings": {

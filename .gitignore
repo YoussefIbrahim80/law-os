@@ -47,3 +47,6 @@ next-env.d.ts
 # private internship context (never commit)
 CLAUDE.local.md
 SETUP-NOTES.md
+
+# local Claude Code state (worktrees, local settings)
+.claude/

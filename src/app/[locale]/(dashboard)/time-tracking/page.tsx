@@ -88,7 +88,16 @@ export default function TimeTrackingPage() {
   const [timerSeconds, setTimerSeconds] = useState(0);
   const [timerCase, setTimerCase] = useState("");
   const [timerDesc, setTimerDesc] = useState("");
+  const [timerRate, setTimerRate] = useState("500");
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Parse a user-entered rate string: empty -> default 500, otherwise parseFloat
+  // so a deliberate 0 and fractional rates are kept; fall back to 500 only on NaN.
+  const parseRate = (v: string) => {
+    if (v.trim() === "") return 500;
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? 500 : n;
+  };
 
   const [newEntry, setNewEntry] = useState({
     date: new Date().toISOString().split("T")[0],
@@ -179,7 +188,7 @@ export default function TimeTrackingPage() {
         case_id: timerCase || null,
         description: timerDesc || "Timer session",
         duration: hours,
-        rate: 500,
+        rate: parseRate(timerRate),
         billable: true,
         lawyer: currentLawyer || null,
       });
@@ -200,7 +209,7 @@ export default function TimeTrackingPage() {
       case_id: newEntry.case_id || null,
       description: newEntry.description,
       duration: parseFloat(newEntry.duration) || 0,
-      rate: parseInt(newEntry.rate) || 500,
+      rate: parseRate(newEntry.rate),
       billable: newEntry.billable,
       lawyer: currentLawyer || null,
     });
@@ -243,7 +252,7 @@ export default function TimeTrackingPage() {
     const buckets = [0, 0, 0, 0, 0, 0, 0];
     filteredEntries.forEach((e) => {
       if (!e.entry_date) return;
-      const day = new Date(e.entry_date).getDay(); // 0=Sun..6=Sat
+      const day = new Date(e.entry_date + "T00:00:00").getDay(); // 0=Sun..6=Sat (parse as local)
       const idx = day === 0 ? 6 : day - 1; // Mon=0..Sun=6
       buckets[idx] += e.duration;
     });
@@ -297,6 +306,7 @@ export default function TimeTrackingPage() {
                 <SelectTrigger className="w-44"><SelectValue placeholder={t("casePlaceholder")} /></SelectTrigger>
                 <SelectContent>{cases.map((c) => <SelectItem key={c.id} value={c.id}>{c.file_number}</SelectItem>)}</SelectContent>
               </Select>
+              <Input type="number" aria-label={t("hourlyRate")} placeholder={t("hourlyRate")} value={timerRate} onChange={(e) => setTimerRate(e.target.value)} className="w-28" />
             </div>
             {timerRunning && (
               <Badge className="bg-green-100 text-green-700 border-0">

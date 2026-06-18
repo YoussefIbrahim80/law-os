@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations, useLocale } from "next-intl";
 import Link from "next/link";
 import { Scale, Mail, Loader2, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { createClient } from "@/lib/supabase/client";
 
 export default function ForgotPasswordPage() {
   const t = useTranslations("auth");
+  const locale = useLocale();
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(false);
   const [sent, setSent] = useState(false);
@@ -52,7 +53,7 @@ export default function ForgotPasswordPage() {
             <Mail className="w-12 h-12 text-[#333333] mx-auto mb-4" />
             <p className="text-gray-600">{t("checkEmail")}</p>
             <Link
-              href="/login"
+              href={`/${locale}/login`}
               className="inline-flex items-center gap-2 mt-4 text-[#333333] hover:underline"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -94,7 +95,7 @@ export default function ForgotPasswordPage() {
 
             <p className="text-center text-sm">
               <Link
-                href="/login"
+                href={`/${locale}/login`}
                 className="inline-flex items-center gap-1 text-[#333333] hover:underline"
               >
                 <ArrowLeft className="w-3 h-3" />

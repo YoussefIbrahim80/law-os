@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations, useLocale } from "next-intl";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Scale, Mail, Lock, User, Building2, Loader2 } from "lucide-react";
@@ -13,6 +13,7 @@ import { createClient } from "@/lib/supabase/client";
 
 export default function RegisterPage() {
   const t = useTranslations("auth");
+  const locale = useLocale();
   const router = useRouter();
   const [formData, setFormData] = useState({
     fullName: "",
@@ -54,7 +55,7 @@ export default function RegisterPage() {
       return;
     }
 
-    router.push("/login");
+    router.push(`/${locale}/login`);
   };
 
   return (
@@ -171,7 +172,7 @@ export default function RegisterPage() {
           <p className="text-center text-sm text-gray-600 mt-4">
             {t("hasAccount")}{" "}
             <Link
-              href="/login"
+              href={`/${locale}/login`}
               className="text-[#333333] font-medium hover:underline"
             >
               {t("login")}

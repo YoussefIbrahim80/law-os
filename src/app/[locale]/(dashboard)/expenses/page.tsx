@@ -165,7 +165,7 @@ export default function ExpensesPage() {
 
   const totalThisMonth = filtered.reduce((s, e) => s + e.amount, 0);
   const reimbursablePending = filtered.filter((e) => e.reimbursable && !e.reimbursed).reduce((s, e) => s + e.amount, 0);
-  const uniqueCases = new Set(filtered.map((e) => e.case_id));
+  const uniqueCases = new Set(filtered.map((e) => e.case_id).filter(Boolean));
   const avgPerCase = uniqueCases.size > 0 ? Math.round(totalThisMonth / uniqueCases.size) : 0;
 
   const categoryTotals = filtered.reduce<Record<string, number>>((acc, e) => {
@@ -175,7 +175,20 @@ export default function ExpensesPage() {
   const topCategory = Object.entries(categoryTotals).sort((a, b) => b[1] - a[1])[0];
   const totalForChart = Object.values(categoryTotals).reduce((a, b) => a + b, 0);
 
-  const profileNames = profiles.map((p) => (locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en));
+  // The paid_by column is free text. A name saved in Arabic on /ar and English on
+  // /en would otherwise split the same person (the seed stores Arabic names).
+  // Canonicalize any stored Arabic name back to the profile's English name, then
+  // localize only for display.
+  const arToEn = new Map(profiles.filter((p) => p.full_name_ar).map((p) => [p.full_name_ar as string, p.full_name_en]));
+  const enToLocalized = new Map(profiles.map((p) => [p.full_name_en, locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en]));
+  const canonicalPaidBy = (v: string) => arToEn.get(v) ?? v;
+  const paidByLabel = (v: string) => {
+    const en = canonicalPaidBy(v);
+    return enToLocalized.get(en) ?? en;
+  };
+  // Options use the canonical English name as VALUE so newExpense.paid_by stores
+  // the canonical name, while the label is localized.
+  const paidByOptions = profiles.map((p) => ({ value: p.full_name_en, label: locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en }));
 
   // Categories are stored in English in the DB; map the stored value to a localized label.
   const catMap: Record<string, string> = {
@@ -235,7 +248,7 @@ export default function ExpensesPage() {
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">{t("title")}</h1>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={expenses.length === 0} onClick={() => exportToCSV(expenses.map((e) => ({ description: e.description, category: e.category, amount: e.amount, case: e.caseFile, date: e.expense_date ?? "", paid_by: e.paid_by, reimbursable: e.reimbursable ? "Yes" : "No", reimbursed: e.reimbursed ? "Yes" : "No" })), "expenses")}>
+          <Button variant="outline" size="sm" disabled={expenses.length === 0} onClick={() => exportToCSV(expenses.map((e) => ({ description: e.description, category: e.category, amount: e.amount, case: e.caseFile, date: e.expense_date ?? "", paid_by: e.paid_by ? paidByLabel(e.paid_by) : "", reimbursable: e.reimbursable ? "Yes" : "No", reimbursed: e.reimbursed ? "Yes" : "No" })), "expenses")}>
             <Download className="w-4 h-4 me-2" /> {t("exportReport")}
           </Button>
           <Button className="bg-[#000000] hover:bg-[#111111]" onClick={() => setAddOpen(true)}>
@@ -323,7 +336,7 @@ export default function ExpensesPage() {
                       <td className="p-3 text-end font-medium">{e.amount.toLocaleString()} AED</td>
                       <td className="p-3 text-xs text-muted-foreground">{e.caseFile || "—"}</td>
                       <td className="p-3 text-xs">{e.expense_date || "—"}</td>
-                      <td className="p-3 text-xs">{e.paid_by || "—"}</td>
+                      <td className="p-3 text-xs">{e.paid_by ? paidByLabel(e.paid_by) : "—"}</td>
                       <td className="p-3">
                         {e.reimbursable ? (
                           e.reimbursed ? <Badge className="bg-green-100 text-green-800 text-xs">{t("reimbursed")}</Badge> : <Badge className="bg-yellow-100 text-yellow-800 text-xs">{t("pending")}</Badge>
@@ -420,12 +433,12 @@ export default function ExpensesPage() {
             </div>
             <div className="space-y-2">
               <Label>{t("paidBy")}</Label>
-              <Select value={newExpense.paid_by} onValueChange={(v) => setNewExpense({ ...newExpense, paid_by: v ?? "" })}>
+              <Select items={Object.fromEntries(paidByOptions.map((o) => [o.value, o.label]))} value={newExpense.paid_by} onValueChange={(v) => setNewExpense({ ...newExpense, paid_by: v ?? "" })}>
                 <SelectTrigger><SelectValue placeholder={t("selectPerson")} /></SelectTrigger>
                 <SelectContent>
-                  {profileNames.length === 0 ? (
+                  {paidByOptions.length === 0 ? (
                     <SelectItem value="none" disabled>{t("noMembers")}</SelectItem>
-                  ) : profileNames.map((l) => (<SelectItem key={l} value={l}>{l}</SelectItem>))}
+                  ) : paidByOptions.map((o) => (<SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>))}
                 </SelectContent>
               </Select>
             </div>

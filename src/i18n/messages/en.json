@@ -2,6 +2,7 @@
   "common": {
     "appName": "E-CASE",
     "loading": "Loading...",
+    "loadError": "Failed to load form data",
     "retry": "Retry",
     "exportCsv": "Export CSV",
     "save": "Save",
@@ -119,7 +120,11 @@
     "noCases": "No cases yet. Create your first case.",
     "deleteCase": "Delete Case",
     "deleteConfirm": "Are you sure you want to delete case {fileNumber}? This action cannot be undone.",
+    "deleteCascadeWarning": "Warning: deleting this case will also permanently delete its invoices, payments, and related records.",
     "notes": "Notes",
+    "noNotesYet": "No notes yet.",
+    "addNotePlaceholder": "Add a note...",
+    "addNote": "Add Note",
     "propertyDetails": "Property Details",
     "selectType": "Select type",
     "selectCourt": "Select court",
@@ -273,6 +278,8 @@
     "outstanding": "Outstanding",
     "newInvoice": "New Invoice",
     "recordPayment": "Record Payment",
+    "duplicateInvoiceNumber": "An invoice with this number already exists. Please use a different invoice number.",
+    "paymentDateRequired": "Please select a payment date.",
     "invoiceNumber": "Invoice #",
     "amount": "Amount",
     "dueDate": "Due Date",
@@ -305,7 +312,8 @@
       "draft": "Draft",
       "sent": "Sent",
       "paid": "Paid",
-      "overdue": "Overdue"
+      "overdue": "Overdue",
+      "pending": "Pending"
     }
   },
   "buildings": {

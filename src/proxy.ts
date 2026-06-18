@@ -62,12 +62,23 @@ export async function proxy(request: NextRequest) {
   if (!user && isProtected) {
     const locale = localeFromPath(pathname);
     const loginUrl = new URL(`/${locale}/login`, request.url);
-    return NextResponse.redirect(loginUrl);
+    const redirectResponse = NextResponse.redirect(loginUrl);
+    // The redirect is a brand-new response, so copy every cookie that
+    // intlMiddleware + the Supabase session refresh wrote onto `response`
+    // (NEXT_LOCALE + any auth-cookie rotation/clear) so they aren't lost.
+    response.cookies.getAll().forEach((cookie) => {
+      redirectResponse.cookies.set(cookie);
+    });
+    return redirectResponse;
   }
 
   return response;
 }
 
 export const config = {
-  matcher: ["/", "/(en|ar)/:path*"],
+  // next-intl recommended matcher: run on every path EXCEPT api routes, Next.js
+  // internals (_next, _vercel) and static files (anything containing a dot). This
+  // ensures locale-less page routes (e.g. /login) reach the proxy so next-intl can
+  // redirect them to the localized route instead of 404ing.
+  matcher: "/((?!api|trpc|_next|_vercel|.*\\..*).*)",
 };

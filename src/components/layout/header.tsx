@@ -30,10 +30,18 @@ export function Header({ onMenuClick }: HeaderProps) {
   useEffect(() => {
     const supabase = createClient();
     (async () => {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user) {
+        setUnreadCount(0);
+        return;
+      }
       const { count } = await supabase
         .from("notifications")
         .select("id", { count: "exact", head: true })
-        .eq("is_read", false);
+        .eq("is_read", false)
+        .eq("user_id", user.id);
       setUnreadCount(count ?? 0);
     })();
   }, []);

@@ -213,6 +213,15 @@ export default function ClientsPage() {
   };
 
   const handleDelete = async (id: string) => {
+    const { error: partyErr } = await supabase
+      .from("case_parties")
+      .delete()
+      .eq("party_type", "client")
+      .eq("party_id", id);
+    if (partyErr) {
+      setError(partyErr.message);
+      return;
+    }
     const { error: delErr } = await supabase.from("clients").delete().eq("id", id);
     if (delErr) setError(delErr.message);
     else setClients((prev) => prev.filter((c) => c.id !== id));

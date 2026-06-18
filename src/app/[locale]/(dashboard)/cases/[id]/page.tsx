@@ -204,9 +204,29 @@ export default function CaseDetailPage() {
       setSaving(false);
       return;
     }
-    if (editForm.clientId && editForm.clientId !== caseData?.clientId) {
-      await supabase.from("case_parties").delete().eq("case_id", editForm.id).eq("party_type", "client");
-      await supabase.from("case_parties").insert({ case_id: editForm.id, party_type: "client", party_id: editForm.clientId });
+    // Update the client link via case_parties when it changed (including being cleared):
+    // always remove the existing client party, then re-insert only if a client is selected.
+    if ((editForm.clientId || null) !== (caseData?.clientId || null)) {
+      const { error: delErr } = await supabase
+        .from("case_parties")
+        .delete()
+        .eq("case_id", editForm.id)
+        .eq("party_type", "client");
+      if (delErr) {
+        setError(delErr.message);
+        setSaving(false);
+        return;
+      }
+      if (editForm.clientId) {
+        const { error: insErr } = await supabase
+          .from("case_parties")
+          .insert({ case_id: editForm.id, party_type: "client", party_id: editForm.clientId });
+        if (insErr) {
+          setError(insErr.message);
+          setSaving(false);
+          return;
+        }
+      }
     }
     setSaving(false);
     setEditing(false);
@@ -396,7 +416,7 @@ export default function CaseDetailPage() {
                   <Select items={statusItems} value={editForm.status} onValueChange={(v) => setEditForm({ ...editForm, status: v ?? "" })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {statusOptions.map((s) => <SelectItem key={s} value={s}>{s.replace(/_/g, " ")}</SelectItem>)}
+                      {statusOptions.map((s) => <SelectItem key={s} value={s}>{statusLabel(s)}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </div>

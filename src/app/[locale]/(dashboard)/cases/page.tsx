@@ -214,17 +214,30 @@ export default function CasesPage() {
     }
 
     // Update the client link via case_parties (replace any existing client party).
+    const { error: partyDelErr } = await supabase
+      .from("case_parties")
+      .delete()
+      .eq("case_id", editCase.id)
+      .eq("party_type", "client");
+
+    if (partyDelErr) {
+      setError(partyDelErr.message);
+      setSaving(false);
+      return;
+    }
+
     if (editCase.clientId) {
-      await supabase
-        .from("case_parties")
-        .delete()
-        .eq("case_id", editCase.id)
-        .eq("party_type", "client");
-      await supabase.from("case_parties").insert({
+      const { error: partyInsErr } = await supabase.from("case_parties").insert({
         case_id: editCase.id,
         party_type: "client",
         party_id: editCase.clientId,
       });
+
+      if (partyInsErr) {
+        setError(partyInsErr.message);
+        setSaving(false);
+        return;
+      }
     }
 
     setSaving(false);
@@ -374,52 +387,52 @@ export default function CasesPage() {
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              Case Details — {viewCase?.file_number}
+              {t("caseDetails")} — {viewCase?.file_number}
             </DialogTitle>
           </DialogHeader>
           {viewCase && (
             <div className="space-y-5">
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <p className="text-xs text-gray-500 uppercase tracking-wide">Subject</p>
+                  <p className="text-xs text-gray-500 uppercase tracking-wide">{t("subject")}</p>
                   <p className="font-medium mt-0.5">{viewCase.subject}</p>
                 </div>
                 <div>
-                  <p className="text-xs text-gray-500 uppercase tracking-wide">Client</p>
+                  <p className="text-xs text-gray-500 uppercase tracking-wide">{t("client")}</p>
                   <p className="font-medium mt-0.5">{viewCase.clientName || "—"}</p>
                 </div>
               </div>
               <div className="grid grid-cols-3 gap-4">
                 <div>
-                  <p className="text-xs text-gray-500 uppercase tracking-wide">Type</p>
+                  <p className="text-xs text-gray-500 uppercase tracking-wide">{t("caseType")}</p>
                   <p className="font-medium mt-0.5">{viewCase.caseTypeName || "—"}</p>
                 </div>
                 <div>
-                  <p className="text-xs text-gray-500 uppercase tracking-wide">Court</p>
+                  <p className="text-xs text-gray-500 uppercase tracking-wide">{t("court")}</p>
                   <p className="font-medium mt-0.5">{viewCase.courtName || "—"}</p>
                 </div>
                 <div>
-                  <p className="text-xs text-gray-500 uppercase tracking-wide">Status</p>
+                  <p className="text-xs text-gray-500 uppercase tracking-wide">{t("caseStatus")}</p>
                   <Badge className={`mt-0.5 ${statusColors[viewCase.status] || "bg-gray-100"}`}>
                     {statusLabel(viewCase.status)}
                   </Badge>
                 </div>
               </div>
               <div>
-                <p className="text-xs text-gray-500 uppercase tracking-wide">Filing Date</p>
+                <p className="text-xs text-gray-500 uppercase tracking-wide">{t("filingDate")}</p>
                 <p className="font-medium mt-0.5">{viewCase.filing_date || "—"}</p>
               </div>
 
               <div className="border-t pt-4">
                 <div className="flex items-center gap-2 mb-3">
                   <MessageSquare className="w-4 h-4" />
-                  <h3 className="font-semibold text-sm">Notes ({viewNotes.length})</h3>
+                  <h3 className="font-semibold text-sm">{t("notes")} ({viewNotes.length})</h3>
                 </div>
 
                 {notesLoading ? (
                   <p className="text-sm text-gray-400 italic">{tCommon("loading")}</p>
                 ) : viewNotes.length === 0 ? (
-                  <p className="text-sm text-gray-400 italic">No notes yet.</p>
+                  <p className="text-sm text-gray-400 italic">{t("noNotesYet")}</p>
                 ) : (
                   <div className="space-y-2 mb-4 max-h-48 overflow-y-auto">
                     {viewNotes.map((note) => (
@@ -435,7 +448,7 @@ export default function CasesPage() {
 
                 <div className="flex gap-2">
                   <Input
-                    placeholder="Add a note..."
+                    placeholder={t("addNotePlaceholder")}
                     value={newNoteText}
                     onChange={(e) => setNewNoteText(e.target.value)}
                     onKeyDown={(e) => { if (e.key === "Enter") handleAddNote(viewCase.id); }}
@@ -445,7 +458,7 @@ export default function CasesPage() {
                     disabled={saving}
                     onClick={() => handleAddNote(viewCase.id)}
                   >
-                    Add Note
+                    {t("addNote")}
                   </Button>
                 </div>
               </div>
@@ -499,7 +512,7 @@ export default function CasesPage() {
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {statusOptions.map((s) => (
-                        <SelectItem key={s} value={s}>{s.replace(/_/g, " ")}</SelectItem>
+                        <SelectItem key={s} value={s}>{statusLabel(s)}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
@@ -539,6 +552,9 @@ export default function CasesPage() {
           <DialogHeader><DialogTitle>{t("deleteCase")}</DialogTitle></DialogHeader>
           <p className="text-sm text-gray-600">
             {t("deleteConfirm", { fileNumber: deleteCase?.file_number ?? "" })}
+          </p>
+          <p className="text-sm text-red-600 mt-2">
+            {t("deleteCascadeWarning")}
           </p>
           <DialogFooter className="gap-3 sm:gap-3 mt-4">
             <Button variant="destructive" className="flex-1" onClick={() => deleteCase && handleDelete(deleteCase.id)}>
