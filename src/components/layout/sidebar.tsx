@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
+import { createClient } from "@/lib/supabase/client";
 import {
   LayoutDashboard,
   Briefcase,
@@ -467,6 +468,7 @@ export function Sidebar({ open, onClose }: SidebarProps) {
   const [expandedAiGroups, setExpandedAiGroups] = useState<Record<string, boolean>>({});
   const [infoTooltip, setInfoTooltip] = useState<string | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ top: number } | null>(null);
+  const [profile, setProfile] = useState<{ full_name_en: string; full_name_ar: string | null; role: string } | null>(null);
   const sidebarRef = useRef<HTMLElement>(null);
 
   const toggleSection = (id: string) => {
@@ -489,8 +491,23 @@ export function Sidebar({ open, onClose }: SidebarProps) {
     }
   }, [infoTooltip]);
 
-  const handleLogout = () => {
-    localStorage.removeItem("ecase_user");
+  useEffect(() => {
+    (async () => {
+      const supabase = createClient();
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data: prof } = await supabase
+        .from("profiles")
+        .select("full_name_en, full_name_ar, role")
+        .eq("id", user.id)
+        .single();
+      if (prof) setProfile(prof);
+    })();
+  }, []);
+
+  const handleLogout = async () => {
+    const supabase = createClient();
+    await supabase.auth.signOut();
     window.location.href = `/${locale}/login`;
   };
 
@@ -599,6 +616,13 @@ export function Sidebar({ open, onClose }: SidebarProps) {
       </button>
     );
   };
+
+  const displayName = profile
+    ? (isAr ? profile.full_name_ar || profile.full_name_en : profile.full_name_en)
+    : "";
+  const roleLabel = profile?.role
+    ? profile.role.charAt(0).toUpperCase() + profile.role.slice(1)
+    : "";
 
   return (
     <>
@@ -751,15 +775,15 @@ export function Sidebar({ open, onClose }: SidebarProps) {
             )}
           >
             <div className="h-7 w-7 flex-shrink-0 rounded-full bg-black flex items-center justify-center text-white text-[11px] font-medium">
-              A
+              {displayName ? displayName.charAt(0) : ""}
             </div>
             {open && (
               <div className={cn("text-start flex-1 min-w-0 ps-2.5 flex items-center justify-between gap-2", shouldAnimate && "sidebar-fade-in-2")}>
                 <div className="flex flex-col min-w-0">
                   <span className="text-[13px] font-medium text-gray-900 leading-tight truncate">
-                    {isAr ? "أحمد المنصوري" : "Ahmed Al Mansouri"}
+                    {displayName || (isAr ? "جارٍ التحميل…" : "Loading…")}
                   </span>
-                  <span className="text-[11px] text-gray-400 leading-tight">{isAr ? "مدير" : "Admin"}</span>
+                  {roleLabel && <span className="text-[11px] text-gray-400 leading-tight">{roleLabel}</span>}
                 </div>
                 <ChevronsUpDown className="h-3.5 w-3.5 flex-shrink-0 text-gray-300" />
               </div>

@@ -1,38 +1,262 @@
 "use client";
 
+import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
-import { usePathname } from "next/navigation";
+import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Edit, FileText, Calendar, DollarSign, Clock } from "lucide-react";
+import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2 } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import {
+  getLookups,
+  getClients,
+  localizedName,
+  type LookupOption,
+} from "@/lib/supabase/queries";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+
+interface CaseDetail {
+  id: string;
+  file_number: string;
+  subject: string;
+  status: string;
+  filing_date: string | null;
+  financial_claim: number | null;
+  contract_no: string | null;
+  case_type_id: string | null;
+  court_id: string | null;
+  caseTypeName: string;
+  courtName: string;
+  clientName: string;
+  clientId: string | null;
+  opponentName: string;
+  team: { role: string; name: string }[];
+}
+
+interface Hearing { id: string; hearing_date: string; hall: string | null; decision: string | null; }
+interface Doc { id: string; name: string; file_type: string; created_at: string; }
+interface Task { id: string; subject: string; status: string; due_date: string | null; }
+interface Invoice { id: string; invoice_number: string; amount: number; status: string; }
+
+const statusColors: Record<string, string> = {
+  open: "bg-blue-100 text-blue-700",
+  in_progress: "bg-yellow-100 text-yellow-700",
+  pending_hearing: "bg-orange-100 text-orange-700",
+  pending_judgment: "bg-purple-100 text-purple-700",
+  appealed: "bg-red-100 text-red-700",
+  closed_won: "bg-green-100 text-green-700",
+  closed_lost: "bg-gray-100 text-gray-700",
+};
+const statusOptions = ["open", "in_progress", "pending_hearing", "pending_judgment", "appealed", "closed_won", "closed_lost"];
 
 export default function CaseDetailPage() {
   const t = useTranslations("cases");
-  const pathname = usePathname();
-  const locale = pathname.split("/")[1];
+  const tCommon = useTranslations("common");
+  const tStatus = useTranslations("cases.statuses");
+  const statusLabel = (s: string) => (tStatus.has(s) ? tStatus(s) : s.replace(/_/g, " "));
+  const params = useParams();
+  const locale = (params.locale as string) || "en";
+  const id = params.id as string;
+  const supabase = createClient();
 
-  const caseData = {
-    id: "1",
-    file_number: "2024/001",
-    subject: "Property Dispute - Al Barsha Villa",
-    case_type: "Real Estate",
-    court: "Civil Court of First Instance",
-    status: "open",
-    filing_date: "2024-01-15",
-    financial_claim: 500000,
-    client: "Mohammed Al Rashid",
-    opponent: "Ahmad Khaled",
-    consultant: "Dr. Ahmad Legal",
-    lawyer: "Fatima Al Hashimi",
-    secretary: "Noor Admin",
-    contract_no: "CT-2023-445",
-    building: "Building A - Al Barsha",
-    unit: "Unit 101",
+  const [caseData, setCaseData] = useState<CaseDetail | null>(null);
+  const [hearings, setHearings] = useState<Hearing[]>([]);
+  const [docs, setDocs] = useState<Doc[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [caseTypes, setCaseTypes] = useState<LookupOption[]>([]);
+  const [courts, setCourts] = useState<LookupOption[]>([]);
+  const [clients, setClients] = useState<{ id: string; name_en: string; name_ar: string | null }[]>([]);
+  const [editing, setEditing] = useState(false);
+  const [editForm, setEditForm] = useState<CaseDetail | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { data: c, error: cErr } = await supabase
+        .from("cases")
+        .select(
+          "id, file_number, subject, status, filing_date, financial_claim, contract_no, case_type_id, court_id, case_type:case_type_id(name_en,name_ar), court:court_id(name_en,name_ar)"
+        )
+        .eq("id", id)
+        .single();
+      if (cErr) throw cErr;
+
+      const [{ data: parties }, { data: team }, { data: hearingData }, { data: docData }, { data: taskData }, { data: invData }, clientList] =
+        await Promise.all([
+          supabase.from("case_parties").select("party_type, party_id").eq("case_id", id),
+          supabase.from("case_teams").select("role, profiles:user_id(full_name_en,full_name_ar)").eq("case_id", id),
+          supabase.from("hearings").select("id, hearing_date, hall, decision").eq("case_id", id).order("hearing_date", { ascending: false }),
+          supabase.from("documents").select("id, name, file_type, created_at").eq("case_id", id).order("created_at", { ascending: false }),
+          supabase.from("tasks").select("id, subject, status, due_date").eq("case_id", id).order("due_date", { ascending: true }),
+          supabase.from("invoices").select("id, invoice_number, amount, status").eq("case_id", id).order("created_at", { ascending: false }),
+          getClients(supabase),
+        ]);
+
+      const clientById = new Map(clientList.map((cl) => [cl.id, cl]));
+      const clientParty = (parties ?? []).find((p) => p.party_type === "client");
+      const opponentParty = (parties ?? []).find((p) => p.party_type === "opponent");
+      let opponentName = "";
+      if (opponentParty) {
+        const { data: opp } = await supabase.from("opponents").select("name_en, name_ar").eq("id", opponentParty.party_id).single();
+        opponentName = opp ? localizedName(opp, locale) : "";
+      }
+      const clientRow = clientParty ? clientById.get(clientParty.party_id) : null;
+
+      const ct = Array.isArray(c.case_type) ? c.case_type[0] : c.case_type;
+      const court = Array.isArray(c.court) ? c.court[0] : c.court;
+
+      const detail: CaseDetail = {
+        id: c.id,
+        file_number: c.file_number,
+        subject: c.subject,
+        status: c.status,
+        filing_date: c.filing_date,
+        financial_claim: c.financial_claim,
+        contract_no: c.contract_no,
+        case_type_id: c.case_type_id,
+        court_id: c.court_id,
+        caseTypeName: localizedName(ct, locale),
+        courtName: localizedName(court, locale),
+        clientName: clientRow ? localizedName(clientRow, locale) : "",
+        clientId: clientParty?.party_id ?? null,
+        opponentName,
+        team: (team ?? []).map((tm) => {
+          const prof = Array.isArray(tm.profiles) ? tm.profiles[0] : tm.profiles;
+          return {
+            role: tm.role,
+            name: prof ? (locale === "ar" ? prof.full_name_ar || prof.full_name_en : prof.full_name_en) : "",
+          };
+        }),
+      };
+
+      setCaseData(detail);
+      setClients(clientList);
+      setHearings(hearingData ?? []);
+      setDocs(docData ?? []);
+      setTasks(taskData ?? []);
+      setInvoices(invData ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load case");
+    } finally {
+      setLoading(false);
+    }
+  }, [supabase, id, locale]);
+
+  useEffect(() => {
+    load();
+    getLookups(supabase).then(({ caseTypes, courts }) => {
+      setCaseTypes(caseTypes);
+      setCourts(courts);
+    }).catch(() => {});
+  }, [load, supabase]);
+
+  const openEdit = () => {
+    if (caseData) {
+      setEditForm({ ...caseData });
+      setEditing(true);
+    }
   };
+
+  const handleSave = async () => {
+    if (!editForm) return;
+    setSaving(true);
+    const { error: upErr } = await supabase
+      .from("cases")
+      .update({
+        file_number: editForm.file_number,
+        subject: editForm.subject,
+        case_type_id: editForm.case_type_id,
+        court_id: editForm.court_id,
+        status: editForm.status,
+        filing_date: editForm.filing_date || null,
+        financial_claim: editForm.financial_claim,
+        contract_no: editForm.contract_no || null,
+      })
+      .eq("id", editForm.id);
+
+    if (upErr) {
+      setError(upErr.message);
+      setSaving(false);
+      return;
+    }
+    // Update the client link via case_parties when it changed (including being cleared):
+    // always remove the existing client party, then re-insert only if a client is selected.
+    if ((editForm.clientId || null) !== (caseData?.clientId || null)) {
+      const { error: delErr } = await supabase
+        .from("case_parties")
+        .delete()
+        .eq("case_id", editForm.id)
+        .eq("party_type", "client");
+      if (delErr) {
+        setError(delErr.message);
+        setSaving(false);
+        return;
+      }
+      if (editForm.clientId) {
+        const { error: insErr } = await supabase
+          .from("case_parties")
+          .insert({ case_id: editForm.id, party_type: "client", party_id: editForm.clientId });
+        if (insErr) {
+          setError(insErr.message);
+          setSaving(false);
+          return;
+        }
+      }
+    }
+    setSaving(false);
+    setEditing(false);
+    await load();
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-24 text-gray-400">
+        <Loader2 className="w-5 h-5 animate-spin me-2" /> {tCommon("loading")}
+      </div>
+    );
+  }
+
+  if (error || !caseData) {
+    return (
+      <div className="text-center py-24">
+        <p className="text-red-600 text-sm mb-3">{error ?? "Case not found"}</p>
+        <Button variant="outline" asChild>
+          <Link href={`/${locale}/cases`}>{t("title")}</Link>
+        </Button>
+      </div>
+    );
+  }
+
+  // Base UI <SelectValue> needs an items map (value -> label) to show labels for id values.
+  const caseTypeItems = Object.fromEntries(caseTypes.map((c) => [c.id, localizedName(c, locale)]));
+  const courtItems = Object.fromEntries(courts.map((c) => [c.id, localizedName(c, locale)]));
+  const clientItems = Object.fromEntries(clients.map((c) => [c.id, localizedName(c, locale)]));
+  const statusItems = Object.fromEntries(statusOptions.map((s) => [s, statusLabel(s)]));
 
   return (
     <div className="space-y-6">
@@ -40,8 +264,11 @@ export default function CaseDetailPage() {
         <div className="flex items-center gap-4">
           <Button variant="ghost" asChild>
             <Link href={`/${locale}/cases`}>
-              <ArrowLeft className="w-4 h-4 me-2" />
-              {t("title")}
+              {locale === "ar" ? (
+                <>{t("title")}<ArrowRight className="w-4 h-4 ms-2" /></>
+              ) : (
+                <><ArrowLeft className="w-4 h-4 me-2" />{t("title")}</>
+              )}
             </Link>
           </Button>
           <div>
@@ -49,11 +276,11 @@ export default function CaseDetailPage() {
             <p className="text-gray-500">{caseData.file_number}</p>
           </div>
         </div>
-        <div className="flex gap-2">
-          <Badge className="bg-blue-100 text-blue-700">
-            {caseData.status}
+        <div className="flex gap-2 items-center">
+          <Badge className={statusColors[caseData.status] || "bg-gray-100"}>
+            {statusLabel(caseData.status)}
           </Badge>
-          <Button variant="outline" size="sm">
+          <Button variant="outline" size="sm" onClick={openEdit}>
             <Edit className="w-4 h-4 me-2" />
             {t("editCase")}
           </Button>
@@ -63,110 +290,196 @@ export default function CaseDetailPage() {
       <Tabs defaultValue="overview">
         <TabsList>
           <TabsTrigger value="overview">{t("overview")}</TabsTrigger>
-          <TabsTrigger value="hearings">
-            <Calendar className="w-4 h-4 me-1" />
-            Hearings
-          </TabsTrigger>
-          <TabsTrigger value="documents">
-            <FileText className="w-4 h-4 me-1" />
-            Documents
-          </TabsTrigger>
-          <TabsTrigger value="tasks">
-            <Clock className="w-4 h-4 me-1" />
-            Tasks
-          </TabsTrigger>
-          <TabsTrigger value="financials">
-            <DollarSign className="w-4 h-4 me-1" />
-            Financials
-          </TabsTrigger>
-          <TabsTrigger value="history">{t("history")}</TabsTrigger>
+          <TabsTrigger value="hearings"><Calendar className="w-4 h-4 me-1" />{t("hearings")}</TabsTrigger>
+          <TabsTrigger value="documents"><FileText className="w-4 h-4 me-1" />{t("documents")}</TabsTrigger>
+          <TabsTrigger value="tasks"><Clock className="w-4 h-4 me-1" />{t("tasks")}</TabsTrigger>
+          <TabsTrigger value="financials"><DollarSign className="w-4 h-4 me-1" />{t("financials")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview" className="mt-6">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card>
-              <CardHeader>
-                <CardTitle className="text-base">{t("caseDetails")}</CardTitle>
-              </CardHeader>
+              <CardHeader><CardTitle className="text-base">{t("caseDetails")}</CardTitle></CardHeader>
               <CardContent className="space-y-3">
                 <InfoRow label={t("fileNumber")} value={caseData.file_number} />
-                <InfoRow label={t("caseType")} value={caseData.case_type} />
-                <InfoRow label={t("court")} value={caseData.court} />
-                <InfoRow label={t("filingDate")} value={caseData.filing_date} />
-                <InfoRow label={t("contractNo")} value={caseData.contract_no} />
+                <InfoRow label={t("caseType")} value={caseData.caseTypeName || "—"} />
+                <InfoRow label={t("court")} value={caseData.courtName || "—"} />
+                <InfoRow label={t("filingDate")} value={caseData.filing_date || "—"} />
+                <InfoRow label={t("contractNo")} value={caseData.contract_no || "—"} />
                 <InfoRow
                   label={t("financialClaim")}
-                  value={`AED ${caseData.financial_claim.toLocaleString()}`}
+                  value={caseData.financial_claim != null ? `AED ${caseData.financial_claim.toLocaleString()}` : "—"}
                 />
               </CardContent>
             </Card>
 
             <Card>
-              <CardHeader>
-                <CardTitle className="text-base">{t("parties")}</CardTitle>
-              </CardHeader>
+              <CardHeader><CardTitle className="text-base">{t("parties")}</CardTitle></CardHeader>
               <CardContent className="space-y-3">
-                <InfoRow label={t("client")} value={caseData.client} />
-                <InfoRow label={t("opponent")} value={caseData.opponent} />
-                <Separator className="my-3" />
-                <InfoRow label={t("consultant")} value={caseData.consultant} />
-                <InfoRow label={t("lawyer")} value={caseData.lawyer} />
-                <InfoRow label={t("secretary")} value={caseData.secretary} />
+                <InfoRow label={t("client")} value={caseData.clientName || "—"} />
+                <InfoRow label={t("opponent")} value={caseData.opponentName || "—"} />
+                {caseData.team.length > 0 && <Separator className="my-3" />}
+                {caseData.team.map((tm, i) => (
+                  <InfoRow key={i} label={t.has(tm.role) ? t(tm.role) : tm.role} value={tm.name || "—"} />
+                ))}
               </CardContent>
             </Card>
           </div>
         </TabsContent>
 
         <TabsContent value="hearings" className="mt-6">
-          <Card>
-            <CardContent className="p-6">
-              <p className="text-gray-500 text-center py-8">
-                Hearings for this case will appear here.
-              </p>
-            </CardContent>
-          </Card>
+          <Card><CardContent className="p-6">
+            {hearings.length === 0 ? (
+              <p className="text-gray-400 text-center py-8 text-sm">{t("noHearings")}</p>
+            ) : (
+              <div className="space-y-2">
+                {hearings.map((h) => (
+                  <div key={h.id} className="flex items-center justify-between border-b pb-2 text-sm">
+                    <span>{h.hearing_date}{h.hall ? ` · ${h.hall}` : ""}</span>
+                    <span className="text-gray-500">{h.decision || "—"}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent></Card>
         </TabsContent>
 
         <TabsContent value="documents" className="mt-6">
-          <Card>
-            <CardContent className="p-6">
-              <p className="text-gray-500 text-center py-8">
-                Documents attached to this case will appear here.
-              </p>
-            </CardContent>
-          </Card>
+          <Card><CardContent className="p-6">
+            {docs.length === 0 ? (
+              <p className="text-gray-400 text-center py-8 text-sm">{t("noDocuments")}</p>
+            ) : (
+              <div className="space-y-2">
+                {docs.map((d) => (
+                  <div key={d.id} className="flex items-center justify-between border-b pb-2 text-sm">
+                    <span className="flex items-center gap-2"><FileText className="w-4 h-4 text-gray-400" />{d.name}</span>
+                    <Badge variant="outline" className="text-xs uppercase">{d.file_type}</Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent></Card>
         </TabsContent>
 
         <TabsContent value="tasks" className="mt-6">
-          <Card>
-            <CardContent className="p-6">
-              <p className="text-gray-500 text-center py-8">
-                Tasks related to this case will appear here.
-              </p>
-            </CardContent>
-          </Card>
+          <Card><CardContent className="p-6">
+            {tasks.length === 0 ? (
+              <p className="text-gray-400 text-center py-8 text-sm">{t("noTasks")}</p>
+            ) : (
+              <div className="space-y-2">
+                {tasks.map((tk) => (
+                  <div key={tk.id} className="flex items-center justify-between border-b pb-2 text-sm">
+                    <span>{tk.subject}</span>
+                    <span className="flex items-center gap-2 text-gray-500">
+                      {tk.due_date || "—"}<Badge variant="outline" className="text-xs">{tk.status}</Badge>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent></Card>
         </TabsContent>
 
         <TabsContent value="financials" className="mt-6">
-          <Card>
-            <CardContent className="p-6">
-              <p className="text-gray-500 text-center py-8">
-                Financial information for this case will appear here.
-              </p>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="history" className="mt-6">
-          <Card>
-            <CardContent className="p-6">
-              <p className="text-gray-500 text-center py-8">
-                Audit history for this case will appear here.
-              </p>
-            </CardContent>
-          </Card>
+          <Card><CardContent className="p-6">
+            {invoices.length === 0 ? (
+              <p className="text-gray-400 text-center py-8 text-sm">{t("noInvoices")}</p>
+            ) : (
+              <div className="space-y-2">
+                {invoices.map((inv) => (
+                  <div key={inv.id} className="flex items-center justify-between border-b pb-2 text-sm">
+                    <span>{inv.invoice_number}</span>
+                    <span className="flex items-center gap-2">
+                      AED {inv.amount.toLocaleString()}<Badge variant="outline" className="text-xs">{inv.status}</Badge>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent></Card>
         </TabsContent>
       </Tabs>
+
+      {/* Edit Dialog */}
+      <Dialog open={editing} onOpenChange={(open) => !open && setEditing(false)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>{t("editCase")}</DialogTitle></DialogHeader>
+          {editForm && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>{t("fileNumber")}</Label>
+                  <Input value={editForm.file_number} onChange={(e) => setEditForm({ ...editForm, file_number: e.target.value })} />
+                </div>
+                <div className="space-y-2">
+                  <Label>{t("caseStatus")}</Label>
+                  <Select items={statusItems} value={editForm.status} onValueChange={(v) => setEditForm({ ...editForm, status: v ?? "" })}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {statusOptions.map((s) => <SelectItem key={s} value={s}>{statusLabel(s)}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label>{t("subject")}</Label>
+                <Input value={editForm.subject} onChange={(e) => setEditForm({ ...editForm, subject: e.target.value })} />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>{t("caseType")}</Label>
+                  <Select items={caseTypeItems} value={editForm.case_type_id ?? ""} onValueChange={(v) => setEditForm({ ...editForm, case_type_id: v ?? null })}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {caseTypes.map((ct) => <SelectItem key={ct.id} value={ct.id}>{localizedName(ct, locale)}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label>{t("court")}</Label>
+                  <Select items={courtItems} value={editForm.court_id ?? ""} onValueChange={(v) => setEditForm({ ...editForm, court_id: v ?? null })}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {courts.map((c) => <SelectItem key={c.id} value={c.id}>{localizedName(c, locale)}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>{t("client")}</Label>
+                  <Select items={clientItems} value={editForm.clientId ?? ""} onValueChange={(v) => setEditForm({ ...editForm, clientId: v ?? null })}>
+                    <SelectTrigger><SelectValue placeholder="Select client" /></SelectTrigger>
+                    <SelectContent>
+                      {clients.map((c) => <SelectItem key={c.id} value={c.id}>{localizedName(c, locale)}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label>{t("filingDate")}</Label>
+                  <Input type="date" value={editForm.filing_date ?? ""} onChange={(e) => setEditForm({ ...editForm, filing_date: e.target.value })} />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>{t("financialClaim")} (AED)</Label>
+                  <Input type="number" value={editForm.financial_claim ?? ""} onChange={(e) => setEditForm({ ...editForm, financial_claim: e.target.value ? Number(e.target.value) : null })} />
+                </div>
+                <div className="space-y-2">
+                  <Label>{t("contractNo")}</Label>
+                  <Input value={editForm.contract_no ?? ""} onChange={(e) => setEditForm({ ...editForm, contract_no: e.target.value })} />
+                </div>
+              </div>
+              <DialogFooter className="gap-3 sm:gap-3">
+                <Button className="flex-1 bg-[#000000] hover:bg-[#111111]" disabled={saving} onClick={handleSave}>
+                  {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : tCommon("save")}
+                </Button>
+                <Button variant="outline" onClick={() => setEditing(false)}>{tCommon("cancel")}</Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -174,7 +487,7 @@ export default function CaseDetailPage() {
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between">
-      <span className="text-sm text-gray-500">{label}</span>
+      <span className="text-sm text-gray-500 capitalize">{label}</span>
       <span className="text-sm font-medium">{value}</span>
     </div>
   );

@@ -1,19 +1,6 @@
-export function loadFromStorage<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const item = localStorage.getItem(`ecase_${key}`);
-    return item ? JSON.parse(item) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-export function saveToStorage<T>(key: string, data: T): void {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.setItem(`ecase_${key}`, JSON.stringify(data));
-  } catch {}
-}
+// The localStorage data layer (loadFromStorage/saveToStorage) was retired in the
+// Supabase migration — all entity data now persists to Supabase. Only the CSV
+// export helper remains (still used by the list pages' "Export" buttons).
 
 export function exportToCSV(data: Record<string, any>[], filename: string): void {
   if (!data.length) return;
