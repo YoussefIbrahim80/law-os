@@ -58,6 +58,24 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: "Not authenticated." }, { status: 401 });
   }
 
+  // 2b. Rate limit (denial-of-wallet guard). The counter is atomic + persistent in
+  //     Postgres so it holds across stateless serverless instances. Fail OPEN on an
+  //     infra/RPC error: the action arg is server-set so an attacker cannot induce
+  //     the error path, and this also lets the route work before 00005 is applied.
+  const { data: rlData, error: rlErr } = await supabase.rpc("check_ai_rate_limit", {
+    p_action: "case_summary",
+  });
+  const rl = rlData as { allowed?: boolean; retry_after?: number } | null;
+  if (rlErr) {
+    console.error("rate limit check failed (allowing):", rlErr.message);
+  } else if (rl && rl.allowed === false) {
+    const retryAfter = typeof rl.retry_after === "number" ? rl.retry_after : 60;
+    return Response.json(
+      { error: "Rate limit exceeded. Please slow down.", retryAfter },
+      { status: 429, headers: { "Retry-After": String(retryAfter) } }
+    );
+  }
+
   // 3. Load the case (RLS-scoped). A case from another tenant simply isn't returned.
   const { data: caseRow, error: caseErr } = await supabase
     .from("cases")

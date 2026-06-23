@@ -167,7 +167,13 @@ export default function CaseSummariesPage() {
       // A non-JSON body (e.g. a gateway 504 HTML page) must not throw a raw
       // SyntaxError over our friendly message.
       const data = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(data?.error || t("errorGenerate"));
+      if (!res.ok) {
+        if (res.status === 429) {
+          const seconds = typeof data?.retryAfter === "number" ? data.retryAfter : 60;
+          throw new Error(t("rateLimited", { seconds }));
+        }
+        throw new Error(data?.error || t("errorGenerate"));
+      }
 
       // Responses are keyed by caseId, so concurrent generations never overwrite
       // each other's results — no stale-response guard needed here.

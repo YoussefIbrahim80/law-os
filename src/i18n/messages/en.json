@@ -472,6 +472,7 @@
     "exportPdf": "Export PDF",
     "exporting": "Preparing...",
     "errorGenerate": "Failed to generate the summary. Please try again.",
+    "rateLimited": "You have made too many requests. Please wait {seconds} seconds and try again.",
     "errorExport": "Failed to export the PDF. Please try again.",
     "notSaved": "The summary was generated but could not be saved. It will not appear after a reload.",
     "disclaimer": "AI-generated summary. Verify the facts and citations with a lawyer before relying on it.",
