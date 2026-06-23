@@ -100,10 +100,19 @@ const styles = StyleSheet.create({
   lawArticle: { fontSize: 9, color: "#6b7280" },
   lawRelevance: { fontSize: 9, color: "#4b5563" },
   riskHeader: { fontSize: 10, fontWeight: "bold", marginBottom: 3 },
-  timelineRow: { marginBottom: 3 },
+  riskRow: { flexDirection: "row", alignItems: "flex-start", gap: 4, marginBottom: 3 },
+  timelineItem: { flexDirection: "row", alignItems: "flex-start", gap: 4, marginBottom: 3 },
   timelineDate: { fontSize: 8.5, color: "#9ca3af" },
   timelineEvent: { fontSize: 9.5, color: "#374151" },
+  dot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 3.5 },
 });
+
+// Mirror the on-screen colour coding so the exported PDF keeps the per-risk
+// severity and per-event type signal (otherwise the deliverable loses it).
+const SEVERITY_COLOR: Record<string, string> = { high: "#ef4444", medium: "#f59e0b", low: "#10b981" };
+const TIMELINE_COLOR: Record<string, string> = { filing: "#3b82f6", hearing: "#a855f7", order: "#f59e0b", milestone: "#9ca3af" };
+const severityColor = (s: string) => SEVERITY_COLOR[s] ?? "#9ca3af";
+const timelineColor = (ty: string) => TIMELINE_COLOR[ty] ?? "#9ca3af";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   // No wrap={false}: an unbounded list/table taller than a page would be clipped
@@ -203,24 +212,28 @@ function CaseSummaryDocument({
 
         <Section title={labels.riskAssessment}>
           <Text style={styles.riskHeader}>
-            {labels.riskLevel} — {labels.scoreLabel}: {analysis.riskAssessment.score}/100
+            {labels.riskLevel} · {labels.scoreLabel}: {analysis.riskAssessment.score}/100
           </Text>
           {!!analysis.riskAssessment.summary && (
             <Text style={styles.paragraph}>{analysis.riskAssessment.summary}</Text>
           )}
           {analysis.riskAssessment.risks.map((r, i) => (
-            <Text key={i} style={styles.listItem}>
-              • {r.risk}
-            </Text>
+            <View key={i} style={styles.riskRow}>
+              <View style={[styles.dot, { backgroundColor: severityColor(r.severity) }]} />
+              <Text style={styles.listItem}>{r.risk}</Text>
+            </View>
           ))}
         </Section>
 
         {analysis.timeline.length > 0 && (
           <Section title={labels.timeline}>
             {analysis.timeline.map((e, i) => (
-              <View key={i} style={styles.timelineRow}>
-                <Text style={styles.timelineDate}>{e.date}</Text>
-                <Text style={styles.timelineEvent}>{e.event}</Text>
+              <View key={i} style={styles.timelineItem}>
+                <View style={[styles.dot, { backgroundColor: timelineColor(e.type) }]} />
+                <View>
+                  <Text style={styles.timelineDate}>{e.date}</Text>
+                  <Text style={styles.timelineEvent}>{e.event}</Text>
+                </View>
               </View>
             ))}
           </Section>

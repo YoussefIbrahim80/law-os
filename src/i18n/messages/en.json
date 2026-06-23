@@ -475,7 +475,7 @@
     "errorExport": "Failed to export the PDF. Please try again.",
     "notSaved": "The summary was generated but could not be saved. It will not appear after a reload.",
     "disclaimer": "AI-generated summary. Verify the facts and citations with a lawyer before relying on it.",
-    "riskEstimate": "Risk score is an AI estimate, not legal advice.",
+    "riskEstimate": "This score is an AI estimate, not legal advice.",
     "executiveSummary": "Executive Summary",
     "keyFacts": "Key Facts",
     "legalIssues": "Legal Issues Identified",

@@ -34,9 +34,10 @@ export interface CaseAnalysis {
 export const CASE_SUMMARY_MODEL = "gpt-4.1";
 
 /** A generous output cap so a fully-structured summary is never truncated mid-JSON
- *  (truncated JSON = unparseable). gpt-4.1's hard max output is 32,768; this is a
+ *  (truncated JSON = unparseable). The prompt also caps list lengths; this headroom
+ *  covers token-dense Arabic output. gpt-4.1's hard max output is 32,768; this is a
  *  cap, not a target — billing is for tokens actually produced. */
-export const CASE_SUMMARY_MAX_TOKENS = 8000;
+export const CASE_SUMMARY_MAX_TOKENS = 16000;
 
 // The risk-score semantics intentionally match the existing UI's mock data, where a
 // HIGH score went with LOW risk (e.g. score 91 -> "low"). So score = case strength.
@@ -242,8 +243,13 @@ export function normalizeAnalysis(raw: unknown): CaseAnalysis {
   const r = (raw ?? {}) as Record<string, unknown>;
   const ra = (r.riskAssessment ?? {}) as Record<string, unknown>;
 
+  // Default a missing score to a NEUTRAL 50 (0 would mean "weakest / highest risk"
+  // and contradict the level). Derive level FROM the clamped score so the ring
+  // colour, the badge and the number can never disagree — the prompt asks the model
+  // for this, but we enforce it rather than trust it.
   const scoreNum = Number(ra.score);
-  const score = Number.isFinite(scoreNum) ? Math.max(0, Math.min(100, Math.round(scoreNum))) : 0;
+  const score = Number.isFinite(scoreNum) ? Math.max(0, Math.min(100, Math.round(scoreNum))) : 50;
+  const level: "high" | "medium" | "low" = score >= 67 ? "low" : score >= 34 ? "medium" : "high";
 
   const asStringArray = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
@@ -262,7 +268,7 @@ export function normalizeAnalysis(raw: unknown): CaseAnalysis {
     currentStatus: typeof r.currentStatus === "string" ? r.currentStatus : "",
     nextSteps: asStringArray(r.nextSteps),
     riskAssessment: {
-      level: coerceEnum(ra.level, RISK_LEVELS, "medium"),
+      level,
       score,
       summary: typeof ra.summary === "string" ? ra.summary : "",
       risks: Array.isArray(ra.risks)

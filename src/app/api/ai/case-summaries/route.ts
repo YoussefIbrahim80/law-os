@@ -79,7 +79,8 @@ export async function POST(request: NextRequest) {
   const { data: parties, error: partiesErr } = await supabase
     .from("case_parties")
     .select("party_type, party_id")
-    .eq("case_id", caseId);
+    .eq("case_id", caseId)
+    .order("created_at", { ascending: true });
   if (partiesErr) {
     console.error("case_parties load failed:", partiesErr.message);
     return Response.json({ error: "Failed to load case data." }, { status: 502 });
@@ -119,8 +120,10 @@ export async function POST(request: NextRequest) {
     filingDate: caseRow.filing_date,
     financialClaim: caseRow.financial_claim,
     contractNo: caseRow.contract_no,
-    clients: (clientsRes.data ?? []).map((c) => localizedName(c, locale)).filter(Boolean),
-    opponents: (opponentsRes.data ?? []).map((o) => localizedName(o, locale)).filter(Boolean),
+    // Fall back to the other-language name so a party that only has name_ar (or
+    // only name_en) is never silently dropped from the grounding.
+    clients: (clientsRes.data ?? []).map((c) => localizedName(c, locale) || c.name_en || c.name_ar || "").filter(Boolean),
+    opponents: (opponentsRes.data ?? []).map((o) => localizedName(o, locale) || o.name_en || o.name_ar || "").filter(Boolean),
     caseNotesField: caseRow.notes,
     notes: (notesRes.data ?? []).map((n) => n.text).filter(Boolean),
   };

@@ -82,7 +82,7 @@ export default function CaseSummariesPage() {
           "id, file_number, subject, status, filing_date, case_type:case_type_id(name_en,name_ar), court:court_id(name_en,name_ar)"
         )
         .order("created_at", { ascending: false }),
-      supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client"),
+      supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client").order("created_at", { ascending: true }),
       getClients(supabase),
       supabase.from("ai_summaries").select("case_id, result, created_at").order("created_at", { ascending: false }),
     ]);
@@ -118,7 +118,7 @@ export default function CaseSummariesPage() {
         filing_date: c.filing_date,
         caseTypeName: localizedName(ct, locale),
         courtName: localizedName(court, locale),
-        clientName: client ? localizedName(client, locale) : "",
+        clientName: client ? localizedName(client, locale) || client.name_en || client.name_ar || "" : "",
         summary: summaryByCase.get(c.id) ?? null,
       };
     });
@@ -130,7 +130,13 @@ export default function CaseSummariesPage() {
     setError(null);
     fetchCases()
       .then((rows) => {
-        if (active) setCases(rows);
+        if (active) {
+          setCases(rows);
+          // Clear per-card transient state so a stale "not saved"/error banner can't
+          // outlive the summary it described after a refetch (e.g. on locale switch).
+          setUnsavedIds(new Set());
+          setCardErrors({});
+        }
       })
       .catch((e) => {
         console.error(e);
@@ -145,6 +151,7 @@ export default function CaseSummariesPage() {
   }, [fetchCases, t]);
 
   const handleGenerate = async (caseId: string) => {
+    if (generatingIds.has(caseId)) return; // guard double-clicks: avoid double spend + duplicate row
     setGeneratingIds((prev) => new Set(prev).add(caseId));
     setCardErrors((prev) => {
       const next = { ...prev };
@@ -157,17 +164,19 @@ export default function CaseSummariesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ caseId, locale }),
       });
-      const data = await res.json();
+      // A non-JSON body (e.g. a gateway 504 HTML page) must not throw a raw
+      // SyntaxError over our friendly message.
+      const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error || t("errorGenerate"));
 
       // Responses are keyed by caseId, so concurrent generations never overwrite
       // each other's results — no stale-response guard needed here.
-      const analysis = normalizeAnalysis(data.analysis);
+      const analysis = normalizeAnalysis(data?.analysis);
       setCases((prev) => prev.map((c) => (c.id === caseId ? { ...c, summary: analysis } : c)));
       setExpandedId(caseId);
       setUnsavedIds((prev) => {
         const next = new Set(prev);
-        if (data.saved) next.delete(caseId);
+        if (data?.saved) next.delete(caseId);
         else next.add(caseId);
         return next;
       });
@@ -330,13 +339,22 @@ export default function CaseSummariesPage() {
                       </div>
                       <div className="text-sm font-semibold text-gray-900 mt-1 truncate">{c.subject}</div>
                       <div className="text-xs text-gray-500 mt-0.5 flex flex-wrap gap-x-1">
-                        {c.clientName && <span>{c.clientName}</span>}
-                        {c.courtName && <span>· {c.courtName}</span>}
-                        {c.filing_date && (
-                          <span>
-                            · {t("filed")} <span dir="ltr">{c.filing_date}</span>
-                          </span>
-                        )}
+                        {[
+                          c.clientName ? <span key="cl">{c.clientName}</span> : null,
+                          c.courtName ? <span key="co">{c.courtName}</span> : null,
+                          c.filing_date ? (
+                            <span key="fd">
+                              {t("filed")} <span dir="ltr">{c.filing_date}</span>
+                            </span>
+                          ) : null,
+                        ]
+                          .filter(Boolean)
+                          .map((node, i) => (
+                            <span key={i} className="flex gap-x-1">
+                              {i > 0 && <span aria-hidden>·</span>}
+                              {node}
+                            </span>
+                          ))}
                       </div>
                     </div>
                   </div>
@@ -426,17 +444,19 @@ export default function CaseSummariesPage() {
                       {/* Main Content */}
                       <div className="col-span-8 space-y-6">
                         {/* Executive Summary */}
-                        <div>
-                          <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                            <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                            {t("executiveSummary")}
-                          </h3>
-                          <div className="p-4 rounded-lg bg-gray-50 border">
-                            <p className="text-sm text-gray-700 leading-relaxed">
-                              {c.summary.executiveSummary}
-                            </p>
+                        {c.summary.executiveSummary && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("executiveSummary")}
+                            </h3>
+                            <div className="p-4 rounded-lg bg-gray-50 border">
+                              <p className="text-sm text-gray-700 leading-relaxed">
+                                {c.summary.executiveSummary}
+                              </p>
+                            </div>
                           </div>
-                        </div>
+                        )}
 
                         {/* Key Facts */}
                         {c.summary.keyFacts.length > 0 && (
@@ -508,7 +528,7 @@ export default function CaseSummariesPage() {
                                   {c.summary.relevantLaws.map((law, i) => (
                                     <tr key={i} className="border-b last:border-b-0 hover:bg-gray-50">
                                       <td className="px-4 py-3 text-sm font-medium text-gray-900">{law.law}</td>
-                                      <td className="px-4 py-3 text-sm font-mono text-gray-600" dir="ltr">{law.article}</td>
+                                      <td className="px-4 py-3 text-sm font-mono text-gray-600">{law.article}</td>
                                       <td className="px-4 py-3 text-sm text-gray-600">{law.relevance}</td>
                                     </tr>
                                   ))}
@@ -590,6 +610,7 @@ export default function CaseSummariesPage() {
                                 {riskLabel(c.summary.riskAssessment.level)}
                               </Badge>
                             </div>
+                            <p className="text-[11px] text-gray-600 text-center font-medium">{t("scoreLabel")}</p>
                             <p className="text-[10px] text-gray-400 text-center mb-2">{t("riskEstimate")}</p>
                             {c.summary.riskAssessment.summary && (
                               <p className="text-xs text-gray-600 text-center mb-4 leading-relaxed">
@@ -640,7 +661,7 @@ export default function CaseSummariesPage() {
                                       )}
                                       <div className={`w-4 h-4 rounded-full flex-shrink-0 mt-0.5 ${cfg.color}`} />
                                       <div className="pb-4 min-w-0">
-                                        <div className="text-[10px] font-mono text-gray-400" dir="ltr">{event.date}</div>
+                                        <div className="text-[10px] font-mono text-gray-400">{event.date}</div>
                                         <div className="text-xs text-gray-700 leading-relaxed mt-0.5">
                                           {event.event}
                                         </div>
