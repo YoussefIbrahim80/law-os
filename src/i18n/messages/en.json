@@ -455,5 +455,43 @@
     "dayFri": "Fri",
     "daySat": "Sat",
     "daySun": "Sun"
+  },
+  "caseSummaries": {
+    "title": "AI Case Summaries",
+    "subtitle": "Generate comprehensive AI-powered case summaries with legal analysis",
+    "beta": "BETA",
+    "loading": "Loading cases...",
+    "errorLoad": "Failed to load cases. Please try again.",
+    "empty": "No cases yet. Create a case first to generate a summary.",
+    "summaryGenerated": "Summary Generated",
+    "notGenerated": "Not Generated",
+    "filed": "Filed",
+    "generate": "Generate Summary",
+    "regenerate": "Regenerate",
+    "generating": "Generating...",
+    "exportPdf": "Export PDF",
+    "exporting": "Preparing...",
+    "errorGenerate": "Failed to generate the summary. Please try again.",
+    "errorExport": "Failed to export the PDF. Please try again.",
+    "notSaved": "The summary was generated but could not be saved. It will not appear after a reload.",
+    "disclaimer": "AI-generated summary. Verify the facts and citations with a lawyer before relying on it.",
+    "riskEstimate": "Risk score is an AI estimate, not legal advice.",
+    "executiveSummary": "Executive Summary",
+    "keyFacts": "Key Facts",
+    "legalIssues": "Legal Issues Identified",
+    "relevantLaws": "Relevant Laws & Precedents",
+    "colLaw": "Law / Source",
+    "colArticle": "Article",
+    "colRelevance": "Relevance",
+    "statusNextSteps": "Current Status & Next Steps",
+    "riskAssessment": "Risk Assessment",
+    "timeline": "Timeline of Events",
+    "scoreLabel": "Strength score",
+    "pdfTitle": "Case Summary",
+    "riskLevels": {
+      "high": "High Risk",
+      "medium": "Medium Risk",
+      "low": "Low Risk"
+    }
   }
 }
