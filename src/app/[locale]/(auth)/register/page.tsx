@@ -41,10 +41,12 @@ export default function RegisterPage() {
       email: formData.email,
       password: formData.password,
       options: {
+        // Only self-descriptive fields. role / permissions / tenant_id are NOT sent:
+        // the database (handle_new_user, migration 00004) assigns them server-side so
+        // the client cannot self-grant privileges or attach to another firm.
         data: {
           full_name: formData.fullName,
           firm_name: formData.firmName,
-          role: "admin",
         },
       },
     });
