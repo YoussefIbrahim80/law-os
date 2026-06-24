@@ -63,8 +63,10 @@ const styles = StyleSheet.create({
     color: "#1f2937",
     lineHeight: 1.5,
   },
-  title: { fontSize: 18, fontWeight: "bold", marginBottom: 2, color: "#000" },
-  fileNo: { fontSize: 9, color: "#9ca3af", marginBottom: 10 },
+  // Explicit lineHeight (the page sets 1.5, which over-tall a heading and let the
+  // big title's box crowd the file number underneath it) + real clearance below.
+  title: { fontSize: 18, fontWeight: "bold", lineHeight: 1.2, color: "#000" },
+  fileNo: { fontSize: 9, color: "#9ca3af", marginTop: 4, marginBottom: 12 },
   metaBox: {
     backgroundColor: "#f9fafb",
     borderWidth: 1,
@@ -75,6 +77,10 @@ const styles = StyleSheet.create({
   },
   metaLine: { fontSize: 9, color: "#374151", marginBottom: 2 },
   metaLabel: { fontWeight: "bold" },
+  // Forces left-to-right for an inline date/number inside an RTL line so bidi does not
+  // reorder it (e.g. "2024-02-20" -> "20-02-2024"). direction:ltr is a real bidi base,
+  // not an injected control char, so nothing renders as a stray glyph.
+  ltrInline: { direction: "ltr" as const },
   disclaimer: {
     fontSize: 8,
     color: "#92400e",
@@ -94,7 +100,17 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
   },
   paragraph: { fontSize: 10, color: "#374151", marginBottom: 4 },
-  listItem: { fontSize: 9.5, color: "#374151", marginBottom: 3 },
+  // List rows put the marker (number/bullet/arrow) in a SEPARATE element from the
+  // text. Inlining "1. {text}" inside one Text mixed an LTR marker into RTL Arabic and
+  // the bidi algorithm scrambled the order + punctuation. The row's flexDirection is
+  // flipped for RTL so the marker sits on the right (the start of the line).
+  listRow: { flexDirection: "row", alignItems: "flex-start", gap: 5, marginBottom: 3 },
+  listMarker: { fontSize: 9.5, color: "#374151" },
+  listText: { fontSize: 9.5, color: "#374151", flex: 1 },
+  // A flex row does not propagate the page's RTL base direction to its child Text, so
+  // Arabic text in a row falls back to LTR and its trailing full stop jumps to the wrong
+  // (start) side. Set the base direction explicitly on the row's text for RTL.
+  rtlText: { direction: "rtl" as const },
   lawRow: { marginBottom: 5 },
   lawTitle: { fontSize: 9.5, fontWeight: "bold", color: "#111827" },
   lawArticle: { fontSize: 9, color: "#6b7280" },
@@ -102,6 +118,7 @@ const styles = StyleSheet.create({
   riskHeader: { fontSize: 10, fontWeight: "bold", marginBottom: 3 },
   riskRow: { flexDirection: "row", alignItems: "flex-start", gap: 4, marginBottom: 3 },
   timelineItem: { flexDirection: "row", alignItems: "flex-start", gap: 4, marginBottom: 3 },
+  timelineBody: { flex: 1 },
   timelineDate: { fontSize: 8.5, color: "#9ca3af" },
   timelineEvent: { fontSize: 9.5, color: "#374151" },
   dot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 3.5 },
@@ -125,7 +142,19 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-function CaseSummaryDocument({
+// A list row with the marker in its own Text. flexDirection is flipped for RTL so the
+// marker lands on the right; the text Text keeps its own bidi context so Arabic
+// punctuation stays at the correct (left) end instead of being dragged by the marker.
+function ListItem({ marker, text, isRtl }: { marker: string; text: string; isRtl: boolean }) {
+  return (
+    <View style={[styles.listRow, { flexDirection: isRtl ? "row-reverse" : "row" }]}>
+      <Text style={styles.listMarker}>{marker}</Text>
+      <Text style={[styles.listText, ...(isRtl ? [styles.rtlText] : [])]}>{text}</Text>
+    </View>
+  );
+}
+
+export function CaseSummaryDocument({
   analysis,
   meta,
   labels,
@@ -141,6 +170,10 @@ function CaseSummaryDocument({
   // Arrow glyphs are not auto-mirrored by the bidi algorithm, so flip by locale.
   const stepArrow = isRtl ? "←" : "→";
   const pageStyle = { ...styles.page, direction: (isRtl ? "rtl" : "ltr") as "rtl" | "ltr", textAlign: align as "right" | "left" };
+  // @react-pdf does NOT propagate the page's RTL base direction down to Text elements,
+  // so a Text's trailing full stop ends up at the start (right). Spread `...rtl` into
+  // every Arabic text block to set the base direction explicitly. (Empty in LTR.)
+  const rtl = isRtl ? [styles.rtlText] : [];
 
   return (
     <Document title={`${labels.pdfTitle} — ${meta.fileNumber}`}>
@@ -149,30 +182,29 @@ function CaseSummaryDocument({
         <Text style={styles.fileNo}>{meta.fileNumber}</Text>
 
         <View style={styles.metaBox}>
-          <Text style={styles.metaLine}>{meta.subject}</Text>
-          <Text style={styles.metaLine}>
-            {[meta.client, meta.court, meta.caseType, meta.status, meta.filingDate]
-              .filter(Boolean)
-              .join("  ·  ")}
+          <Text style={[styles.metaLine, ...rtl]}>{meta.subject}</Text>
+          <Text style={[styles.metaLine, ...rtl]}>
+            {[meta.client, meta.court, meta.caseType, meta.status].filter(Boolean).join("  ·  ")}
           </Text>
+          {/* The date is its OWN standalone Text marked LTR, so bidi keeps it as
+              "2024-02-20" instead of reordering it to "20-02-2024" inside the RTL line. */}
+          {meta.filingDate ? <Text style={[styles.metaLine, styles.ltrInline]}>{meta.filingDate}</Text> : null}
         </View>
 
-        <Text style={styles.disclaimer}>
+        <Text style={[styles.disclaimer, ...rtl]}>
           {labels.disclaimer} {labels.riskEstimate}
         </Text>
 
         {!!analysis.executiveSummary && (
           <Section title={labels.executiveSummary}>
-            <Text style={styles.paragraph}>{analysis.executiveSummary}</Text>
+            <Text style={[styles.paragraph, ...rtl]}>{analysis.executiveSummary}</Text>
           </Section>
         )}
 
         {analysis.keyFacts.length > 0 && (
           <Section title={labels.keyFacts}>
             {analysis.keyFacts.map((f, i) => (
-              <Text key={i} style={styles.listItem}>
-                {i + 1}. {f}
-              </Text>
+              <ListItem key={i} marker={`${i + 1}.`} text={f} isRtl={isRtl} />
             ))}
           </Section>
         )}
@@ -180,9 +212,7 @@ function CaseSummaryDocument({
         {analysis.legalIssues.length > 0 && (
           <Section title={labels.legalIssues}>
             {analysis.legalIssues.map((s, i) => (
-              <Text key={i} style={styles.listItem}>
-                • {s}
-              </Text>
+              <ListItem key={i} marker="•" text={s} isRtl={isRtl} />
             ))}
           </Section>
         )}
@@ -191,9 +221,9 @@ function CaseSummaryDocument({
           <Section title={labels.relevantLaws}>
             {analysis.relevantLaws.map((l, i) => (
               <View key={i} style={styles.lawRow}>
-                <Text style={styles.lawTitle}>{l.law}</Text>
-                {!!l.article && <Text style={styles.lawArticle}>{l.article}</Text>}
-                {!!l.relevance && <Text style={styles.lawRelevance}>{l.relevance}</Text>}
+                <Text style={[styles.lawTitle, ...rtl]}>{l.law}</Text>
+                {!!l.article && <Text style={[styles.lawArticle, ...rtl]}>{l.article}</Text>}
+                {!!l.relevance && <Text style={[styles.lawRelevance, ...rtl]}>{l.relevance}</Text>}
               </View>
             ))}
           </Section>
@@ -201,26 +231,24 @@ function CaseSummaryDocument({
 
         {(!!analysis.currentStatus || analysis.nextSteps.length > 0) && (
           <Section title={labels.statusNextSteps}>
-            {!!analysis.currentStatus && <Text style={styles.paragraph}>{analysis.currentStatus}</Text>}
+            {!!analysis.currentStatus && <Text style={[styles.paragraph, ...rtl]}>{analysis.currentStatus}</Text>}
             {analysis.nextSteps.map((s, i) => (
-              <Text key={i} style={styles.listItem}>
-                {stepArrow} {s}
-              </Text>
+              <ListItem key={i} marker={stepArrow} text={s} isRtl={isRtl} />
             ))}
           </Section>
         )}
 
         <Section title={labels.riskAssessment}>
-          <Text style={styles.riskHeader}>
+          <Text style={[styles.riskHeader, ...rtl]}>
             {labels.riskLevel} · {labels.scoreLabel}: {analysis.riskAssessment.score}/100
           </Text>
           {!!analysis.riskAssessment.summary && (
-            <Text style={styles.paragraph}>{analysis.riskAssessment.summary}</Text>
+            <Text style={[styles.paragraph, ...rtl]}>{analysis.riskAssessment.summary}</Text>
           )}
           {analysis.riskAssessment.risks.map((r, i) => (
-            <View key={i} style={styles.riskRow}>
+            <View key={i} style={[styles.riskRow, { flexDirection: isRtl ? "row-reverse" : "row" }]}>
               <View style={[styles.dot, { backgroundColor: severityColor(r.severity) }]} />
-              <Text style={styles.listItem}>{r.risk}</Text>
+              <Text style={[styles.listText, ...(isRtl ? [styles.rtlText] : [])]}>{r.risk}</Text>
             </View>
           ))}
         </Section>
@@ -228,11 +256,11 @@ function CaseSummaryDocument({
         {analysis.timeline.length > 0 && (
           <Section title={labels.timeline}>
             {analysis.timeline.map((e, i) => (
-              <View key={i} style={styles.timelineItem}>
+              <View key={i} style={[styles.timelineItem, { flexDirection: isRtl ? "row-reverse" : "row" }]}>
                 <View style={[styles.dot, { backgroundColor: timelineColor(e.type) }]} />
-                <View>
+                <View style={styles.timelineBody}>
                   <Text style={styles.timelineDate}>{e.date}</Text>
-                  <Text style={styles.timelineEvent}>{e.event}</Text>
+                  <Text style={[styles.timelineEvent, ...(isRtl ? [styles.rtlText] : [])]}>{e.event}</Text>
                 </View>
               </View>
             ))}

@@ -209,7 +209,7 @@ export function buildCaseContext(input: CaseGroundingInput): string {
 export function buildSystemPrompt(locale: string): string {
   const languageRule =
     locale === "ar"
-      ? "Write ALL natural-language text in Modern Standard Arabic (executiveSummary, keyFacts, legalIssues, every relevantLaws field, currentStatus, nextSteps, riskAssessment.summary, each risk, every timeline.event and timeline.date)."
+      ? "Write ALL natural-language text in clear, grammatically correct, formal Modern Standard Arabic suitable for a legal document. Use correct spelling and hamza/alef forms (e.g. الأطراف، الإشعار، لا تزال، الأساس، مشروعية), correct gender and number agreement, and precise Arabic legal terminology; produce fluent prose a UAE lawyer would find natural and professional. Keep proper names (people, firms) as provided. This applies to: executiveSummary, keyFacts, legalIssues, every relevantLaws field, currentStatus, nextSteps, riskAssessment.summary, each risk, and every timeline.event and timeline.date."
       : "Write all natural-language text in English.";
 
   return [
