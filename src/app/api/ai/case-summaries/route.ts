@@ -197,6 +197,9 @@ export async function POST(request: NextRequest) {
     case_id: caseId,
     result: analysis,
     model: CASE_SUMMARY_MODEL,
+    // Tag the language so the page can show the summary matching the page locale.
+    // English and Arabic summaries for a case coexist as separate rows.
+    language: locale,
   });
   if (insertErr) {
     console.error("ai_summaries insert failed:", insertErr.message);

@@ -34,7 +34,13 @@ interface CaseRow {
   caseTypeName: string;
   courtName: string;
   clientName: string;
+  // The latest summary IN THE CURRENT PAGE LOCALE (null if none exists yet in this
+  // language, even when one exists in the other language).
   summary: CaseAnalysis | null;
+  // True if the case has a summary in ANY language. Drives the "summarized" visual
+  // state (green check / badge) so a case done in English still reads as summarised
+  // on /ar, and opening it there lazily fills in the Arabic version.
+  hasAnySummary: boolean;
 }
 
 // Timeline dot colour by event type. Crucially NOT accessed without a fallback —
@@ -48,10 +54,18 @@ const timelineTypeConfig: Record<string, { color: string }> = {
 const TIMELINE_FALLBACK = { color: "bg-gray-400" };
 
 export default function CaseSummariesPage() {
-  const t = useTranslations("caseSummaries");
-  const tStatus = useTranslations("cases.statuses");
   const pathname = usePathname();
   const locale = pathname.split("/")[1] || "en";
+  // Remount the view on locale change (key={locale}). A locale switch then becomes a
+  // clean reload in the new language rather than an in-place refetch over state that
+  // still holds the other language — so there is no wrong-language flash, no summary
+  // generated for the old locale leaking into the new view, and no carried-over spinner.
+  return <CaseSummariesView key={locale} locale={locale} />;
+}
+
+function CaseSummariesView({ locale }: { locale: string }) {
+  const t = useTranslations("caseSummaries");
+  const tStatus = useTranslations("cases.statuses");
   const supabase = createClient();
 
   const [cases, setCases] = useState<CaseRow[]>([]);
@@ -70,6 +84,22 @@ export default function CaseSummariesPage() {
   // Fetch real cases + their latest persisted summary. Returns rows; the effect
   // owns the loading/error state so we can apply a stale-response guard.
   const fetchCases = useCallback(async (): Promise<CaseRow[]> => {
+    // Load summaries tolerantly: if the `language` column doesn't exist yet (migration
+    // 00006 not applied), a SELECT naming it errors, which would crash the whole page —
+    // so retry without it and keep loading. Such rows then have no language and are
+    // treated as unknown (they never match a locale, so they regenerate on open).
+    const fetchSummaries = async () => {
+      const withLang = await supabase
+        .from("ai_summaries")
+        .select("case_id, result, language, created_at")
+        .order("created_at", { ascending: false });
+      if (!withLang.error) return withLang;
+      return supabase
+        .from("ai_summaries")
+        .select("case_id, result, created_at")
+        .order("created_at", { ascending: false });
+    };
+
     const [
       { data: caseData, error: caseErr },
       { data: partyData, error: partyErr },
@@ -84,7 +114,7 @@ export default function CaseSummariesPage() {
         .order("created_at", { ascending: false }),
       supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client").order("created_at", { ascending: true }),
       getClients(supabase),
-      supabase.from("ai_summaries").select("case_id, result, created_at").order("created_at", { ascending: false }),
+      fetchSummaries(),
     ]);
 
     if (caseErr) throw caseErr;
@@ -97,10 +127,24 @@ export default function CaseSummariesPage() {
       if (!clientByCase.has(p.case_id)) clientByCase.set(p.case_id, p.party_id);
     });
 
-    // summaryData is ordered created_at desc, so the first row seen per case is the latest.
+    // summaryData is ordered created_at desc, so the first matching row per case is the
+    // latest. Keep TWO things: the latest summary in the CURRENT locale (what we render),
+    // and whether the case has a summary in any language (the "summarised" state).
+    // `language` is absent from the type on the no-column fallback path, so widen the row.
+    const summaryRows = (summaryData ?? []) as Array<{
+      case_id: string;
+      result: unknown;
+      language?: string | null;
+    }>;
     const summaryByCase = new Map<string, CaseAnalysis>();
-    (summaryData ?? []).forEach((s) => {
-      if (!summaryByCase.has(s.case_id) && s.result) {
+    const casesWithAnySummary = new Set<string>();
+    summaryRows.forEach((s) => {
+      casesWithAnySummary.add(s.case_id);
+      // EXACT language match only. A legacy/unknown-language row (NULL, or no column
+      // pre-migration) deliberately matches no locale, so it never renders as the wrong
+      // language — the case still shows as summarised and the current locale's version is
+      // generated on demand when opened.
+      if (s.language === locale && s.result && !summaryByCase.has(s.case_id)) {
         summaryByCase.set(s.case_id, normalizeAnalysis(s.result));
       }
     });
@@ -120,6 +164,7 @@ export default function CaseSummariesPage() {
         courtName: localizedName(court, locale),
         clientName: client ? localizedName(client, locale) || client.name_en || client.name_ar || "" : "",
         summary: summaryByCase.get(c.id) ?? null,
+        hasAnySummary: casesWithAnySummary.has(c.id),
       };
     });
   }, [supabase, locale]);
@@ -130,13 +175,7 @@ export default function CaseSummariesPage() {
     setError(null);
     fetchCases()
       .then((rows) => {
-        if (active) {
-          setCases(rows);
-          // Clear per-card transient state so a stale "not saved"/error banner can't
-          // outlive the summary it described after a refetch (e.g. on locale switch).
-          setUnsavedIds(new Set());
-          setCardErrors({});
-        }
+        if (active) setCases(rows);
       })
       .catch((e) => {
         console.error(e);
@@ -150,7 +189,9 @@ export default function CaseSummariesPage() {
     };
   }, [fetchCases, t]);
 
-  const handleGenerate = async (caseId: string) => {
+  // autoExpand=false is used by the lazy fill-on-open path: the card is already open, so
+  // a completed generation must not re-open it if the user has since collapsed it.
+  const handleGenerate = async (caseId: string, autoExpand = true) => {
     if (generatingIds.has(caseId)) return; // guard double-clicks: avoid double spend + duplicate row
     setGeneratingIds((prev) => new Set(prev).add(caseId));
     setCardErrors((prev) => {
@@ -162,6 +203,8 @@ export default function CaseSummariesPage() {
       const res = await fetch("/api/ai/case-summaries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        // locale is fixed for this mounted view (the page remounts on locale change), so
+        // the result is always in the current language — no mid-flight stale-locale risk.
         body: JSON.stringify({ caseId, locale }),
       });
       // A non-JSON body (e.g. a gateway 504 HTML page) must not throw a raw
@@ -178,8 +221,10 @@ export default function CaseSummariesPage() {
       // Responses are keyed by caseId, so concurrent generations never overwrite
       // each other's results — no stale-response guard needed here.
       const analysis = normalizeAnalysis(data?.analysis);
-      setCases((prev) => prev.map((c) => (c.id === caseId ? { ...c, summary: analysis } : c)));
-      setExpandedId(caseId);
+      setCases((prev) =>
+        prev.map((c) => (c.id === caseId ? { ...c, summary: analysis, hasAnySummary: true } : c))
+      );
+      if (autoExpand) setExpandedId(caseId);
       setUnsavedIds((prev) => {
         const next = new Set(prev);
         if (data?.saved) next.delete(caseId);
@@ -255,6 +300,19 @@ export default function CaseSummariesPage() {
     setExpandedId(expandedId === id ? null : id);
   };
 
+  // Opening a card that is summarised in another language but NOT the current one
+  // lazily generates the current-language version on demand. We only do this when
+  // EXPANDING (not collapsing), when nothing is in flight, and when there is no prior
+  // error for this card (so a failed call shows a manual retry instead of auto-retrying
+  // on every toggle). The first-ever summary for a case stays a manual Generate click.
+  const openCard = (c: CaseRow) => {
+    const willExpand = expandedId !== c.id;
+    toggleExpand(c.id);
+    if (willExpand && !c.summary && c.hasAnySummary && !generatingIds.has(c.id) && !cardErrors[c.id]) {
+      handleGenerate(c.id, false); // already expanding; don't force re-open on completion
+    }
+  };
+
   const DirArrow = locale === "ar" ? ArrowLeft : ArrowRight;
 
   return (
@@ -307,16 +365,16 @@ export default function CaseSummariesPage() {
               <Card key={c.id} className={expandedId === c.id ? "border-black" : ""}>
                 {/* Case Header Row */}
                 <div
-                  className={`flex items-center justify-between p-5 ${c.summary ? "cursor-pointer" : ""}`}
-                  onClick={() => c.summary && toggleExpand(c.id)}
+                  className={`flex items-center justify-between p-5 ${c.hasAnySummary ? "cursor-pointer" : ""}`}
+                  onClick={() => c.hasAnySummary && openCard(c)}
                 >
                   <div className="flex items-start gap-4 flex-1 min-w-0">
                     <div
                       className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                        c.summary ? "bg-black" : "bg-gray-100"
+                        c.hasAnySummary ? "bg-black" : "bg-gray-100"
                       }`}
                     >
-                      {c.summary ? (
+                      {c.hasAnySummary ? (
                         <CheckCircle className="w-5 h-5 text-white" />
                       ) : (
                         <FileText className="w-5 h-5 text-gray-400" />
@@ -335,12 +393,12 @@ export default function CaseSummariesPage() {
                         <Badge
                           variant="outline"
                           className={`text-[10px] ${
-                            c.summary
+                            c.hasAnySummary
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                               : "bg-gray-50 text-gray-500 border-gray-200"
                           }`}
                         >
-                          {c.summary ? t("summaryGenerated") : t("notGenerated")}
+                          {c.hasAnySummary ? t("summaryGenerated") : t("notGenerated")}
                         </Badge>
                       </div>
                       <div className="text-sm font-semibold text-gray-900 mt-1 truncate">{c.subject}</div>
@@ -408,6 +466,15 @@ export default function CaseSummariesPage() {
                           <ChevronDown className="w-5 h-5 text-gray-400" />
                         )}
                       </>
+                    ) : c.hasAnySummary ? (
+                      // Summarised in the OTHER language only. Opening the card lazily
+                      // generates this language's version, so the row just needs to look
+                      // expandable.
+                      expandedId === c.id ? (
+                        <ChevronUp className="w-5 h-5 text-gray-400" />
+                      ) : (
+                        <ChevronDown className="w-5 h-5 text-gray-400" />
+                      )
                     ) : (
                       <Button
                         onClick={(e) => {
@@ -680,6 +747,34 @@ export default function CaseSummariesPage() {
                           </Card>
                         )}
                       </div>
+                    </div>
+                  </CardContent>
+                )}
+
+                {/* Summarised in another language only: lazily filling this language.
+                    openCard() auto-triggers generation; this shows the in-progress
+                    state, or a manual retry if a prior attempt errored. */}
+                {expandedId === c.id && !c.summary && c.hasAnySummary && (
+                  <CardContent className="px-5 pb-6 pt-0">
+                    <Separator className="mb-6" />
+                    <div className="flex flex-col items-center justify-center gap-3 py-8 text-gray-500">
+                      {generating ? (
+                        <>
+                          <Loader2 className="w-6 h-6 animate-spin" />
+                          <span className="text-sm">{t("generating")}</span>
+                        </>
+                      ) : (
+                        <Button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleGenerate(c.id, false);
+                          }}
+                          className="gap-2 bg-black hover:bg-gray-800 text-white"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          {t("generate")}
+                        </Button>
+                      )}
                     </div>
                   </CardContent>
                 )}
