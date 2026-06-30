@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { usePathname } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { getClients, localizedName, type ClientOption } from "@/lib/supabase/queries";
+import { firstEmbed, getClientsByIds, localizedName, type ClientOption } from "@/lib/supabase/queries";
 import { normalizeAnalysis, type CaseAnalysis } from "@/lib/ai/case-summary";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -84,67 +84,118 @@ function CaseSummariesView({ locale }: { locale: string }) {
   // Fetch real cases + their latest persisted summary. Returns rows; the effect
   // owns the loading/error state so we can apply a stale-response guard.
   const fetchCases = useCallback(async (): Promise<CaseRow[]> => {
-    // Load summaries tolerantly: if the `language` column doesn't exist yet (migration
-    // 00006 not applied), a SELECT naming it errors, which would crash the whole page —
-    // so retry without it and keep loading. Such rows then have no language and are
-    // treated as unknown (they never match a locale, so they regenerate on open).
+    // Summaries (the page's CORE data) via two cheap reads instead of one heavy one:
+    //  (a) an INDEX of (case_id, language) for every case that has ANY summary — drives the
+    //      "summarised" state without transferring a single result JSONB;
+    //  (b) the current-locale results only (case_id, result, filtered by language) — the
+    //      payload we actually render. The old single query also pulled the OTHER language's
+    //      full result JSONB on every load just to flip a boolean.
+    // Both prefer the latest_ai_summaries view (00007) and fall back to the base table on ANY
+    // view error — a missing view (PGRST205), a skipped GRANT on a partial migration apply
+    // (42501), a stale PostgREST schema cache, etc. The base table is the source of truth, so
+    // that fallback is always correct; only a real BASE-table error surfaces. The pre-00006
+    // language-column fallback is guarded narrowly on 42703 (so locale matching isn't dropped
+    // on a transient error, which would auto-regenerate = wasted spend).
+    const fetchSummaryIndex = async (): Promise<{ case_id: string; language: string | null }[]> => {
+      const view = await supabase.from("latest_ai_summaries").select("case_id, language");
+      if (!view.error) return (view.data ?? []) as { case_id: string; language: string | null }[];
+      const base = await supabase.from("ai_summaries").select("case_id, language");
+      if (!base.error) return (base.data ?? []) as { case_id: string; language: string | null }[];
+      if (base.error.code !== "42703") throw base.error;
+      const noLang = await supabase.from("ai_summaries").select("case_id");
+      if (noLang.error) throw noLang.error;
+      return (noLang.data ?? []).map((r) => ({ case_id: (r as { case_id: string }).case_id, language: null }));
+    };
+    const fetchLocaleSummaries = async (): Promise<{ case_id: string; result: unknown }[]> => {
+      const view = await supabase
+        .from("latest_ai_summaries")
+        .select("case_id, result")
+        .eq("language", locale)
+        .order("created_at", { ascending: false });
+      if (!view.error) return (view.data ?? []) as { case_id: string; result: unknown }[];
+      const base = await supabase
+        .from("ai_summaries")
+        .select("case_id, result")
+        .eq("language", locale)
+        .order("created_at", { ascending: false });
+      if (!base.error) return (base.data ?? []) as { case_id: string; result: unknown }[];
+      if (base.error.code !== "42703") throw base.error;
+      return []; // no language column -> nothing matches this locale yet (regenerate on open)
+    };
     const fetchSummaries = async () => {
-      const withLang = await supabase
-        .from("ai_summaries")
-        .select("case_id, result, language, created_at")
-        .order("created_at", { ascending: false });
-      if (!withLang.error) return withLang;
-      return supabase
-        .from("ai_summaries")
-        .select("case_id, result, created_at")
-        .order("created_at", { ascending: false });
+      const [index, localeRows] = await Promise.all([fetchSummaryIndex(), fetchLocaleSummaries()]);
+      return { index, localeRows };
     };
 
-    const [
-      { data: caseData, error: caseErr },
-      { data: partyData, error: partyErr },
-      clientList,
-      { data: summaryData, error: summaryErr },
-    ] = await Promise.all([
+    // cases + parties + summaries are independent. Clients depend on parties (we only fetch
+    // the clients a case references), so we chain the clients read off the parties promise —
+    // that overlaps it with cases + summaries instead of running it as an extra serial
+    // round-trip afterwards. Each independent read is wrapped in an async IIFE so it is a
+    // single real Promise (a Supabase builder re-executes if awaited twice, and partiesPromise
+    // is consumed both by the clients chain and by allSettled).
+    const casesPromise = (async () =>
       supabase
         .from("cases")
         .select(
           "id, file_number, subject, status, filing_date, case_type:case_type_id(name_en,name_ar), court:court_id(name_en,name_ar)"
         )
-        .order("created_at", { ascending: false }),
-      supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client").order("created_at", { ascending: true }),
-      getClients(supabase),
-      fetchSummaries(),
+        .order("created_at", { ascending: false }))();
+    const partiesPromise = (async () =>
+      supabase
+        .from("case_parties")
+        .select("case_id, party_id")
+        .eq("party_type", "client")
+        .order("created_at", { ascending: true }))();
+    const summariesPromise = fetchSummaries();
+    const clientsPromise = (async () => {
+      const parties = await partiesPromise;
+      if (parties.error || !parties.data) return { data: [] as ClientOption[], error: parties.error ?? null };
+      return getClientsByIds(supabase, parties.data.map((p) => p.party_id));
+    })();
+
+    const [casesRes, partiesRes, summariesRes, clientsRes] = await Promise.allSettled([
+      casesPromise,
+      partiesPromise,
+      summariesPromise,
+      clientsPromise,
     ]);
 
+    // Cases are essential — without the list there is nothing to render.
+    if (casesRes.status === "rejected") throw casesRes.reason;
+    const { data: caseData, error: caseErr } = casesRes.value;
     if (caseErr) throw caseErr;
-    if (partyErr) throw partyErr;
-    if (summaryErr) throw summaryErr;
 
-    const clientById = new Map<string, ClientOption>(clientList.map((c) => [c.id, c]));
+    // Summaries are also core: degrading them to "none" would make already-summarised cases
+    // show the primary Generate CTA, and a click would re-pay gpt-4.1 for an existing summary.
+    // So a genuine summaries-read failure surfaces a (free, retryable) page-level error.
+    if (summariesRes.status === "rejected") throw summariesRes.reason;
+    const { index: summaryIndex, localeRows } = summariesRes.value;
+
+    // Parties + clients are enrichment: a failure only blanks the client name, so degrade.
+    const partyData =
+      partiesRes.status === "fulfilled" && !partiesRes.value.error ? partiesRes.value.data : null;
+    if (partiesRes.status === "rejected") console.error("case_parties load failed (degrading):", partiesRes.reason);
+    else if (partiesRes.value.error) console.error("case_parties load failed (degrading):", partiesRes.value.error);
+
+    const clientById = new Map<string, ClientOption>();
+    if (clientsRes.status === "rejected") console.error("clients load failed (degrading):", clientsRes.reason);
+    else if (clientsRes.value.error) console.error("clients load failed (degrading):", clientsRes.value.error);
+    else clientsRes.value.data.forEach((c) => clientById.set(c.id, c));
+
+    // Map each case to its first client party.
     const clientByCase = new Map<string, string>();
     (partyData ?? []).forEach((p) => {
       if (!clientByCase.has(p.case_id)) clientByCase.set(p.case_id, p.party_id);
     });
 
-    // summaryData is ordered created_at desc, so the first matching row per case is the
-    // latest. Keep TWO things: the latest summary in the CURRENT locale (what we render),
-    // and whether the case has a summary in any language (the "summarised" state).
-    // `language` is absent from the type on the no-column fallback path, so widen the row.
-    const summaryRows = (summaryData ?? []) as Array<{
-      case_id: string;
-      result: unknown;
-      language?: string | null;
-    }>;
+    // hasAnySummary comes from the index (any language); the rendered summary comes from the
+    // locale rows (already filtered to the current locale, latest-first — so the first row
+    // per case is the latest in this language). A case summarised only in the OTHER language
+    // appears in the index (-> "summarised") but not in localeRows (-> lazily generated on open).
+    const casesWithAnySummary = new Set<string>(summaryIndex.map((r) => r.case_id));
     const summaryByCase = new Map<string, CaseAnalysis>();
-    const casesWithAnySummary = new Set<string>();
-    summaryRows.forEach((s) => {
-      casesWithAnySummary.add(s.case_id);
-      // EXACT language match only. A legacy/unknown-language row (NULL, or no column
-      // pre-migration) deliberately matches no locale, so it never renders as the wrong
-      // language — the case still shows as summarised and the current locale's version is
-      // generated on demand when opened.
-      if (s.language === locale && s.result && !summaryByCase.has(s.case_id)) {
+    localeRows.forEach((s) => {
+      if (s.result && !summaryByCase.has(s.case_id)) {
         summaryByCase.set(s.case_id, normalizeAnalysis(s.result));
       }
     });
@@ -152,8 +203,8 @@ function CaseSummariesView({ locale }: { locale: string }) {
     return (caseData ?? []).map((c) => {
       const clientId = clientByCase.get(c.id) ?? null;
       const client = clientId ? clientById.get(clientId) : null;
-      const ct = Array.isArray(c.case_type) ? c.case_type[0] : c.case_type;
-      const court = Array.isArray(c.court) ? c.court[0] : c.court;
+      const ct = firstEmbed(c.case_type);
+      const court = firstEmbed(c.court);
       return {
         id: c.id,
         file_number: c.file_number,
@@ -215,7 +266,22 @@ function CaseSummariesView({ locale }: { locale: string }) {
           const seconds = typeof data?.retryAfter === "number" ? data.retryAfter : 60;
           throw new Error(t("rateLimited", { seconds }));
         }
-        throw new Error(data?.error || t("errorGenerate"));
+        // The route returns English strings plus a machine-readable `code`. Map the code to a
+        // LOCALIZED message — this keeps EN/AR parity AND the specificity a bare status would
+        // lose (e.g. a server misconfig that won't fix on retry vs. a transient cutoff that
+        // might). Fall back by status, then to a generic message, when no known code is present.
+        const byCode: Record<string, string> = {
+          ai_not_configured: "errorNotConfigured",
+          unauthenticated: "errorAuth",
+          case_not_found: "errorNotFound",
+          case_load_failed: "errorLoadCase",
+          data_load_failed: "errorLoadCase",
+          refused: "errorRefused",
+        };
+        const key =
+          (typeof data?.code === "string" && byCode[data.code]) ||
+          (res.status === 404 ? "errorNotFound" : res.status === 422 ? "errorRefused" : "errorGenerate");
+        throw new Error(t(key));
       }
 
       // Responses are keyed by caseId, so concurrent generations never overwrite

@@ -4,7 +4,7 @@
 // flow is explicit, per the project's "keep the code plain" rule. RLS scopes
 // every read to the logged-in user's tenant, so callers never filter by tenant_id.
 
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 
 export interface LookupOption {
   id: string;
@@ -41,6 +41,15 @@ export interface UnitOption {
   id: string;
   building_id: string;
   unit_no: string;
+}
+
+/** A Supabase FK embed (e.g. `case_type:case_type_id(name_en,name_ar)`) comes back as a
+ *  single object OR a one-element array depending on how PostgREST infers the
+ *  relationship. Normalize to one object (or null). Shared so the route and the page
+ *  flatten embeds identically instead of each re-implementing the array/object check. */
+export function firstEmbed<T>(embed: T | T[] | null | undefined): T | null {
+  if (Array.isArray(embed)) return embed[0] ?? null;
+  return embed ?? null;
 }
 
 /** Localize a lookup/entity name, falling back to English when the Arabic value is absent. */
@@ -81,6 +90,29 @@ export async function getClients(supabase: SupabaseClient): Promise<ClientOption
     .order("name_en", { ascending: true });
   if (error) throw error;
   return data ?? [];
+}
+
+/** Resolve a specific set of clients by id (shared by the case-summaries route + page so
+ *  the `id, name_en, name_ar` -> ClientOption select contract lives in one place). The ids
+ *  are deduped, and the `in.()` list is CHUNKED so a case list referencing many distinct
+ *  clients can't blow past the GET URL / URI-length limit (414) the way one giant IN would.
+ *  Returns a `{ data, error }` shape (not a throw) so callers can fold it into their own
+ *  error handling — the route degrades grounding, the page degrades the client name. */
+export async function getClientsByIds(
+  supabase: SupabaseClient,
+  ids: string[]
+): Promise<{ data: ClientOption[]; error: PostgrestError | null }> {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return { data: [], error: null };
+  const CHUNK = 100; // ~100 UUIDs keeps the in.() query string well under typical URL caps
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += CHUNK) chunks.push(unique.slice(i, i + CHUNK));
+  const results = await Promise.all(
+    chunks.map((c) => supabase.from("clients").select("id, name_en, name_ar").in("id", c))
+  );
+  const firstErr = results.find((r) => r.error)?.error ?? null;
+  if (firstErr) return { data: [], error: firstErr };
+  return { data: results.flatMap((r) => (r.data ?? []) as ClientOption[]), error: null };
 }
 
 export async function getOpponents(supabase: SupabaseClient): Promise<OpponentOption[]> {

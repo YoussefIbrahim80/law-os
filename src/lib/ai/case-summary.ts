@@ -143,7 +143,11 @@ export interface CaseGroundingInput {
   clients: string[];
   opponents: string[];
   caseNotesField?: string | null; // cases.notes free text
-  notes: string[]; // case_notes rows
+  notes: string[]; // case_notes rows (already capped to the newest MAX_NOTES by the route)
+  /** The TRUE total number of case_notes for this case, even though `notes` only carries
+   *  the newest MAX_NOTES. Lets the grounding state an accurate "showing X of Y" so the
+   *  model knows the history is partial. Falls back to notes.length when absent. */
+  totalNotes?: number;
 }
 
 function fieldOrUnknown(v: unknown): string {
@@ -153,13 +157,22 @@ function fieldOrUnknown(v: unknown): string {
 }
 
 function truncate(s: string, max: number): string {
-  return s.length > max ? s.slice(0, max) + "…" : s;
+  if (s.length <= max) return s;
+  // Don't cut between a UTF-16 surrogate pair: if the last kept unit is a high
+  // surrogate, its low surrogate sits at `max`, so slicing there would emit a lone
+  // surrogate (a � replacement char) into the grounding. Drop the half pair instead.
+  let end = max;
+  const code = s.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return s.slice(0, end) + "…";
 }
 
 // Bound how much free text we send. gpt-4.1's context window is huge, but there's
 // no value in shipping an unbounded note history — it only inflates token cost.
 const MAX_DESCRIPTION_CHARS = 4000;
-const MAX_NOTES = 30;
+/** The route should only fetch this many of the most recent notes (exported so the
+ *  DB query LIMIT and this slice bound can't drift apart). */
+export const MAX_NOTES = 30;
 const MAX_NOTE_CHARS = 1000;
 const MAX_TOTAL_NOTE_CHARS = 12000;
 
@@ -184,20 +197,32 @@ export function buildCaseContext(input: CaseGroundingInput): string {
   if (input.notes.length) {
     lines.push("Case notes (chronological):");
     const recent = input.notes.slice(-MAX_NOTES);
-    if (input.notes.length > recent.length) {
-      lines.push(`  (showing the ${recent.length} most recent of ${input.notes.length} notes)`);
-    }
+    // Fill the character budget from the NEWEST notes backward. The latest hearings /
+    // orders drive currentStatus + nextSteps, so on a note-heavy case they must never be
+    // the ones dropped (the old forward fill consumed the budget on the OLDEST notes and
+    // silently omitted the newest). We pick which notes fit here, then render them in
+    // chronological order below so the model still reads them as a timeline.
+    const texts = recent.map((n) => truncate(n, MAX_NOTE_CHARS));
     let used = 0;
-    let shown = 0;
-    for (const note of recent) {
-      const text = truncate(note, MAX_NOTE_CHARS);
-      if (used + text.length > MAX_TOTAL_NOTE_CHARS) {
-        lines.push(`  (${recent.length - shown} more notes omitted to fit the length limit)`);
-        break;
-      }
-      shown += 1;
-      used += text.length;
-      lines.push(`  ${shown}. ${text}`);
+    let firstKept = texts.length; // index of the oldest note that still fits the budget
+    for (let i = texts.length - 1; i >= 0; i -= 1) {
+      // Always include the newest note (i === last); for older ones, stop once full.
+      if (i < texts.length - 1 && used + texts[i].length > MAX_TOTAL_NOTE_CHARS) break;
+      used += texts[i].length;
+      firstKept = i;
+    }
+    const shown = texts.length - firstKept;
+    // State the ACCURATE "X of Y" so the model knows the history is partial. Y is the true
+    // total (input.totalNotes), which can exceed what we render for two reasons: the route
+    // only fetches the newest MAX_NOTES rows, and the character budget can drop more of the
+    // oldest within those. Either way the NEWEST notes are the ones kept, so the model is
+    // told it's seeing the most recent slice — never misled into assuming it has everything.
+    const total = input.totalNotes ?? input.notes.length;
+    if (total > shown) {
+      lines.push(`  (showing the ${shown} most recent of ${total} notes; older ones omitted)`);
+    }
+    for (let i = firstKept; i < texts.length; i += 1) {
+      lines.push(`  ${i - firstKept + 1}. ${texts[i]}`);
     }
   } else {
     lines.push("Case notes (chronological): (none)");
@@ -244,11 +269,15 @@ export function normalizeAnalysis(raw: unknown): CaseAnalysis {
   const ra = (r.riskAssessment ?? {}) as Record<string, unknown>;
 
   // Default a missing score to a NEUTRAL 50 (0 would mean "weakest / highest risk"
-  // and contradict the level). Derive level FROM the clamped score so the ring
-  // colour, the badge and the number can never disagree — the prompt asks the model
-  // for this, but we enforce it rather than trust it.
-  const scoreNum = Number(ra.score);
-  const score = Number.isFinite(scoreNum) ? Math.max(0, Math.min(100, Math.round(scoreNum))) : 50;
+  // and contradict the level). Only an actual finite number counts as present: a
+  // persisted row with score: null must NOT slip through, because Number(null) === 0
+  // is finite and would render an alarming red 0/100 "High Risk". Derive level FROM the
+  // clamped score so the ring colour, the badge and the number can never disagree — the
+  // prompt asks the model for this, but we enforce it rather than trust it.
+  const score =
+    typeof ra.score === "number" && Number.isFinite(ra.score)
+      ? Math.max(0, Math.min(100, Math.round(ra.score)))
+      : 50;
   const level: "high" | "medium" | "low" = score >= 67 ? "low" : score >= 34 ? "medium" : "high";
 
   const asStringArray = (v: unknown): string[] =>

@@ -12,10 +12,11 @@
 import OpenAI from "openai";
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { localizedName } from "@/lib/supabase/queries";
+import { localizedName, firstEmbed, getClientsByIds } from "@/lib/supabase/queries";
 import {
   CASE_SUMMARY_MODEL,
   CASE_SUMMARY_MAX_TOKENS,
+  MAX_NOTES,
   caseAnalysisResponseFormat,
   buildCaseContext,
   buildSystemPrompt,
@@ -25,13 +26,6 @@ import {
 
 export const runtime = "nodejs";
 
-// An FK embed (case_type:case_type_id(...)) can come back as an object OR a
-// single-element array depending on the relationship — normalise to one object.
-type LookupEmbed = { name_en: string | null; name_ar: string | null } | null;
-function one(embed: LookupEmbed | LookupEmbed[]): LookupEmbed {
-  return Array.isArray(embed) ? (embed[0] ?? null) : embed;
-}
-
 export async function POST(request: NextRequest) {
   // 1. Parse + validate the request body.
   const body = (await request.json().catch(() => null)) as
@@ -40,11 +34,14 @@ export async function POST(request: NextRequest) {
   const caseId = typeof body?.caseId === "string" ? body.caseId : "";
   const locale = body?.locale === "ar" ? "ar" : "en";
   if (!caseId) {
-    return Response.json({ error: "Missing caseId." }, { status: 400 });
+    return Response.json({ error: "Missing caseId.", code: "missing_case_id" }, { status: 400 });
   }
 
   if (!process.env.OPENAI_API_KEY) {
-    return Response.json({ error: "AI is not configured on the server." }, { status: 500 });
+    return Response.json(
+      { error: "AI is not configured on the server.", code: "ai_not_configured" },
+      { status: 500 }
+    );
   }
 
   const supabase = await createClient();
@@ -55,7 +52,7 @@ export async function POST(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) {
-    return Response.json({ error: "Not authenticated." }, { status: 401 });
+    return Response.json({ error: "Not authenticated.", code: "unauthenticated" }, { status: 401 });
   }
 
   // 2b. Rate limit (denial-of-wallet guard). The counter is atomic + persistent in
@@ -71,7 +68,7 @@ export async function POST(request: NextRequest) {
   } else if (rl && rl.allowed === false) {
     const retryAfter = typeof rl.retry_after === "number" ? rl.retry_after : 60;
     return Response.json(
-      { error: "Rate limit exceeded. Please slow down.", retryAfter },
+      { error: "Rate limit exceeded. Please slow down.", code: "rate_limited", retryAfter },
       { status: 429, headers: { "Retry-After": String(retryAfter) } }
     );
   }
@@ -86,11 +83,13 @@ export async function POST(request: NextRequest) {
     .maybeSingle();
 
   if (caseErr) {
+    // A read failure is server-side (502), like the parties/notes failures below — and
+    // distinct from the genuine 400 ("Missing caseId") above, which is a client error.
     console.error("case load failed:", caseErr.message);
-    return Response.json({ error: "Failed to load the case." }, { status: 400 });
+    return Response.json({ error: "Failed to load the case.", code: "case_load_failed" }, { status: 502 });
   }
   if (!caseRow) {
-    return Response.json({ error: "Case not found." }, { status: 404 });
+    return Response.json({ error: "Case not found.", code: "case_not_found" }, { status: 404 });
   }
 
   // 4. Load parties (clients + opponents) and notes in parallel.
@@ -101,20 +100,32 @@ export async function POST(request: NextRequest) {
     .order("created_at", { ascending: true });
   if (partiesErr) {
     console.error("case_parties load failed:", partiesErr.message);
-    return Response.json({ error: "Failed to load case data." }, { status: 502 });
+    return Response.json({ error: "Failed to load case data.", code: "data_load_failed" }, { status: 502 });
   }
 
   const clientIds = (parties ?? []).filter((p) => p.party_type === "client").map((p) => p.party_id);
   const opponentIds = (parties ?? []).filter((p) => p.party_type === "opponent").map((p) => p.party_id);
 
   const [clientsRes, opponentsRes, notesRes] = await Promise.all([
-    clientIds.length
-      ? supabase.from("clients").select("id, name_en, name_ar").in("id", clientIds)
-      : Promise.resolve({ data: [] as { id: string; name_en: string; name_ar: string | null }[], error: null }),
+    getClientsByIds(supabase, clientIds),
     opponentIds.length
       ? supabase.from("opponents").select("id, name_en, name_ar").in("id", opponentIds)
       : Promise.resolve({ data: [] as { id: string; name_en: string; name_ar: string | null }[], error: null }),
-    supabase.from("case_notes").select("text, created_at").eq("case_id", caseId).order("created_at", { ascending: true }),
+    // Fetch only the most recent notes (newest first) instead of the whole history —
+    // buildCaseContext keeps just the last MAX_NOTES anyway. `count: "exact"` still returns
+    // the TRUE total (it ignores the LIMIT) so the grounding can state an accurate "X of Y".
+    // `neq("text", "")` excludes empty-string rows from BOTH the count and the LIMIT window,
+    // so blank notes can't inflate the "of Y" total or push real notes out of the newest-30.
+    // `id desc` is a deterministic tiebreaker so notes sharing a created_at (bulk insert)
+    // always pick the same window + order. Reversed back to chronological below.
+    supabase
+      .from("case_notes")
+      .select("text, created_at", { count: "exact" })
+      .eq("case_id", caseId)
+      .neq("text", "")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(MAX_NOTES),
   ]);
 
   // Distinguish a genuine read failure from a legitimately-empty result: only a
@@ -123,7 +134,7 @@ export async function POST(request: NextRequest) {
   const groundingErr = clientsRes.error || opponentsRes.error || notesRes.error;
   if (groundingErr) {
     console.error("grounding load failed:", groundingErr.message);
-    return Response.json({ error: "Failed to load case data." }, { status: 502 });
+    return Response.json({ error: "Failed to load case data.", code: "data_load_failed" }, { status: 502 });
   }
 
   // 5. Assemble the grounding input (localised labels so an Arabic summary gets
@@ -132,8 +143,8 @@ export async function POST(request: NextRequest) {
     fileNumber: caseRow.file_number,
     caseUid: caseRow.case_uid,
     subject: caseRow.subject,
-    caseType: localizedName(one(caseRow.case_type), locale) || null,
-    court: localizedName(one(caseRow.court), locale) || null,
+    caseType: localizedName(firstEmbed(caseRow.case_type), locale) || null,
+    court: localizedName(firstEmbed(caseRow.court), locale) || null,
     status: caseRow.status,
     filingDate: caseRow.filing_date,
     financialClaim: caseRow.financial_claim,
@@ -143,7 +154,11 @@ export async function POST(request: NextRequest) {
     clients: (clientsRes.data ?? []).map((c) => localizedName(c, locale) || c.name_en || c.name_ar || "").filter(Boolean),
     opponents: (opponentsRes.data ?? []).map((o) => localizedName(o, locale) || o.name_en || o.name_ar || "").filter(Boolean),
     caseNotesField: caseRow.notes,
-    notes: (notesRes.data ?? []).map((n) => n.text).filter(Boolean),
+    // The query returns newest-first (so the LIMIT keeps the latest); reverse to
+    // chronological so buildCaseContext presents the notes oldest-to-newest.
+    notes: (notesRes.data ?? []).map((n) => n.text).filter(Boolean).reverse(),
+    // The true total (ignores the LIMIT) so the grounding states an accurate "X of Y".
+    totalNotes: notesRes.count ?? undefined,
   };
 
   // 6. Call OpenAI with Structured Outputs (strict json_schema).
@@ -162,7 +177,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (e) {
     console.error("OpenAI request failed:", e);
-    return Response.json({ error: "The AI request failed. Please try again." }, { status: 502 });
+    return Response.json({ error: "The AI request failed. Please try again.", code: "ai_failed" }, { status: 502 });
   }
 
   const choice = completion.choices[0];
@@ -171,21 +186,30 @@ export async function POST(request: NextRequest) {
   // 7. Structured Outputs can return a safety `refusal` instead of JSON content.
   const refusal = (message as { refusal?: string | null } | undefined)?.refusal;
   if (refusal) {
-    return Response.json({ error: refusal }, { status: 422 });
+    // Log the raw refusal for debugging; the page shows a localized generic message instead
+    // (the refusal text is OpenAI's safety output and is not guaranteed to be in the locale).
+    console.error("OpenAI refused to generate the summary:", refusal);
+    return Response.json({ error: refusal, code: "refused" }, { status: 422 });
   }
   // A "length" finish means the JSON was cut off and won't parse.
   if (choice?.finish_reason === "length") {
-    return Response.json({ error: "The summary was too long and got cut off. Please try again." }, { status: 502 });
+    return Response.json(
+      { error: "The summary was too long and got cut off. Please try again.", code: "ai_truncated" },
+      { status: 502 }
+    );
   }
   if (!message?.content) {
-    return Response.json({ error: "The AI returned an empty response." }, { status: 502 });
+    return Response.json({ error: "The AI returned an empty response.", code: "ai_empty" }, { status: 502 });
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(message.content);
   } catch {
-    return Response.json({ error: "The AI returned malformed output. Please try again." }, { status: 502 });
+    return Response.json(
+      { error: "The AI returned malformed output. Please try again.", code: "ai_malformed" },
+      { status: 502 }
+    );
   }
 
   const analysis = normalizeAnalysis(parsed);
