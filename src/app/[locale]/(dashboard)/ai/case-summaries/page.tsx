@@ -1,427 +1,385 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { useTranslations } from "next-intl";
 import { usePathname } from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
+import { firstEmbed, getClientsByIds, localizedName, type ClientOption } from "@/lib/supabase/queries";
+import { normalizeAnalysis, type CaseAnalysis } from "@/lib/ai/case-summary";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Progress } from "@/components/ui/progress";
 import {
   FileText,
   Sparkles,
-  Download,
   ChevronDown,
   ChevronUp,
-  Clock,
   CheckCircle,
   AlertTriangle,
-  Scale,
-  BookOpen,
-  ListOrdered,
   Shield,
   CalendarClock,
   ArrowRight,
-  Zap,
-  Hash,
-  Target,
+  ArrowLeft,
   FileDown,
   Loader2,
 } from "lucide-react";
 
-interface CaseSummary {
+interface CaseRow {
   id: string;
-  fileNumber: string;
+  file_number: string;
   subject: string;
-  client: string;
-  court: string;
-  type: string;
   status: string;
-  filingDate: string;
-  generated: boolean;
-  executiveSummary: string;
-  keyFacts: string[];
-  legalIssues: string[];
-  relevantLaws: { law: string; article: string; relevance: string }[];
-  currentStatus: string;
-  nextSteps: string[];
-  riskAssessment: {
-    level: "high" | "medium" | "low";
-    score: number;
-    summary: string;
-    risks: { risk: string; severity: "high" | "medium" | "low" }[];
-  };
-  timeline: { date: string; event: string; type: "filing" | "hearing" | "order" | "milestone" }[];
+  filing_date: string | null;
+  caseTypeName: string;
+  courtName: string;
+  clientName: string;
+  // The latest summary IN THE CURRENT PAGE LOCALE (null if none exists yet in this
+  // language, even when one exists in the other language).
+  summary: CaseAnalysis | null;
+  // True if the case has a summary in ANY language. Drives the "summarized" visual
+  // state (green check / badge) so a case done in English still reads as summarised
+  // on /ar, and opening it there lazily fills in the Arabic version.
+  hasAnySummary: boolean;
 }
 
-const caseSummaries: CaseSummary[] = [
-  {
-    id: "1",
-    fileNumber: "CIV-2026-04218",
-    subject: "Breach of Construction Contract — Al Reem Island Development",
-    client: "Emirates Construction Group LLC",
-    court: "Abu Dhabi Court of First Instance",
-    type: "Civil — Contract Dispute",
-    status: "Active",
-    filingDate: "March 12, 2026",
-    generated: true,
-    executiveSummary:
-      "Emirates Construction Group LLC ('ECG') has filed a civil claim against Horizon Developments PJSC for breach of a construction contract valued at AED 48 million for the Al Reem Island mixed-use development project. ECG alleges that Horizon failed to make progress payments for phases 3 and 4 of the project despite ECG completing 78% of the contracted scope. The total outstanding amount, including retention money, penalty interest, and variation orders, is claimed at AED 14.2 million. The defendant has counterclaimed AED 3.8 million for alleged construction defects and delays. Based on the engineering reports and contractual documentation, ECG holds a strong position with an estimated 73% probability of success. The case is currently at the evidence exchange stage, with the first substantive hearing scheduled for June 2026.",
-    keyFacts: [
-      "Construction contract executed on April 15, 2024, for AED 48 million covering design and build of a 22-story mixed-use tower on Al Reem Island, Abu Dhabi",
-      "ECG completed 78% of contracted works per independent engineer's assessment (Certificate No. 12, dated January 2026)",
-      "Horizon Developments ceased payment after Invoice #8 (October 2025), leaving AED 11.4 million in unpaid progress payments",
-      "Variation orders #VO-003 through #VO-007, valued at AED 2.8 million, were approved by Horizon's project manager but remain unpaid",
-      "Horizon issued a termination notice on February 1, 2026, citing alleged delays — however, the project was ahead of the contractual milestone schedule",
-      "Independent structural engineer report confirms no construction defects at the claimed locations",
-      "ECG served a formal payment demand notice per Clause 14.7 of the contract on December 15, 2025, giving 28 days to cure the breach",
-      "Total claim: AED 11.4M (unpaid invoices) + AED 2.8M (variation orders) = AED 14.2M plus 9% contractual interest",
-    ],
-    legalIssues: [
-      "Whether Horizon's failure to make progress payments constitutes a material breach under Clause 14.6 of the contract",
-      "Validity of Horizon's termination notice under UAE Civil Code Article 267 — was there a legitimate ground?",
-      "Enforceability of the variation orders absent formal written approval from the client's authorized representative",
-      "Quantum of damages: whether contractual interest at 9% per annum or statutory rate applies",
-      "Horizon's counterclaim for construction defects: admissibility of the defendant's expert report vs. independent assessment",
-      "Application of the 'pay-when-paid' clause in the subcontractor chain and its effect on direct claims",
-    ],
-    relevantLaws: [
-      {
-        law: "UAE Civil Code (Federal Law No. 5 of 1985)",
-        article: "Articles 246–271",
-        relevance: "Governs contractual obligations, breach, and remedies including specific performance and damages",
-      },
-      {
-        law: "UAE Civil Code",
-        article: "Article 386",
-        relevance: "Establishes right to compensatory damages for breach of contract, including lost profits and consequential losses",
-      },
-      {
-        law: "UAE Civil Code",
-        article: "Article 390",
-        relevance: "Penalty clause provisions — court may adjust agreed damages if disproportionate to actual loss",
-      },
-      {
-        law: "FIDIC Red Book (1999 Edition)",
-        article: "Clause 14.6–14.8",
-        relevance: "Contractual payment terms, interest on overdue amounts, and termination rights for non-payment",
-      },
-      {
-        law: "Abu Dhabi Judicial Department Circular No. 3/2024",
-        article: "Sections 4–7",
-        relevance: "Expert appointment procedures and admissibility of engineering reports in construction disputes",
-      },
-    ],
-    currentStatus:
-      "Case is at the evidence exchange stage. Both parties have submitted initial pleadings. ECG has filed its statement of claim with 47 supporting documents. Horizon's statement of defense and counterclaim was filed on April 28, 2026. The court has ordered mutual document disclosure by May 30, 2026.",
-    nextSteps: [
-      "Complete document disclosure and serve all evidence bundles by May 30, 2026",
-      "File a reply to the counterclaim addressing the alleged construction defects by June 10, 2026",
-      "Request court appointment of an independent engineering expert to assess the defect claims",
-      "Prepare for the first substantive hearing on June 22, 2026 — focus on establishing the payment timeline",
-      "Consider filing an interim payment application for the undisputed portion (AED 8.6M) per FIDIC Clause 14.8",
-    ],
-    riskAssessment: {
-      level: "medium",
-      score: 68,
-      summary:
-        "Moderate risk profile. Strong evidence on the main claim but the counterclaim introduces uncertainty. The variation order documentation is the weakest element.",
-      risks: [
-        { risk: "Variation orders #VO-005 and #VO-007 lack formal written approval from the client's authorized signatory", severity: "high" },
-        { risk: "Counterclaim for construction defects may reduce the net award by AED 1.2–2.5M if partially upheld", severity: "medium" },
-        { risk: "Court-appointed expert may require 4–6 months for a comprehensive site inspection, delaying judgment", severity: "medium" },
-        { risk: "Horizon may seek to set off the counterclaim against the main claim, complicating enforcement", severity: "low" },
-      ],
-    },
-    timeline: [
-      { date: "April 15, 2024", event: "Construction contract executed between ECG and Horizon Developments", type: "milestone" },
-      { date: "October 12, 2025", event: "Last payment received from Horizon (Invoice #8 — AED 4.2M)", type: "milestone" },
-      { date: "December 15, 2025", event: "ECG serves formal payment demand notice per Clause 14.7", type: "filing" },
-      { date: "February 1, 2026", event: "Horizon issues termination notice citing alleged delays", type: "order" },
-      { date: "March 12, 2026", event: "ECG files civil claim with Abu Dhabi Court of First Instance", type: "filing" },
-      { date: "April 28, 2026", event: "Horizon files statement of defense and AED 3.8M counterclaim", type: "filing" },
-      { date: "May 30, 2026", event: "Mutual document disclosure deadline", type: "milestone" },
-      { date: "June 22, 2026", event: "First substantive hearing scheduled", type: "hearing" },
-    ],
-  },
-  {
-    id: "2",
-    fileNumber: "LAB-2026-01893",
-    subject: "Wrongful Termination & End-of-Service Gratuity Claim",
-    client: "Ahmed bin Khalid Al Mansoori",
-    court: "Dubai Labour Court",
-    type: "Labour — Employment Dispute",
-    status: "Active",
-    filingDate: "January 28, 2026",
-    generated: true,
-    executiveSummary:
-      "Ahmed bin Khalid Al Mansoori ('the Employee') has filed a labour claim against Pinnacle Financial Services LLC ('the Employer') following his termination on December 22, 2025, after 8 years and 4 months of continuous service. The Employee was serving as Senior Vice President of Corporate Banking with a monthly salary of AED 45,000 plus benefits. The termination was effected without prior written warning, without stated cause, and in contravention of the notice period required under Article 43 of UAE Federal Decree-Law No. 33 of 2021. The total claim is valued at AED 891,500 covering: end-of-service gratuity (AED 284,000), compensation for arbitrary dismissal (AED 135,000), notice period compensation (AED 135,000), accrued annual leave encashment (AED 63,000), unpaid bonuses (AED 180,000), and repatriation costs (AED 15,500). MoHRE mediation was attempted on January 15, 2026, but the employer failed to attend. The claim has a strong factual and legal foundation with an estimated 81% success probability.",
-    keyFacts: [
-      "Employment commenced on September 1, 2017, under an unlimited-term contract with Pinnacle Financial Services LLC",
-      "Position: Senior Vice President — Corporate Banking. Monthly basic salary: AED 45,000; total package with allowances: AED 72,000",
-      "Termination letter dated December 22, 2025, states 'restructuring' but provides no specific cause as required under Article 44",
-      "No written performance warnings or disciplinary actions were ever issued during the 8-year tenure",
-      "Employee's last 3 annual performance reviews rated 'Exceeds Expectations' (2023, 2024) and 'Outstanding' (2025)",
-      "Annual bonus of AED 180,000 for 2025 was approved by the board but not paid before termination",
-      "42 days of accrued annual leave remained unused at the time of termination",
-      "MoHRE complaint filed on January 10, 2026 (Reference: MOHRE-2026-DXB-08412). Employer did not attend mediation.",
-    ],
-    legalIssues: [
-      "Whether the termination constitutes 'arbitrary dismissal' under Article 47 of Federal Decree-Law No. 33 of 2021",
-      "Calculation of end-of-service gratuity under Article 51: 21 days per year (first 5 years) + 30 days per year (remaining 3.33 years)",
-      "Whether the approved but unpaid 2025 bonus constitutes a contractual entitlement enforceable after termination",
-      "Notice period compensation: 90 days per the employment contract vs. 30 days statutory minimum under Article 43",
-      "Applicability of the non-compete clause (12-month restriction on joining competitors) and its enforceability post-termination",
-    ],
-    relevantLaws: [
-      {
-        law: "UAE Federal Decree-Law No. 33 of 2021 (Labour Law)",
-        article: "Articles 42–47",
-        relevance: "Governs termination of employment contracts, notice periods, and compensation for arbitrary dismissal",
-      },
-      {
-        law: "UAE Federal Decree-Law No. 33 of 2021",
-        article: "Article 51",
-        relevance: "End-of-service gratuity calculation: 21 days/year (first 5 years), 30 days/year (thereafter), capped at 2 years' salary",
-      },
-      {
-        law: "UAE Federal Decree-Law No. 33 of 2021",
-        article: "Article 10",
-        relevance: "Non-compete clause enforceability — must be limited in time (max 2 years), geography, and scope of work",
-      },
-      {
-        law: "Ministerial Resolution No. 1 of 2022",
-        article: "Articles 13–18",
-        relevance: "Implementing regulations for leave encashment, bonus payments, and final settlement procedures",
-      },
-    ],
-    currentStatus:
-      "Case has been registered with Dubai Labour Court after the MoHRE mediation failed. The first court hearing was held on March 15, 2026. The employer's defense argues 'legitimate restructuring' under Article 42(4). The court has ordered both parties to submit final evidence by June 1, 2026.",
-    nextSteps: [
-      "Submit the employee's performance reviews and approved bonus documentation as additional evidence by June 1, 2026",
-      "File a motion requesting the employer produce internal restructuring documents to verify the 'restructuring' defense",
-      "Prepare a detailed gratuity calculation memorandum with supporting payslips for the court",
-      "Second hearing scheduled for June 15, 2026 — expect the court to address the bonus entitlement question",
-      "If the employer fails to produce restructuring evidence, file a motion for summary judgment on the arbitrary dismissal claim",
-    ],
-    riskAssessment: {
-      level: "low",
-      score: 82,
-      summary:
-        "Low risk profile. The employee has strong documentary evidence and the employer's defense is weak. The main uncertainty is the quantum of the bonus claim.",
-      risks: [
-        { risk: "Employer may argue that the restructuring affected multiple positions, providing a legitimate business reason", severity: "medium" },
-        { risk: "Non-compete clause enforcement may be raised as a countermeasure to pressure settlement", severity: "low" },
-        { risk: "2025 bonus claim depends on proving that board approval constitutes a binding obligation", severity: "medium" },
-        { risk: "Gratuity cap under Article 51 may reduce the expected gratuity if housing allowance is excluded from basic salary", severity: "low" },
-      ],
-    },
-    timeline: [
-      { date: "September 1, 2017", event: "Employment commenced with Pinnacle Financial Services LLC", type: "milestone" },
-      { date: "December 22, 2025", event: "Employee terminated via written notice citing 'restructuring'", type: "order" },
-      { date: "January 10, 2026", event: "MoHRE complaint filed (Ref: MOHRE-2026-DXB-08412)", type: "filing" },
-      { date: "January 15, 2026", event: "MoHRE mediation session — employer did not attend", type: "hearing" },
-      { date: "January 28, 2026", event: "Labour court claim filed with Dubai Labour Court", type: "filing" },
-      { date: "March 15, 2026", event: "First hearing — both parties present, employer files defense", type: "hearing" },
-      { date: "June 1, 2026", event: "Evidence submission deadline for both parties", type: "milestone" },
-      { date: "June 15, 2026", event: "Second hearing scheduled", type: "hearing" },
-    ],
-  },
-  {
-    id: "3",
-    fileNumber: "DIFC-2026-00347",
-    subject: "Arbitral Award Enforcement — Supply Chain Agreement",
-    client: "DIFC Investments Ltd",
-    court: "DIFC Courts",
-    type: "Arbitration — Enforcement",
-    status: "Active",
-    filingDate: "February 18, 2026",
-    generated: true,
-    executiveSummary:
-      "DIFC Investments Ltd seeks enforcement of a DIAC arbitral award valued at AED 23.7 million against Global Logistics FZE for breach of a supply chain management agreement. The arbitral tribunal, composed of a sole arbitrator appointed under the DIAC Arbitration Rules 2022, issued a final award on January 8, 2026, finding Global Logistics liable for systematic underperformance, failure to meet SLA benchmarks, and unauthorized subcontracting of critical logistics operations. The respondent has not voluntarily complied with the award. The enforcement application was filed with the DIFC Courts under the Conduit Jurisdiction pathway (JAL Article 7), enabling enforcement against the respondent's assets both within and outside the DIFC. Given the strong enforcement framework in the DIFC and the absence of viable grounds for challenge under Article 44 of DIFC Arbitration Law, the probability of successful enforcement is estimated at 89%.",
-    keyFacts: [
-      "Supply chain management agreement executed on March 1, 2023, with a 5-year term and total contract value of AED 95 million",
-      "DIAC arbitration commenced on June 15, 2025, under the DIAC Arbitration Rules 2022 (Case No. DIAC/ARB/2025/0189)",
-      "Sole arbitrator appointed: Mr. Justice (Rtd.) David Williams QC, with expertise in international commercial arbitration",
-      "Final award issued on January 8, 2026: AED 18.2M in damages + AED 3.8M in costs + AED 1.7M in pre-award interest = AED 23.7M total",
-      "Global Logistics FZE failed to meet 7 of 12 contractual SLA benchmarks for 14 consecutive months (April 2024 — May 2025)",
-      "Respondent unauthorized subcontracted 40% of the logistics operations without the claimant's consent, violating Clause 11.3",
-      "Respondent's assets identified: JAFZA warehouse (estimated AED 12M), fleet of 47 vehicles, DIFC bank accounts",
-      "No application to set aside or challenge the award has been filed within the 30-day statutory window",
-    ],
-    legalIssues: [
-      "Enforcement of DIAC arbitral award via DIFC Courts as a conduit jurisdiction under JAL Article 7",
-      "Whether any grounds exist to refuse enforcement under Article 44 of the DIFC Arbitration Law (No. 1 of 2008)",
-      "Cross-jurisdictional enforcement: ratification of DIFC order in Dubai onshore courts for JAFZA-based assets",
-      "Pre-emptive freezing order on respondent's DIFC bank accounts and movable assets",
-      "Calculation of post-award interest at the DIFC statutory rate of 9% per annum",
-    ],
-    relevantLaws: [
-      {
-        law: "DIFC Arbitration Law (Law No. 1 of 2008)",
-        article: "Articles 42–44",
-        relevance: "Recognition and enforcement of arbitral awards; limited grounds for refusal (public policy, due process)",
-      },
-      {
-        law: "DIFC Judicial Authority Law (Law No. 12 of 2004)",
-        article: "Article 7",
-        relevance: "Conduit Jurisdiction — allows DIFC Courts to enforce arbitral awards for execution in Dubai onshore courts",
-      },
-      {
-        law: "New York Convention on Recognition and Enforcement of Foreign Arbitral Awards (1958)",
-        article: "Articles III–V",
-        relevance: "UAE is a signatory; provides the international framework for cross-border award enforcement",
-      },
-      {
-        law: "DIAC Arbitration Rules 2022",
-        article: "Rules 34–38",
-        relevance: "Governs the form and finality of arbitral awards, costs allocation, and correction procedures",
-      },
-    ],
-    currentStatus:
-      "Enforcement application filed on February 18, 2026. The DIFC Court has accepted jurisdiction and issued an ex parte freezing order on the respondent's DIFC bank accounts on March 5, 2026. The respondent filed a challenge to the freezing order on March 20, 2026, which was dismissed on April 15, 2026. The enforcement hearing is scheduled for June 8, 2026.",
-    nextSteps: [
-      "Prepare for the enforcement hearing on June 8, 2026 — present the award, evidence of non-compliance, and asset details",
-      "File a parallel ratification application with Dubai Courts for the JAFZA warehouse and vehicle fleet",
-      "Engage a forensic accountant to trace additional assets of Global Logistics FZE in the UAE",
-      "Prepare for potential appeal — although unlikely, ensure all procedural requirements are documented",
-      "Begin post-enforcement collection proceedings immediately upon receiving the DIFC enforcement order",
-    ],
-    riskAssessment: {
-      level: "low",
-      score: 91,
-      summary:
-        "Very low risk. The award is from a reputable arbitral institution, the enforcement framework is robust, and the respondent has no viable grounds for challenge.",
-      risks: [
-        { risk: "Respondent may attempt to dissipate JAFZA assets before onshore ratification is completed", severity: "medium" },
-        { risk: "Cross-jurisdictional enforcement may take an additional 3–4 months for the JAFZA warehouse", severity: "low" },
-        { risk: "Respondent's total identifiable assets may not fully cover the AED 23.7M award", severity: "low" },
-      ],
-    },
-    timeline: [
-      { date: "March 1, 2023", event: "Supply chain management agreement executed", type: "milestone" },
-      { date: "June 15, 2025", event: "DIAC arbitration commenced (Case No. DIAC/ARB/2025/0189)", type: "filing" },
-      { date: "January 8, 2026", event: "Final arbitral award issued — AED 23.7M in favor of claimant", type: "order" },
-      { date: "February 18, 2026", event: "Enforcement application filed with DIFC Courts", type: "filing" },
-      { date: "March 5, 2026", event: "Ex parte freezing order issued on respondent's DIFC bank accounts", type: "order" },
-      { date: "March 20, 2026", event: "Respondent challenges freezing order", type: "filing" },
-      { date: "April 15, 2026", event: "Freezing order challenge dismissed by DIFC Court", type: "order" },
-      { date: "June 8, 2026", event: "Enforcement hearing scheduled", type: "hearing" },
-    ],
-  },
-  {
-    id: "4",
-    fileNumber: "COM-2025-09741",
-    subject: "Commercial Agency Termination — Exclusive Distribution Rights",
-    client: "Gulf Trading & Distribution FZCO",
-    court: "Dubai Court of First Instance",
-    type: "Commercial — Agency Dispute",
-    status: "Active",
-    filingDate: "November 5, 2025",
-    generated: false,
-    executiveSummary: "",
-    keyFacts: [],
-    legalIssues: [],
-    relevantLaws: [],
-    currentStatus: "",
-    nextSteps: [],
-    riskAssessment: { level: "medium", score: 0, summary: "", risks: [] },
-    timeline: [],
-  },
-  {
-    id: "5",
-    fileNumber: "CIV-2026-05612",
-    subject: "Property Handover Delay — Jumeirah Village Circle Unit 1204",
-    client: "Sara Mohammed Al Hashimi",
-    court: "Dubai Real Estate Court (Land Department)",
-    type: "Real Estate — Developer Dispute",
-    status: "Active",
-    filingDate: "April 3, 2026",
-    generated: false,
-    executiveSummary: "",
-    keyFacts: [],
-    legalIssues: [],
-    relevantLaws: [],
-    currentStatus: "",
-    nextSteps: [],
-    riskAssessment: { level: "medium", score: 0, summary: "", risks: [] },
-    timeline: [],
-  },
-];
-
-const timelineTypeConfig = {
-  filing: { color: "bg-blue-500", label: "Filing" },
-  hearing: { color: "bg-purple-500", label: "Hearing" },
-  order: { color: "bg-amber-500", label: "Order" },
-  milestone: { color: "bg-gray-400", label: "Milestone" },
+// Timeline dot colour by event type. Crucially NOT accessed without a fallback —
+// an unknown type used to crash the page (cfg.color on undefined).
+const timelineTypeConfig: Record<string, { color: string }> = {
+  filing: { color: "bg-blue-500" },
+  hearing: { color: "bg-purple-500" },
+  order: { color: "bg-amber-500" },
+  milestone: { color: "bg-gray-400" },
 };
+const TIMELINE_FALLBACK = { color: "bg-gray-400" };
 
 export default function CaseSummariesPage() {
   const pathname = usePathname();
-  const locale = pathname.split("/")[1];
+  const locale = pathname.split("/")[1] || "en";
+  // Remount the view on locale change (key={locale}). A locale switch then becomes a
+  // clean reload in the new language rather than an in-place refetch over state that
+  // still holds the other language — so there is no wrong-language flash, no summary
+  // generated for the old locale leaking into the new view, and no carried-over spinner.
+  return <CaseSummariesView key={locale} locale={locale} />;
+}
 
-  const [cases, setCases] = useState(caseSummaries);
-  const [expandedId, setExpandedId] = useState<string | null>("1");
-  const [generatingId, setGeneratingId] = useState<string | null>(null);
+function CaseSummariesView({ locale }: { locale: string }) {
+  const t = useTranslations("caseSummaries");
+  const tStatus = useTranslations("cases.statuses");
+  const supabase = createClient();
 
-  const handleGenerate = (id: string) => {
-    setGeneratingId(id);
-    setTimeout(() => {
-      setCases((prev) =>
-        prev.map((c) =>
-          c.id === id
-            ? {
-                ...c,
-                generated: true,
-                executiveSummary:
-                  "AI-generated summary for this case is now available. This comprehensive analysis covers all key aspects of the litigation including facts, legal issues, applicable laws, risk assessment, and recommended next steps. The analysis is based on the court filings, submitted evidence, and applicable UAE legal framework.",
-                keyFacts: [
-                  "Case filed under the applicable UAE legal framework with complete documentation",
-                  "All procedural requirements have been met and the case is progressing through the court system",
-                  "Both parties have submitted their initial pleadings and evidence",
-                  "Court-ordered mediation was attempted but did not result in settlement",
-                ],
-                legalIssues: [
-                  "Primary legal issue relates to contractual interpretation and breach",
-                  "Secondary issues involve quantum of damages and applicable interest rates",
-                  "Jurisdictional question regarding the applicable court and governing law",
-                ],
-                relevantLaws: [
-                  { law: "UAE Civil Code", article: "Articles 246–271", relevance: "Contractual obligations and remedies" },
-                  { law: "UAE Commercial Transactions Law", article: "Articles 203–233", relevance: "Commercial agency provisions" },
-                ],
-                currentStatus: "Case is active and proceeding through the evidence stage.",
-                nextSteps: [
-                  "Complete evidence submission by the court-ordered deadline",
-                  "Prepare for the next scheduled hearing",
-                  "Consider settlement options based on the current case assessment",
-                ],
-                riskAssessment: {
-                  level: "medium" as const,
-                  score: 65,
-                  summary: "Moderate risk with balanced strengths and potential challenges.",
-                  risks: [
-                    { risk: "Opposing party may raise jurisdictional challenges", severity: "medium" as const },
-                    { risk: "Evidence gaps in the documentation chain", severity: "low" as const },
-                  ],
-                },
-                timeline: [
-                  { date: c.filingDate, event: "Case filed with court", type: "filing" as const },
-                  { date: "Pending", event: "Next hearing to be scheduled", type: "hearing" as const },
-                ],
-              }
-            : c
+  const [cases, setCases] = useState<CaseRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [generatingIds, setGeneratingIds] = useState<Set<string>>(new Set());
+  const [exportingIds, setExportingIds] = useState<Set<string>>(new Set());
+  const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
+  const [unsavedIds, setUnsavedIds] = useState<Set<string>>(new Set());
+
+  const statusText = (s: string) => (tStatus.has(s) ? tStatus(s) : s.replace(/_/g, " "));
+  const riskLabel = (level: string) =>
+    t.has(`riskLevels.${level}`) ? t(`riskLevels.${level}`) : level;
+
+  // Fetch real cases + their latest persisted summary. Returns rows; the effect
+  // owns the loading/error state so we can apply a stale-response guard.
+  const fetchCases = useCallback(async (): Promise<CaseRow[]> => {
+    // Summaries (the page's CORE data) via two cheap reads instead of one heavy one:
+    //  (a) an INDEX of (case_id, language) for every case that has ANY summary — drives the
+    //      "summarised" state without transferring a single result JSONB;
+    //  (b) the current-locale results only (case_id, result, filtered by language) — the
+    //      payload we actually render. The old single query also pulled the OTHER language's
+    //      full result JSONB on every load just to flip a boolean.
+    // Both prefer the latest_ai_summaries view (00007) and fall back to the base table on ANY
+    // view error — a missing view (PGRST205), a skipped GRANT on a partial migration apply
+    // (42501), a stale PostgREST schema cache, etc. The base table is the source of truth, so
+    // that fallback is always correct; only a real BASE-table error surfaces. The pre-00006
+    // language-column fallback is guarded narrowly on 42703 (so locale matching isn't dropped
+    // on a transient error, which would auto-regenerate = wasted spend).
+    const fetchSummaryIndex = async (): Promise<{ case_id: string; language: string | null }[]> => {
+      const view = await supabase.from("latest_ai_summaries").select("case_id, language");
+      if (!view.error) return (view.data ?? []) as { case_id: string; language: string | null }[];
+      const base = await supabase.from("ai_summaries").select("case_id, language");
+      if (!base.error) return (base.data ?? []) as { case_id: string; language: string | null }[];
+      if (base.error.code !== "42703") throw base.error;
+      const noLang = await supabase.from("ai_summaries").select("case_id");
+      if (noLang.error) throw noLang.error;
+      return (noLang.data ?? []).map((r) => ({ case_id: (r as { case_id: string }).case_id, language: null }));
+    };
+    const fetchLocaleSummaries = async (): Promise<{ case_id: string; result: unknown }[]> => {
+      const view = await supabase
+        .from("latest_ai_summaries")
+        .select("case_id, result")
+        .eq("language", locale)
+        .order("created_at", { ascending: false });
+      if (!view.error) return (view.data ?? []) as { case_id: string; result: unknown }[];
+      const base = await supabase
+        .from("ai_summaries")
+        .select("case_id, result")
+        .eq("language", locale)
+        .order("created_at", { ascending: false });
+      if (!base.error) return (base.data ?? []) as { case_id: string; result: unknown }[];
+      if (base.error.code !== "42703") throw base.error;
+      return []; // no language column -> nothing matches this locale yet (regenerate on open)
+    };
+    const fetchSummaries = async () => {
+      const [index, localeRows] = await Promise.all([fetchSummaryIndex(), fetchLocaleSummaries()]);
+      return { index, localeRows };
+    };
+
+    // cases + parties + summaries are independent. Clients depend on parties (we only fetch
+    // the clients a case references), so we chain the clients read off the parties promise —
+    // that overlaps it with cases + summaries instead of running it as an extra serial
+    // round-trip afterwards. Each independent read is wrapped in an async IIFE so it is a
+    // single real Promise (a Supabase builder re-executes if awaited twice, and partiesPromise
+    // is consumed both by the clients chain and by allSettled).
+    const casesPromise = (async () =>
+      supabase
+        .from("cases")
+        .select(
+          "id, file_number, subject, status, filing_date, case_type:case_type_id(name_en,name_ar), court:court_id(name_en,name_ar)"
         )
+        .order("created_at", { ascending: false }))();
+    const partiesPromise = (async () =>
+      supabase
+        .from("case_parties")
+        .select("case_id, party_id")
+        .eq("party_type", "client")
+        .order("created_at", { ascending: true }))();
+    const summariesPromise = fetchSummaries();
+    const clientsPromise = (async () => {
+      const parties = await partiesPromise;
+      if (parties.error || !parties.data) return { data: [] as ClientOption[], error: parties.error ?? null };
+      return getClientsByIds(supabase, parties.data.map((p) => p.party_id));
+    })();
+
+    const [casesRes, partiesRes, summariesRes, clientsRes] = await Promise.allSettled([
+      casesPromise,
+      partiesPromise,
+      summariesPromise,
+      clientsPromise,
+    ]);
+
+    // Cases are essential — without the list there is nothing to render.
+    if (casesRes.status === "rejected") throw casesRes.reason;
+    const { data: caseData, error: caseErr } = casesRes.value;
+    if (caseErr) throw caseErr;
+
+    // Summaries are also core: degrading them to "none" would make already-summarised cases
+    // show the primary Generate CTA, and a click would re-pay gpt-4.1 for an existing summary.
+    // So a genuine summaries-read failure surfaces a (free, retryable) page-level error.
+    if (summariesRes.status === "rejected") throw summariesRes.reason;
+    const { index: summaryIndex, localeRows } = summariesRes.value;
+
+    // Parties + clients are enrichment: a failure only blanks the client name, so degrade.
+    const partyData =
+      partiesRes.status === "fulfilled" && !partiesRes.value.error ? partiesRes.value.data : null;
+    if (partiesRes.status === "rejected") console.error("case_parties load failed (degrading):", partiesRes.reason);
+    else if (partiesRes.value.error) console.error("case_parties load failed (degrading):", partiesRes.value.error);
+
+    const clientById = new Map<string, ClientOption>();
+    if (clientsRes.status === "rejected") console.error("clients load failed (degrading):", clientsRes.reason);
+    else if (clientsRes.value.error) console.error("clients load failed (degrading):", clientsRes.value.error);
+    else clientsRes.value.data.forEach((c) => clientById.set(c.id, c));
+
+    // Map each case to its first client party.
+    const clientByCase = new Map<string, string>();
+    (partyData ?? []).forEach((p) => {
+      if (!clientByCase.has(p.case_id)) clientByCase.set(p.case_id, p.party_id);
+    });
+
+    // hasAnySummary comes from the index (any language); the rendered summary comes from the
+    // locale rows (already filtered to the current locale, latest-first — so the first row
+    // per case is the latest in this language). A case summarised only in the OTHER language
+    // appears in the index (-> "summarised") but not in localeRows (-> lazily generated on open).
+    const casesWithAnySummary = new Set<string>(summaryIndex.map((r) => r.case_id));
+    const summaryByCase = new Map<string, CaseAnalysis>();
+    localeRows.forEach((s) => {
+      if (s.result && !summaryByCase.has(s.case_id)) {
+        summaryByCase.set(s.case_id, normalizeAnalysis(s.result));
+      }
+    });
+
+    return (caseData ?? []).map((c) => {
+      const clientId = clientByCase.get(c.id) ?? null;
+      const client = clientId ? clientById.get(clientId) : null;
+      const ct = firstEmbed(c.case_type);
+      const court = firstEmbed(c.court);
+      return {
+        id: c.id,
+        file_number: c.file_number,
+        subject: c.subject,
+        status: c.status,
+        filing_date: c.filing_date,
+        caseTypeName: localizedName(ct, locale),
+        courtName: localizedName(court, locale),
+        clientName: client ? localizedName(client, locale) || client.name_en || client.name_ar || "" : "",
+        summary: summaryByCase.get(c.id) ?? null,
+        hasAnySummary: casesWithAnySummary.has(c.id),
+      };
+    });
+  }, [supabase, locale]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    fetchCases()
+      .then((rows) => {
+        if (active) setCases(rows);
+      })
+      .catch((e) => {
+        console.error(e);
+        if (active) setError(t("errorLoad"));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [fetchCases, t]);
+
+  // autoExpand=false is used by the lazy fill-on-open path: the card is already open, so
+  // a completed generation must not re-open it if the user has since collapsed it.
+  const handleGenerate = async (caseId: string, autoExpand = true) => {
+    if (generatingIds.has(caseId)) return; // guard double-clicks: avoid double spend + duplicate row
+    setGeneratingIds((prev) => new Set(prev).add(caseId));
+    setCardErrors((prev) => {
+      const next = { ...prev };
+      delete next[caseId];
+      return next;
+    });
+    try {
+      const res = await fetch("/api/ai/case-summaries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // locale is fixed for this mounted view (the page remounts on locale change), so
+        // the result is always in the current language — no mid-flight stale-locale risk.
+        body: JSON.stringify({ caseId, locale }),
+      });
+      // A non-JSON body (e.g. a gateway 504 HTML page) must not throw a raw
+      // SyntaxError over our friendly message.
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (res.status === 429) {
+          const seconds = typeof data?.retryAfter === "number" ? data.retryAfter : 60;
+          throw new Error(t("rateLimited", { seconds }));
+        }
+        // The route returns English strings plus a machine-readable `code`. Map the code to a
+        // LOCALIZED message — this keeps EN/AR parity AND the specificity a bare status would
+        // lose (e.g. a server misconfig that won't fix on retry vs. a transient cutoff that
+        // might). Fall back by status, then to a generic message, when no known code is present.
+        const byCode: Record<string, string> = {
+          ai_not_configured: "errorNotConfigured",
+          unauthenticated: "errorAuth",
+          case_not_found: "errorNotFound",
+          case_load_failed: "errorLoadCase",
+          data_load_failed: "errorLoadCase",
+          refused: "errorRefused",
+        };
+        const key =
+          (typeof data?.code === "string" && byCode[data.code]) ||
+          (res.status === 404 ? "errorNotFound" : res.status === 422 ? "errorRefused" : "errorGenerate");
+        throw new Error(t(key));
+      }
+
+      // Responses are keyed by caseId, so concurrent generations never overwrite
+      // each other's results — no stale-response guard needed here.
+      const analysis = normalizeAnalysis(data?.analysis);
+      setCases((prev) =>
+        prev.map((c) => (c.id === caseId ? { ...c, summary: analysis, hasAnySummary: true } : c))
       );
-      setGeneratingId(null);
-      setExpandedId(id);
-    }, 2500);
+      if (autoExpand) setExpandedId(caseId);
+      setUnsavedIds((prev) => {
+        const next = new Set(prev);
+        if (data?.saved) next.delete(caseId);
+        else next.add(caseId);
+        return next;
+      });
+    } catch (e) {
+      setCardErrors((prev) => ({
+        ...prev,
+        [caseId]: e instanceof Error ? e.message : t("errorGenerate"),
+      }));
+    } finally {
+      setGeneratingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(caseId);
+        return next;
+      });
+    }
+  };
+
+  const handleExport = async (c: CaseRow) => {
+    if (!c.summary) return;
+    setExportingIds((prev) => new Set(prev).add(c.id));
+    setCardErrors((prev) => {
+      const next = { ...prev };
+      delete next[c.id];
+      return next;
+    });
+    try {
+      // Dynamic import keeps the heavy PDF library out of the initial bundle.
+      const { downloadCaseSummaryPdf } = await import("@/components/case-summary-pdf");
+      await downloadCaseSummaryPdf({
+        analysis: c.summary,
+        meta: {
+          fileNumber: c.file_number,
+          subject: c.subject,
+          client: c.clientName,
+          court: c.courtName,
+          caseType: c.caseTypeName,
+          status: statusText(c.status),
+          filingDate: c.filing_date || "",
+        },
+        labels: {
+          pdfTitle: t("pdfTitle"),
+          executiveSummary: t("executiveSummary"),
+          keyFacts: t("keyFacts"),
+          legalIssues: t("legalIssues"),
+          relevantLaws: t("relevantLaws"),
+          statusNextSteps: t("statusNextSteps"),
+          riskAssessment: t("riskAssessment"),
+          timeline: t("timeline"),
+          riskLevel: riskLabel(c.summary.riskAssessment.level),
+          scoreLabel: t("scoreLabel"),
+          disclaimer: t("disclaimer"),
+          riskEstimate: t("riskEstimate"),
+        },
+        locale,
+        fileName: `case-summary-${c.file_number.replace(/[^\w-]/g, "_")}.pdf`,
+      });
+    } catch (e) {
+      console.error(e);
+      setCardErrors((prev) => ({ ...prev, [c.id]: t("errorExport") }));
+    } finally {
+      setExportingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(c.id);
+        return next;
+      });
+    }
   };
 
   const toggleExpand = (id: string) => {
     setExpandedId(expandedId === id ? null : id);
   };
+
+  // Opening a card that is summarised in another language but NOT the current one
+  // lazily generates the current-language version on demand. We only do this when
+  // EXPANDING (not collapsing), when nothing is in flight, and when there is no prior
+  // error for this card (so a failed call shows a manual retry instead of auto-retrying
+  // on every toggle). The first-ever summary for a case stays a manual Generate click.
+  const openCard = (c: CaseRow) => {
+    const willExpand = expandedId !== c.id;
+    toggleExpand(c.id);
+    if (willExpand && !c.summary && c.hasAnySummary && !generatingIds.has(c.id) && !cardErrors[c.id]) {
+      handleGenerate(c.id, false); // already expanding; don't force re-open on completion
+    }
+  };
+
+  const DirArrow = locale === "ar" ? ArrowLeft : ArrowRight;
 
   return (
     <div className="space-y-6">
@@ -433,314 +391,464 @@ export default function CaseSummariesPage() {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-bold">AI Case Summaries</h1>
+              <h1 className="text-2xl font-bold">{t("title")}</h1>
               <Badge className="bg-black text-white text-[10px] px-1.5 py-0 rounded font-medium">
-                BETA
+                {t("beta")}
               </Badge>
             </div>
-            <p className="text-sm text-gray-500">
-              Generate comprehensive AI-powered case summaries with legal analysis
-            </p>
+            <p className="text-sm text-gray-500">{t("subtitle")}</p>
           </div>
         </div>
       </div>
 
+      {/* Loading */}
+      {loading && (
+        <div className="flex items-center justify-center gap-2 py-20 text-gray-500">
+          <Loader2 className="w-5 h-5 animate-spin" />
+          <span>{t("loading")}</span>
+        </div>
+      )}
+
+      {/* Load error */}
+      {!loading && error && (
+        <div className="text-red-600 text-sm bg-red-50 border border-red-200 rounded p-4">{error}</div>
+      )}
+
+      {/* Empty */}
+      {!loading && !error && cases.length === 0 && (
+        <div className="text-center py-20 text-gray-500">
+          <FileText className="w-10 h-10 mx-auto mb-3 text-gray-300" />
+          <p>{t("empty")}</p>
+        </div>
+      )}
+
       {/* Cases List */}
-      <div className="space-y-4">
-        {cases.map((c) => (
-          <Card key={c.id} className={expandedId === c.id ? "border-black" : ""}>
-            {/* Case Header Row */}
-            <div
-              className={`flex items-center justify-between p-5 ${
-                c.generated ? "cursor-pointer" : ""
-              }`}
-              onClick={() => c.generated && toggleExpand(c.id)}
-            >
-              <div className="flex items-start gap-4 flex-1 min-w-0">
+      {!loading && !error && cases.length > 0 && (
+        <div className="space-y-4">
+          {cases.map((c) => {
+            const generating = generatingIds.has(c.id);
+            return (
+              <Card key={c.id} className={expandedId === c.id ? "border-black" : ""}>
+                {/* Case Header Row */}
                 <div
-                  className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                    c.generated ? "bg-black" : "bg-gray-100"
-                  }`}
+                  className={`flex items-center justify-between p-5 ${c.hasAnySummary ? "cursor-pointer" : ""}`}
+                  onClick={() => c.hasAnySummary && openCard(c)}
                 >
-                  {c.generated ? (
-                    <CheckCircle className="w-5 h-5 text-white" />
-                  ) : (
-                    <FileText className="w-5 h-5 text-gray-400" />
-                  )}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-mono text-gray-400">{c.fileNumber}</span>
-                    <Badge variant="outline" className="text-[10px]">
-                      {c.type}
-                    </Badge>
-                    <Badge
-                      variant="outline"
-                      className={`text-[10px] ${
-                        c.generated
-                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                          : "bg-gray-50 text-gray-500 border-gray-200"
+                  <div className="flex items-start gap-4 flex-1 min-w-0">
+                    <div
+                      className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                        c.hasAnySummary ? "bg-black" : "bg-gray-100"
                       }`}
                     >
-                      {c.generated ? "Summary Generated" : "Not Generated"}
-                    </Badge>
+                      {c.hasAnySummary ? (
+                        <CheckCircle className="w-5 h-5 text-white" />
+                      ) : (
+                        <FileText className="w-5 h-5 text-gray-400" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-mono text-gray-400" dir="ltr">
+                          {c.file_number}
+                        </span>
+                        {c.caseTypeName && (
+                          <Badge variant="outline" className="text-[10px]">
+                            {c.caseTypeName}
+                          </Badge>
+                        )}
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${
+                            c.hasAnySummary
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : "bg-gray-50 text-gray-500 border-gray-200"
+                          }`}
+                        >
+                          {c.hasAnySummary ? t("summaryGenerated") : t("notGenerated")}
+                        </Badge>
+                      </div>
+                      <div className="text-sm font-semibold text-gray-900 mt-1 truncate">{c.subject}</div>
+                      <div className="text-xs text-gray-500 mt-0.5 flex flex-wrap gap-x-1">
+                        {[
+                          c.clientName ? <span key="cl">{c.clientName}</span> : null,
+                          c.courtName ? <span key="co">{c.courtName}</span> : null,
+                          c.filing_date ? (
+                            <span key="fd">
+                              {t("filed")} <span dir="ltr">{c.filing_date}</span>
+                            </span>
+                          ) : null,
+                        ]
+                          .filter(Boolean)
+                          .map((node, i) => (
+                            <span key={i} className="flex gap-x-1">
+                              {i > 0 && <span aria-hidden>·</span>}
+                              {node}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-sm font-semibold text-gray-900 mt-1 truncate">
-                    {c.subject}
-                  </div>
-                  <div className="text-xs text-gray-500 mt-0.5">
-                    {c.client} · {c.court} · Filed {c.filingDate}
+
+                  <div className="flex items-center gap-2 flex-shrink-0 ms-4">
+                    {generating ? (
+                      <Button disabled className="gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        {t("generating")}
+                      </Button>
+                    ) : c.summary ? (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1.5"
+                          disabled={exportingIds.has(c.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleExport(c);
+                          }}
+                        >
+                          {exportingIds.has(c.id) ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <FileDown className="w-4 h-4" />
+                          )}
+                          {exportingIds.has(c.id) ? t("exporting") : t("exportPdf")}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1.5"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleGenerate(c.id);
+                          }}
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          {t("regenerate")}
+                        </Button>
+                        {expandedId === c.id ? (
+                          <ChevronUp className="w-5 h-5 text-gray-400" />
+                        ) : (
+                          <ChevronDown className="w-5 h-5 text-gray-400" />
+                        )}
+                      </>
+                    ) : c.hasAnySummary ? (
+                      // Summarised in the OTHER language only. Opening the card lazily
+                      // generates this language's version, so the row just needs to look
+                      // expandable.
+                      expandedId === c.id ? (
+                        <ChevronUp className="w-5 h-5 text-gray-400" />
+                      ) : (
+                        <ChevronDown className="w-5 h-5 text-gray-400" />
+                      )
+                    ) : (
+                      <Button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleGenerate(c.id);
+                        }}
+                        className="gap-2 bg-black hover:bg-gray-800 text-white"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        {t("generate")}
+                      </Button>
+                    )}
                   </div>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-2 flex-shrink-0 ml-4">
-                {generatingId === c.id ? (
-                  <Button disabled className="gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Generating...
-                  </Button>
-                ) : c.generated ? (
-                  <>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1.5"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                      }}
-                    >
-                      <FileDown className="w-4 h-4" />
-                      Export PDF
-                    </Button>
-                    {expandedId === c.id ? (
-                      <ChevronUp className="w-5 h-5 text-gray-400" />
-                    ) : (
-                      <ChevronDown className="w-5 h-5 text-gray-400" />
-                    )}
-                  </>
-                ) : (
-                  <Button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleGenerate(c.id);
-                    }}
-                    className="gap-2 bg-black hover:bg-gray-800 text-white"
-                  >
-                    <Sparkles className="w-4 h-4" />
-                    Generate Summary
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {/* Expanded Summary Content */}
-            {expandedId === c.id && c.generated && (
-              <CardContent className="px-5 pb-6 pt-0">
-                <Separator className="mb-6" />
-
-                <div className="grid grid-cols-12 gap-6">
-                  {/* Main Content */}
-                  <div className="col-span-8 space-y-6">
-                    {/* Executive Summary */}
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                        Executive Summary
-                      </h3>
-                      <div className="p-4 rounded-lg bg-gray-50 border">
-                        <p className="text-sm text-gray-700 leading-relaxed">{c.executiveSummary}</p>
-                      </div>
-                    </div>
-
-                    {/* Key Facts */}
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                        Key Facts
-                      </h3>
-                      <div className="space-y-2">
-                        {c.keyFacts.map((fact, i) => (
-                          <div key={i} className="flex items-start gap-3 p-3 rounded-lg border hover:bg-gray-50 transition-colors">
-                            <div className="w-6 h-6 rounded-full bg-black text-white flex items-center justify-center flex-shrink-0 text-xs font-bold">
-                              {i + 1}
-                            </div>
-                            <p className="text-sm text-gray-700 leading-relaxed">{fact}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Legal Issues */}
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                        Legal Issues Identified
-                      </h3>
-                      <div className="space-y-2">
-                        {c.legalIssues.map((issue, i) => (
-                          <div key={i} className="flex items-start gap-3 p-3 rounded-lg bg-amber-50 border border-amber-200">
-                            <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
-                            <p className="text-sm text-amber-800 leading-relaxed">{issue}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Relevant Laws & Precedents */}
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                        Relevant Laws & Precedents
-                      </h3>
-                      <div className="rounded-lg border overflow-hidden">
-                        <table className="w-full">
-                          <thead>
-                            <tr className="bg-gray-50 border-b">
-                              <th className="text-left text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">Law / Source</th>
-                              <th className="text-left text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">Article</th>
-                              <th className="text-left text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">Relevance</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {c.relevantLaws.map((law, i) => (
-                              <tr key={i} className="border-b last:border-b-0 hover:bg-gray-50">
-                                <td className="px-4 py-3 text-sm font-medium text-gray-900">{law.law}</td>
-                                <td className="px-4 py-3 text-sm font-mono text-gray-600">{law.article}</td>
-                                <td className="px-4 py-3 text-sm text-gray-600">{law.relevance}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-
-                    {/* Current Status & Next Steps */}
-                    <div>
-                      <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
-                        <div className="w-1.5 h-1.5 rounded-full bg-black" />
-                        Current Status & Next Steps
-                      </h3>
-                      <div className="p-4 rounded-lg bg-blue-50 border border-blue-200 mb-4">
-                        <p className="text-sm text-blue-800 leading-relaxed">{c.currentStatus}</p>
-                      </div>
-                      <div className="space-y-2">
-                        {c.nextSteps.map((step, i) => (
-                          <div key={i} className="flex items-start gap-3 p-3 rounded-lg border">
-                            <ArrowRight className="w-4 h-4 text-black flex-shrink-0 mt-0.5" />
-                            <p className="text-sm text-gray-700 leading-relaxed">{step}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
+                {/* Per-card error / unsaved warning */}
+                {cardErrors[c.id] && (
+                  <div className="mx-5 mb-4 -mt-1 text-sm text-red-600 bg-red-50 border border-red-200 rounded p-2">
+                    {cardErrors[c.id]}
                   </div>
+                )}
+                {unsavedIds.has(c.id) && (
+                  <div className="mx-5 mb-4 -mt-1 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">
+                    {t("notSaved")}
+                  </div>
+                )}
 
-                  {/* Sidebar */}
-                  <div className="col-span-4 space-y-6">
-                    {/* Risk Assessment */}
-                    <Card className={`border-2 ${
-                      c.riskAssessment.level === "low"
-                        ? "border-emerald-200"
-                        : c.riskAssessment.level === "medium"
-                        ? "border-amber-200"
-                        : "border-red-200"
-                    }`}>
-                      <CardHeader className="pb-3">
-                        <CardTitle className="text-sm font-medium text-gray-500 uppercase tracking-wider flex items-center gap-2">
-                          <Shield className="w-4 h-4" />
-                          Risk Assessment
-                        </CardTitle>
-                      </CardHeader>
-                      <CardContent>
-                        <div className="flex flex-col items-center mb-4">
-                          <div
-                            className={`w-20 h-20 rounded-full border-4 flex items-center justify-center mb-2 ${
-                              c.riskAssessment.level === "low"
-                                ? "border-emerald-500"
-                                : c.riskAssessment.level === "medium"
-                                ? "border-amber-500"
-                                : "border-red-500"
-                            }`}
-                          >
-                            <div className="text-center">
-                              <div className="text-2xl font-bold">{c.riskAssessment.score}</div>
-                              <div className="text-[9px] text-gray-500 uppercase">/100</div>
+                {/* Expanded Summary Content */}
+                {expandedId === c.id && c.summary && (
+                  <CardContent className="px-5 pb-6 pt-0">
+                    <Separator className="mb-6" />
+
+                    {/* AI disclaimer */}
+                    <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-50 border border-amber-200 mb-6 text-xs text-amber-800">
+                      <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <span>{t("disclaimer")}</span>
+                    </div>
+
+                    <div className="grid grid-cols-12 gap-6">
+                      {/* Main Content */}
+                      <div className="col-span-8 space-y-6">
+                        {/* Executive Summary */}
+                        {c.summary.executiveSummary && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("executiveSummary")}
+                            </h3>
+                            <div className="p-4 rounded-lg bg-gray-50 border">
+                              <p className="text-sm text-gray-700 leading-relaxed">
+                                {c.summary.executiveSummary}
+                              </p>
                             </div>
                           </div>
-                          <Badge
-                            className={`text-xs mt-1 ${
-                              c.riskAssessment.level === "low"
-                                ? "bg-emerald-100 text-emerald-700"
-                                : c.riskAssessment.level === "medium"
-                                ? "bg-amber-100 text-amber-700"
-                                : "bg-red-100 text-red-700"
-                            }`}
-                          >
-                            {c.riskAssessment.level === "low"
-                              ? "Low Risk"
-                              : c.riskAssessment.level === "medium"
-                              ? "Medium Risk"
-                              : "High Risk"}
-                          </Badge>
-                        </div>
-                        <p className="text-xs text-gray-600 text-center mb-4 leading-relaxed">
-                          {c.riskAssessment.summary}
-                        </p>
-                        <Separator className="my-3" />
-                        <div className="space-y-2">
-                          {c.riskAssessment.risks.map((risk, i) => (
-                            <div key={i} className="flex items-start gap-2 p-2 rounded-lg bg-gray-50">
-                              <div
-                                className={`w-1.5 h-1.5 rounded-full flex-shrink-0 mt-1.5 ${
-                                  risk.severity === "high"
-                                    ? "bg-red-500"
-                                    : risk.severity === "medium"
-                                    ? "bg-amber-500"
-                                    : "bg-emerald-500"
-                                }`}
-                              />
-                              <span className="text-xs text-gray-600 leading-relaxed">{risk.risk}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </CardContent>
-                    </Card>
+                        )}
 
-                    {/* Timeline */}
-                    <Card>
-                      <CardHeader className="pb-3">
-                        <CardTitle className="text-sm font-medium text-gray-500 uppercase tracking-wider flex items-center gap-2">
-                          <CalendarClock className="w-4 h-4" />
-                          Timeline of Events
-                        </CardTitle>
-                      </CardHeader>
-                      <CardContent>
-                        <div className="space-y-0">
-                          {c.timeline.map((event, i) => {
-                            const cfg = timelineTypeConfig[event.type];
-                            return (
-                              <div key={i} className="flex items-start gap-3 relative">
-                                {i < c.timeline.length - 1 && (
-                                  <div className="absolute left-[7px] top-5 bottom-0 w-px bg-gray-200" />
-                                )}
-                                <div className={`w-4 h-4 rounded-full flex-shrink-0 mt-0.5 ${cfg.color}`} />
-                                <div className="pb-4 min-w-0">
-                                  <div className="text-[10px] font-mono text-gray-400">{event.date}</div>
-                                  <div className="text-xs text-gray-700 leading-relaxed mt-0.5">{event.event}</div>
+                        {/* Key Facts */}
+                        {c.summary.keyFacts.length > 0 && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("keyFacts")}
+                            </h3>
+                            <div className="space-y-2">
+                              {c.summary.keyFacts.map((fact, i) => (
+                                <div
+                                  key={i}
+                                  className="flex items-start gap-3 p-3 rounded-lg border hover:bg-gray-50 transition-colors"
+                                >
+                                  <div className="w-6 h-6 rounded-full bg-black text-white flex items-center justify-center flex-shrink-0 text-xs font-bold">
+                                    {i + 1}
+                                  </div>
+                                  <p className="text-sm text-gray-700 leading-relaxed">{fact}</p>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Legal Issues */}
+                        {c.summary.legalIssues.length > 0 && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("legalIssues")}
+                            </h3>
+                            <div className="space-y-2">
+                              {c.summary.legalIssues.map((issue, i) => (
+                                <div
+                                  key={i}
+                                  className="flex items-start gap-3 p-3 rounded-lg bg-amber-50 border border-amber-200"
+                                >
+                                  <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                                  <p className="text-sm text-amber-800 leading-relaxed">{issue}</p>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Relevant Laws & Precedents */}
+                        {c.summary.relevantLaws.length > 0 && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("relevantLaws")}
+                            </h3>
+                            <div className="rounded-lg border overflow-hidden">
+                              <table className="w-full">
+                                <thead>
+                                  <tr className="bg-gray-50 border-b">
+                                    <th className="text-start text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">
+                                      {t("colLaw")}
+                                    </th>
+                                    <th className="text-start text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">
+                                      {t("colArticle")}
+                                    </th>
+                                    <th className="text-start text-xs font-semibold text-gray-500 uppercase tracking-wider px-4 py-3">
+                                      {t("colRelevance")}
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {c.summary.relevantLaws.map((law, i) => (
+                                    <tr key={i} className="border-b last:border-b-0 hover:bg-gray-50">
+                                      <td className="px-4 py-3 text-sm font-medium text-gray-900">{law.law}</td>
+                                      <td className="px-4 py-3 text-sm font-mono text-gray-600">{law.article}</td>
+                                      <td className="px-4 py-3 text-sm text-gray-600">{law.relevance}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Current Status & Next Steps */}
+                        {(c.summary.currentStatus || c.summary.nextSteps.length > 0) && (
+                          <div>
+                            <h3 className="text-sm font-semibold text-gray-900 uppercase tracking-wider mb-3 flex items-center gap-2">
+                              <div className="w-1.5 h-1.5 rounded-full bg-black" />
+                              {t("statusNextSteps")}
+                            </h3>
+                            {c.summary.currentStatus && (
+                              <div className="p-4 rounded-lg bg-blue-50 border border-blue-200 mb-4">
+                                <p className="text-sm text-blue-800 leading-relaxed">{c.summary.currentStatus}</p>
+                              </div>
+                            )}
+                            <div className="space-y-2">
+                              {c.summary.nextSteps.map((step, i) => (
+                                <div key={i} className="flex items-start gap-3 p-3 rounded-lg border">
+                                  <DirArrow className="w-4 h-4 text-black flex-shrink-0 mt-0.5" />
+                                  <p className="text-sm text-gray-700 leading-relaxed">{step}</p>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Sidebar */}
+                      <div className="col-span-4 space-y-6">
+                        {/* Risk Assessment */}
+                        <Card
+                          className={`border-2 ${
+                            c.summary.riskAssessment.level === "low"
+                              ? "border-emerald-200"
+                              : c.summary.riskAssessment.level === "medium"
+                              ? "border-amber-200"
+                              : "border-red-200"
+                          }`}
+                        >
+                          <CardHeader className="pb-3">
+                            <CardTitle className="text-sm font-medium text-gray-500 uppercase tracking-wider flex items-center gap-2">
+                              <Shield className="w-4 h-4" />
+                              {t("riskAssessment")}
+                            </CardTitle>
+                          </CardHeader>
+                          <CardContent>
+                            <div className="flex flex-col items-center mb-4">
+                              <div
+                                className={`w-20 h-20 rounded-full border-4 flex items-center justify-center mb-2 ${
+                                  c.summary.riskAssessment.level === "low"
+                                    ? "border-emerald-500"
+                                    : c.summary.riskAssessment.level === "medium"
+                                    ? "border-amber-500"
+                                    : "border-red-500"
+                                }`}
+                              >
+                                <div className="text-center">
+                                  <div className="text-2xl font-bold">{c.summary.riskAssessment.score}</div>
+                                  <div className="text-[9px] text-gray-500 uppercase" dir="ltr">
+                                    /100
+                                  </div>
                                 </div>
                               </div>
-                            );
-                          })}
-                        </div>
-                      </CardContent>
-                    </Card>
-                  </div>
-                </div>
-              </CardContent>
-            )}
-          </Card>
-        ))}
-      </div>
+                              <Badge
+                                className={`text-xs mt-1 ${
+                                  c.summary.riskAssessment.level === "low"
+                                    ? "bg-emerald-100 text-emerald-700"
+                                    : c.summary.riskAssessment.level === "medium"
+                                    ? "bg-amber-100 text-amber-700"
+                                    : "bg-red-100 text-red-700"
+                                }`}
+                              >
+                                {riskLabel(c.summary.riskAssessment.level)}
+                              </Badge>
+                            </div>
+                            <p className="text-[11px] text-gray-600 text-center font-medium">{t("scoreLabel")}</p>
+                            <p className="text-[10px] text-gray-400 text-center mb-2">{t("riskEstimate")}</p>
+                            {c.summary.riskAssessment.summary && (
+                              <p className="text-xs text-gray-600 text-center mb-4 leading-relaxed">
+                                {c.summary.riskAssessment.summary}
+                              </p>
+                            )}
+                            {c.summary.riskAssessment.risks.length > 0 && (
+                              <>
+                                <Separator className="my-3" />
+                                <div className="space-y-2">
+                                  {c.summary.riskAssessment.risks.map((risk, i) => (
+                                    <div key={i} className="flex items-start gap-2 p-2 rounded-lg bg-gray-50">
+                                      <div
+                                        className={`w-1.5 h-1.5 rounded-full flex-shrink-0 mt-1.5 ${
+                                          risk.severity === "high"
+                                            ? "bg-red-500"
+                                            : risk.severity === "medium"
+                                            ? "bg-amber-500"
+                                            : "bg-emerald-500"
+                                        }`}
+                                      />
+                                      <span className="text-xs text-gray-600 leading-relaxed">{risk.risk}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </>
+                            )}
+                          </CardContent>
+                        </Card>
+
+                        {/* Timeline */}
+                        {c.summary.timeline.length > 0 && (
+                          <Card>
+                            <CardHeader className="pb-3">
+                              <CardTitle className="text-sm font-medium text-gray-500 uppercase tracking-wider flex items-center gap-2">
+                                <CalendarClock className="w-4 h-4" />
+                                {t("timeline")}
+                              </CardTitle>
+                            </CardHeader>
+                            <CardContent>
+                              <div className="space-y-0">
+                                {c.summary.timeline.map((event, i) => {
+                                  const cfg = timelineTypeConfig[event.type] ?? TIMELINE_FALLBACK;
+                                  return (
+                                    <div key={i} className="flex items-start gap-3 relative">
+                                      {i < c.summary!.timeline.length - 1 && (
+                                        <div className="absolute start-[7px] top-5 bottom-0 w-px bg-gray-200" />
+                                      )}
+                                      <div className={`w-4 h-4 rounded-full flex-shrink-0 mt-0.5 ${cfg.color}`} />
+                                      <div className="pb-4 min-w-0">
+                                        <div className="text-[10px] font-mono text-gray-400">{event.date}</div>
+                                        <div className="text-xs text-gray-700 leading-relaxed mt-0.5">
+                                          {event.event}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </CardContent>
+                          </Card>
+                        )}
+                      </div>
+                    </div>
+                  </CardContent>
+                )}
+
+                {/* Summarised in another language only: lazily filling this language.
+                    openCard() auto-triggers generation; this shows the in-progress
+                    state, or a manual retry if a prior attempt errored. */}
+                {expandedId === c.id && !c.summary && c.hasAnySummary && (
+                  <CardContent className="px-5 pb-6 pt-0">
+                    <Separator className="mb-6" />
+                    <div className="flex flex-col items-center justify-center gap-3 py-8 text-gray-500">
+                      {generating ? (
+                        <>
+                          <Loader2 className="w-6 h-6 animate-spin" />
+                          <span className="text-sm">{t("generating")}</span>
+                        </>
+                      ) : (
+                        <Button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleGenerate(c.id, false);
+                          }}
+                          className="gap-2 bg-black hover:bg-gray-800 text-white"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          {t("generate")}
+                        </Button>
+                      )}
+                    </div>
+                  </CardContent>
+                )}
+              </Card>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
