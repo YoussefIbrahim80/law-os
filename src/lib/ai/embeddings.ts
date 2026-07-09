@@ -30,6 +30,18 @@ const EMBED_BATCH_MAX_ITEMS = 64;
 // How many per-case note queries run at once in a backfill wave.
 const NOTES_FETCH_CONCURRENCY = 8;
 
+/** Classify an embedding-call failure so ONLY a genuinely permanent one gets poisoned. Poison (null
+ *  marker) only when the INPUT itself can never be embedded as-is — 400 (e.g. over the 8191-token cap),
+ *  413 (payload too large), 422 (unprocessable). EVERYTHING else is a transient / environment failure
+ *  that must NOT poison: 429 rate limit, any 5xx, timeouts and connection errors (no numeric status),
+ *  and recoverable auth/quota conditions (401 rotated key, 403 billing hard-limit, 408). Writing no row
+ *  lets the count-based worklist + content-hash skip-map re-embed the item on a later pass once the
+ *  condition clears. Shared by the case (§7) and clause (§8) engines so both treat an outage the same. */
+export function isPermanentEmbedError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  return status === 400 || status === 413 || status === 422;
+}
+
 type CaseEmbedRow = {
   id: string;
   tenant_id: string;
@@ -153,18 +165,28 @@ async function embedAndPersistSlice(
           updated_at: now,
         });
       } catch (inputErr) {
-        console.error(
-          `embedding poison case ${p.id} (marking so it isn't retried forever):`,
-          inputErr instanceof Error ? inputErr.message : inputErr
-        );
-        rows.push({
-          case_id: p.id,
-          tenant_id: p.tenant_id,
-          embedding: null,
-          embedding_hash: p.hash,
-          model: EMBEDDING_SIGNATURE,
-          updated_at: now,
-        });
+        if (isPermanentEmbedError(inputErr)) {
+          console.error(
+            `embedding poison case ${p.id} (permanent failure, marking so it isn't retried forever):`,
+            inputErr instanceof Error ? inputErr.message : inputErr
+          );
+          rows.push({
+            case_id: p.id,
+            tenant_id: p.tenant_id,
+            embedding: null,
+            embedding_hash: p.hash,
+            model: EMBEDDING_SIGNATURE,
+            updated_at: now,
+          });
+        } else {
+          // Transient failure (429 / 5xx / timeout / network): write NO row so the worklist + hash
+          // skip-map re-select this case on a later pass once OpenAI recovers, instead of permanently
+          // poisoning it (which would hide the case from similarity until a signature bump).
+          console.error(
+            `embedding transient failure case ${p.id} (leaving unembedded for retry):`,
+            inputErr instanceof Error ? inputErr.message : inputErr
+          );
+        }
       }
     }
   }

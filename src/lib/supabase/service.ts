@@ -1,4 +1,7 @@
 import { createClient as createSupabaseClient, type SupabaseClient } from "@supabase/supabase-js";
+import { log } from "@/lib/log";
+
+let warnedLegacyKey = false;
 
 /**
  * Service-role Supabase client for SERVER-ONLY background work (the durable corpus-embedding worker,
@@ -15,6 +18,13 @@ import { createClient as createSupabaseClient, type SupabaseClient } from "@supa
 export function createServiceClient(): SupabaseClient {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.SUPABASE_SECRET_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY;
+  // Make a misconfiguration visible: the legacy SERVICE_ROLE_KEY fallback has historically pointed at
+  // the wrong project. If SECRET_KEY is unset and we fall back, say so loudly (once) instead of silently
+  // authenticating against whatever the legacy key targets.
+  if (!process.env.SUPABASE_SECRET_KEY && process.env.SUPABASE_SERVICE_ROLE_KEY && !warnedLegacyKey) {
+    warnedLegacyKey = true;
+    log.warn("service_client_legacy_key", { detail: "SUPABASE_SECRET_KEY unset; using legacy SUPABASE_SERVICE_ROLE_KEY — verify it targets the correct project" });
+  }
   if (!url || !key) {
     throw new Error(
       "Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SECRET_KEY — required for the service-role client."
