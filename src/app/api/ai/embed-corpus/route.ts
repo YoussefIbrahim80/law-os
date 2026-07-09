@@ -6,9 +6,12 @@
 // best-effort accelerator (non-durable); this is the guaranteed path.
 //
 // It processes the OLDEST cases across ALL tenants that still lack a current-signature embedding, one
-// batch per call — so a scheduler can call it repeatedly (or loop while `remaining` is true) to drain
-// a large cold corpus. It reuses the SAME embed engine as the route (lib/ai/embeddings), so vectors
-// are identical/comparable, and stamps each vector with its own case's tenant_id.
+// batch per call — so a scheduler can call it repeatedly (on an INTERVAL, with backoff) to drain a
+// large cold corpus. Do NOT tight-loop on `remaining`: during an OpenAI outage a batch makes no progress
+// and `remaining` stays true (transient failures are intentionally NOT poisoned so they retry after
+// recovery — see isPermanentEmbedError), so a tight loop would spin re-issuing failing calls until the
+// outage clears. It reuses the SAME embed engine as the route (lib/ai/embeddings), so vectors are
+// identical/comparable, and stamps each vector with its own case's tenant_id.
 //
 // AUTH: a shared secret (EMBED_CORPUS_SECRET), NOT user auth — this endpoint holds the SERVICE-ROLE
 // key (bypasses RLS), so it must be unreachable by users. Send `Authorization: Bearer <secret>` or
