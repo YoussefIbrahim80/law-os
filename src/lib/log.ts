@@ -17,7 +17,21 @@ function emit(level: "info" | "warn" | "error", event: string, ctx?: LogContext)
   if (level === "error") console.error(line);
   else if (level === "warn") console.warn(line);
   else console.log(line);
-  // Error-tracker hook: when process.env.SENTRY_DSN (or similar) is set, forward `event`+`ctx` here.
+  // Error-tracker hook: when ERROR_WEBHOOK_URL is set, forward error events to an external collector
+  // (Sentry webhook / log-drain HTTP endpoint / on-call alert) so spend/audit/security degradations don't
+  // sit unseen in stdout. Fire-and-forget — never affects the request. The context we log is codes + ids
+  // only (no contract text / PII / secrets), so forwarding the same line is safe.
+  if (level === "error" && process.env.ERROR_WEBHOOK_URL) {
+    try {
+      void fetch(process.env.ERROR_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: line,
+      }).catch(() => {});
+    } catch {
+      /* fetch unavailable / bad URL — never throw from the logger */
+    }
+  }
 }
 
 export const log = {

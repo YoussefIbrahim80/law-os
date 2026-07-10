@@ -9,13 +9,14 @@
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { log } from "@/lib/log";
+import { log, newRequestId } from "@/lib/log";
 import { recordAudit } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 const BUCKET = "contracts";
 
 export async function POST(request: NextRequest) {
+  const rid = newRequestId();
   const body = (await request.json().catch(() => null)) as { reviewId?: unknown } | null;
   const reviewId = typeof body?.reviewId === "string" && body.reviewId ? body.reviewId : "";
   if (!reviewId) {
@@ -38,7 +39,7 @@ export async function POST(request: NextRequest) {
     .eq("id", reviewId)
     .maybeSingle();
   if (loadErr) {
-    log.error("delete_review_load_failed", { code: loadErr.code });
+    log.error("delete_review_load_failed", { rid, code: loadErr.code });
     return Response.json({ error: "Could not load the review.", code: "load_failed" }, { status: 502 });
   }
   if (!rev) {
@@ -49,7 +50,7 @@ export async function POST(request: NextRequest) {
   // Delete the review (RLS DELETE policy scopes to the tenant) — cascades clause_embeddings.
   const { error: delErr } = await supabase.from("contract_reviews").delete().eq("id", reviewId);
   if (delErr) {
-    log.error("delete_review_failed", { code: delErr.code });
+    log.error("delete_review_failed", { rid, code: delErr.code });
     return Response.json({ error: "Could not delete the review.", code: "delete_failed" }, { status: 502 });
   }
   await recordAudit(supabase, "delete", reviewId, documentId);
@@ -76,11 +77,11 @@ export async function POST(request: NextRequest) {
           try {
             const service = createServiceClient();
             const { error: rmErr } = await service.storage.from(BUCKET).remove([objectKey]);
-            if (rmErr) log.error("delete_review_object_remove_failed", { objectKey, err: rmErr.message });
+            if (rmErr) log.error("delete_review_object_remove_failed", { rid, objectKey, err: rmErr.message });
             const { error: docDelErr } = await supabase.from("documents").delete().eq("id", documentId);
-            if (docDelErr) log.error("delete_review_document_row_failed", { code: docDelErr.code });
+            if (docDelErr) log.error("delete_review_document_row_failed", { rid, code: docDelErr.code });
           } catch (e) {
-            log.error("delete_review_service_init_failed", { err: e instanceof Error ? e.message : String(e) });
+            log.error("delete_review_service_init_failed", { rid, err: e instanceof Error ? e.message : String(e) });
           }
         }
       }

@@ -84,9 +84,15 @@ function extractClauses(result: unknown): { title: string; text: string }[] {
  *  chunk's billed work). On a batch failure — usually one token-dense input exceeding the per-input
  *  8191-token cap, which 400s the whole call and the SDK does NOT retry — fall back to per-input; an
  *  input that still fails gets a null-vector poison marker so the warmer stops re-billing it. */
-async function embedAndPersistSlice(supabase: SupabaseClient, openai: OpenAI, slice: PendingClause[], now: string) {
-  if (!slice.length) return;
+async function embedAndPersistSlice(
+  supabase: SupabaseClient,
+  openai: OpenAI,
+  slice: PendingClause[],
+  now: string
+): Promise<number> {
+  if (!slice.length) return 0;
   const rows: ClauseEmbeddingRow[] = [];
+  let tokens = 0;
 
   const rowFor = (p: PendingClause, embedding: string | null): ClauseEmbeddingRow => ({
     review_id: p.review_id,
@@ -104,6 +110,7 @@ async function embedAndPersistSlice(supabase: SupabaseClient, openai: OpenAI, sl
 
   try {
     const res = await openai.embeddings.create({ model: CLAUSE_EMBEDDING_MODEL, input: slice.map((p) => p.embedText) });
+    tokens += res.usage?.total_tokens ?? 0;
     if (!Array.isArray(res.data) || res.data.length !== slice.length) {
       throw new Error(`embeddings: expected ${slice.length} vectors, got ${res.data?.length ?? 0}`);
     }
@@ -120,6 +127,7 @@ async function embedAndPersistSlice(supabase: SupabaseClient, openai: OpenAI, sl
     for (const p of slice) {
       try {
         const one = await openai.embeddings.create({ model: CLAUSE_EMBEDDING_MODEL, input: [p.embedText] });
+        tokens += one.usage?.total_tokens ?? 0;
         const embedding = one.data?.[0]?.embedding;
         if (!embedding) throw new Error("no vector returned");
         rows.push(rowFor(p, `[${embedding.join(",")}]`));
@@ -147,6 +155,7 @@ async function embedAndPersistSlice(supabase: SupabaseClient, openai: OpenAI, sl
     const { error } = await supabase.from("clause_embeddings").upsert(rows, { onConflict: "review_id,clause_index" });
     if (error) throw error;
   }
+  return tokens;
 }
 
 /** Split an array into fixed-size chunks (keeps an in()-list GET URL under the 414 limit). */
@@ -210,8 +219,12 @@ async function fetchClauseMeta(
  *  (same content hash AND signature), chunk-embed the rest with per-chunk persistence, and mark
  *  empty-text clauses with a null-vector marker so they aren't rescanned forever. Works with an RLS
  *  client (route) or a service-role client (worker). */
-export async function embedReviewClauses(supabase: SupabaseClient, openai: OpenAI, reviewIds: string[]) {
-  if (!reviewIds.length) return;
+export async function embedReviewClauses(
+  supabase: SupabaseClient,
+  openai: OpenAI,
+  reviewIds: string[]
+): Promise<number> {
+  if (!reviewIds.length) return 0;
 
   const [reviews, metaByKey] = await Promise.all([
     fetchReviewsByIds(supabase, reviewIds),
@@ -246,9 +259,10 @@ export async function embedReviewClauses(supabase: SupabaseClient, openai: OpenA
     }
   }
 
-  if (!pending.length && !markers.length) return;
+  if (!pending.length && !markers.length) return 0;
 
   const now = new Date().toISOString();
+  let tokens = 0;
 
   if (markers.length) {
     const markerRows: ClauseEmbeddingRow[] = markers.map((mk) => ({
@@ -280,9 +294,10 @@ export async function embedReviewClauses(supabase: SupabaseClient, openai: OpenA
       end - start < EMBED_BATCH_MAX_ITEMS &&
       chars + pending[end].embedText.length <= EMBED_BATCH_MAX_CHARS
     );
-    await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now);
+    tokens += await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now);
     start = end;
   }
+  return tokens;
 }
 
 /** Best-effort clause-corpus top-up for the review route (RLS client): embed the oldest reviews still

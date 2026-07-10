@@ -13,7 +13,7 @@
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { log } from "@/lib/log";
+import { log, newRequestId } from "@/lib/log";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -41,6 +41,7 @@ async function ensureBucket(service: ReturnType<typeof createServiceClient>) {
 }
 
 export async function POST(request: NextRequest) {
+  const rid = newRequestId();
   const supabase = await createClient();
   const {
     data: { user },
@@ -58,7 +59,7 @@ export async function POST(request: NextRequest) {
     // Fail CLOSED on a real read error (can't confirm the firm's AI consent); open only pre-migration.
     const columnMissing = aiEnabledErr.code === "42703" || aiEnabledErr.code === "PGRST204" || aiEnabledErr.code === "PGRST202";
     if (!columnMissing) {
-      log.error("upload_ai_enabled_check_failed", { code: aiEnabledErr.code });
+      log.error("upload_ai_enabled_check_failed", { rid, code: aiEnabledErr.code });
       return Response.json(
         { error: "AI is temporarily unavailable. Please try again shortly.", code: "consent_unavailable" },
         { status: 503, headers: { "Retry-After": "15" } }
@@ -100,7 +101,7 @@ export async function POST(request: NextRequest) {
   if (rlErr) {
     const preMigration = rlErr.code === "42883" || rlErr.code === "42P01" || rlErr.code === "PGRST202";
     if (!preMigration) {
-      log.error("upload_rate_limit_failed", { code: rlErr.code });
+      log.error("upload_rate_limit_failed", { rid, code: rlErr.code });
       return Response.json(
         { error: "AI is temporarily unavailable. Please try again shortly.", code: "rate_limit_unavailable", retryAfter: 30 },
         { status: 503, headers: { "Retry-After": "30" } }
@@ -117,7 +118,7 @@ export async function POST(request: NextRequest) {
   // Resolve the caller's tenant (SECURITY DEFINER RPC on the RLS client).
   const { data: tenantId, error: tenantErr } = await supabase.rpc("get_user_tenant_id");
   if (tenantErr || !tenantId || typeof tenantId !== "string") {
-    log.error("upload_get_tenant_failed", { code: tenantErr?.code });
+    log.error("upload_get_tenant_failed", { rid, code: tenantErr?.code });
     return Response.json({ error: "Could not resolve your firm.", code: "no_tenant" }, { status: 500 });
   }
 
@@ -125,14 +126,14 @@ export async function POST(request: NextRequest) {
   try {
     service = createServiceClient();
   } catch (e) {
-    log.error("upload_service_init_failed", { err: e instanceof Error ? e.message : String(e) });
+    log.error("upload_service_init_failed", { rid, err: e instanceof Error ? e.message : String(e) });
     return Response.json({ error: "Storage is not configured.", code: "storage_unconfigured" }, { status: 500 });
   }
 
   try {
     await ensureBucket(service);
   } catch (e) {
-    log.error("upload_bucket_ensure_failed", { err: e instanceof Error ? e.message : String(e) });
+    log.error("upload_bucket_ensure_failed", { rid, err: e instanceof Error ? e.message : String(e) });
     return Response.json({ error: "Storage is unavailable.", code: "storage_unavailable" }, { status: 502 });
   }
 
@@ -144,7 +145,7 @@ export async function POST(request: NextRequest) {
     .from(BUCKET)
     .upload(objectKey, bytes, { contentType: EXT_CONTENT_TYPE[ext], upsert: false });
   if (upErr) {
-    log.error("upload_storage_upload_failed", { code: upErr.message });
+    log.error("upload_storage_upload_failed", { rid, code: upErr.message });
     return Response.json({ error: "Could not store the file.", code: "upload_failed" }, { status: 502 });
   }
 
@@ -171,11 +172,11 @@ export async function POST(request: NextRequest) {
     .maybeSingle();
 
   if (docErr || !doc) {
-    log.error("upload_documents_insert_failed", { code: docErr?.code });
+    log.error("upload_documents_insert_failed", { rid, code: docErr?.code });
     // Roll back the orphaned object; log if the rollback ITSELF fails so the orphan is detectable in ops
     // (a rare double-fault leaves a file with no row — the only way it can happen after this route).
     const { error: rmErr } = await service.storage.from(BUCKET).remove([objectKey]);
-    if (rmErr) log.error("upload_rollback_remove_failed", { objectKey, err: rmErr.message });
+    if (rmErr) log.error("upload_rollback_remove_failed", { rid, objectKey, err: rmErr.message });
     return Response.json({ error: "Could not record the document.", code: "record_failed" }, { status: 502 });
   }
 

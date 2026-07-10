@@ -25,7 +25,12 @@ export async function isOverDailyTokenCap(supabase: SupabaseClient): Promise<{ o
   if (!DAILY_TOKEN_CAP || DAILY_TOKEN_CAP <= 0) return { over: false, used: 0 };
   const { data, error } = await supabase.rpc("ai_tokens_used_today");
   if (error) {
-    log.warn("token_cap_check_failed", { code: error.code, msg: error.message });
+    // A missing function/table is expected pre-migration (00016) — quietly fail open. Any OTHER error
+    // means the dollar ceiling is silently off on a live DB, so log at ERROR (alertable), still failing
+    // open (blocking on a transient ledger read would deny a paid-for feature; the count limit remains).
+    const preMigration = error.code === "42883" || error.code === "42P01" || error.code === "PGRST202";
+    if (preMigration) log.warn("token_cap_check_unavailable_pre_migration", { code: error.code });
+    else log.error("token_cap_check_failed_gate_open", { code: error.code, msg: error.message });
     return { over: false, used: 0 };
   }
   const used = typeof data === "string" ? Number(data) : typeof data === "number" ? data : 0;

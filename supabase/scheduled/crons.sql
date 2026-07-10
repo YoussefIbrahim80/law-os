@@ -11,10 +11,13 @@
 CREATE EXTENSION IF NOT EXISTS pg_cron;
 CREATE EXTENSION IF NOT EXISTS pg_net;
 
--- 1. Warm the §8 clause-precedent corpus for every tenant (durable path). Every 5 minutes.
+-- 1. Warm the §8 clause-precedent corpus for every tenant (durable path). Every 10 minutes — the interval
+--    MUST exceed the worker's maxDuration (300s): the worklist hands out unembedded reviews without a run
+--    claim/lock, so a tick still running when the next fires would re-embed (and re-bill) the same clauses.
+--    Keep interval > maxDuration (or add an advisory-lock claim to the route before shortening it).
 SELECT cron.schedule(
   'embed-contracts',
-  '*/5 * * * *',
+  '*/10 * * * *',
   $$
     SELECT net.http_post(
       url     := '<APP_URL>/api/ai/embed-contracts',
@@ -24,10 +27,10 @@ SELECT cron.schedule(
   $$
 );
 
--- 2. Warm the §7 case-similarity corpus (durable path). Every 5 minutes.
+-- 2. Warm the §7 case-similarity corpus (durable path). Every 10 minutes (same interval-> maxDuration rule).
 SELECT cron.schedule(
   'embed-corpus',
-  '*/5 * * * *',
+  '*/10 * * * *',
   $$
     SELECT net.http_post(
       url     := '<APP_URL>/api/ai/embed-corpus',
@@ -49,7 +52,9 @@ SELECT cron.schedule('prune-ai-rate-limits', '17 3 * * *',
 SELECT cron.schedule('prune-ai-usage', '23 3 * * *', $$ SELECT public.prune_ai_usage('180 days'); $$);
 
 -- NOTE: contract retention (prune_old_contract_reviews) is intentionally NOT scheduled here — legal
--- records are retained by default. Schedule it only if a firm sets a retention policy, and pair it with
--- a Storage-object sweep (Postgres cannot delete Storage objects; see the delete route + a JS reconcile).
+-- records are retained by default. It now also deletes the now-unreferenced documents ROWS, but Postgres
+-- STILL cannot delete Storage OBJECTS, so the source contract files would orphan in the bucket. ⚠️ A
+-- service-role Storage-object sweep does NOT exist yet — do NOT schedule this prune (or enable retention
+-- for any firm) until that sweep is built. When it exists, schedule it here alongside the prune.
 
 -- To remove a job:  SELECT cron.unschedule('embed-contracts');

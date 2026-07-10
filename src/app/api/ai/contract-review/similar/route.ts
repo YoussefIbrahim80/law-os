@@ -21,7 +21,7 @@ import {
   buildClauseEmbeddingText,
 } from "@/lib/ai/contract-review";
 import { hashText } from "@/lib/ai/embeddings";
-import { log } from "@/lib/log";
+import { log, newRequestId } from "@/lib/log";
 import { recordUsage } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
@@ -31,6 +31,7 @@ export const maxDuration = 30;
 const MIN_CLAUSE_CHARS = 20;
 
 export async function POST(request: NextRequest) {
+  const rid = newRequestId();
   const body = (await request.json().catch(() => null)) as
     | { text?: unknown; title?: unknown; reviewId?: unknown }
     | null;
@@ -72,7 +73,7 @@ export async function POST(request: NextRequest) {
     .not("embedding", "is", null)
     .limit(1)
     .maybeSingle();
-  if (storedErr) log.warn("similar_stored_lookup_failed", { code: storedErr.code });
+  if (storedErr) log.warn("similar_stored_lookup_failed", { rid, code: storedErr.code });
   const rawStored = (stored as { embedding?: unknown } | null)?.embedding;
   if (typeof rawStored === "string" && rawStored.length > 0) pEmbedding = rawStored;
   else if (Array.isArray(rawStored)) pEmbedding = `[${(rawStored as number[]).join(",")}]`;
@@ -88,7 +89,7 @@ export async function POST(request: NextRequest) {
     if (rlErr) {
       const preMigration = rlErr.code === "42883" || rlErr.code === "42P01" || rlErr.code === "PGRST202";
       if (!preMigration) {
-        log.error("similar_rate_limit_failed", { code: rlErr.code });
+        log.error("similar_rate_limit_failed", { rid, code: rlErr.code });
         return Response.json(
           { error: "AI is temporarily unavailable.", code: "rate_limit_unavailable", retryAfter: 30 },
           { status: 503, headers: { "Retry-After": "30" } }
@@ -109,7 +110,7 @@ export async function POST(request: NextRequest) {
       queryVec = emb.data?.[0]?.embedding;
       await recordUsage(supabase, "contract_similar", CLAUSE_EMBEDDING_MODEL, emb.usage as { prompt_tokens?: number } | null);
     } catch (e) {
-      log.error("similar_embedding_failed", { err: e instanceof Error ? e.message : String(e) });
+      log.error("similar_embedding_failed", { rid, err: e instanceof Error ? e.message : String(e) });
       return Response.json({ error: "The similarity search failed.", code: "ai_failed" }, { status: 502 });
     }
     if (!queryVec) {
@@ -126,7 +127,7 @@ export async function POST(request: NextRequest) {
     p_exclude_review: reviewId,
   });
   if (simErr) {
-    log.error("similar_match_rpc_failed", { code: simErr.code });
+    log.error("similar_match_rpc_failed", { rid, code: simErr.code });
     return Response.json({ error: "The similarity search failed.", code: "match_failed" }, { status: 502 });
   }
 

@@ -45,7 +45,7 @@ GRANT SELECT ON public.ai_usage TO authenticated;
 CREATE OR REPLACE FUNCTION public.record_ai_usage(
   p_action TEXT, p_model TEXT, p_prompt_tokens INT, p_completion_tokens INT, p_review_id UUID DEFAULT NULL
 ) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE v_tenant UUID := public.get_user_tenant_id();
 BEGIN
   IF v_tenant IS NULL THEN RETURN; END IF;
@@ -59,7 +59,7 @@ GRANT EXECUTE ON FUNCTION public.record_ai_usage(TEXT,TEXT,INT,INT,UUID) TO auth
 
 /** Tokens this tenant has spent since local midnight — the denominator of the daily spend cap. */
 CREATE OR REPLACE FUNCTION public.ai_tokens_used_today()
-RETURNS BIGINT LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+RETURNS BIGINT LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
   SELECT COALESCE(sum(total_tokens), 0)::BIGINT FROM public.ai_usage
   WHERE tenant_id = public.get_user_tenant_id() AND created_at >= date_trunc('day', now());
 $$;
@@ -71,7 +71,7 @@ GRANT EXECUTE ON FUNCTION public.ai_tokens_used_today() TO authenticated;
 --    action keeps the original 10/min · 100/user-day · 500/tenant-day. Identity + limits stay server-set.
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.check_ai_rate_limit(p_action TEXT)
-RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_user      UUID := auth.uid();
   v_tenant    UUID := public.get_user_tenant_id();
@@ -150,7 +150,7 @@ GRANT SELECT ON public.contract_review_audit TO authenticated;
 CREATE OR REPLACE FUNCTION public.record_contract_review_audit(
   p_action TEXT, p_review_id UUID DEFAULT NULL, p_document_id UUID DEFAULT NULL
 ) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE v_tenant UUID := public.get_user_tenant_id();
 BEGIN
   IF v_tenant IS NULL THEN RETURN; END IF;
@@ -166,18 +166,27 @@ GRANT EXECUTE ON FUNCTION public.record_contract_review_audit(TEXT,UUID,UUID) TO
 --    objects must be swept separately (see supabase/scheduled/ + the delete route).
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.prune_old_contract_reviews(p_older_than INTERVAL)
-RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE n integer;
 BEGIN
   DELETE FROM public.contract_reviews WHERE created_at < now() - p_older_than;
   GET DIAGNOSTICS n = ROW_COUNT;
+  -- Also remove now-UNREFERENCED uploaded contract documents (their document_id was SET NULL on the
+  -- cascade) so the prune does not leave orphaned documents ROWS behind. ⚠️ This deletes DB rows only —
+  -- Postgres cannot delete Storage OBJECTS, so a service-role Storage sweep must still reconcile the
+  -- bucket. Do NOT enable this prune for a firm until that sweep exists (see supabase/scheduled/), or the
+  -- source contract FILES orphan in the bucket.
+  DELETE FROM public.documents d
+  WHERE d.storage_path LIKE 'contracts/%'
+    AND d.created_at < now() - p_older_than
+    AND NOT EXISTS (SELECT 1 FROM public.contract_reviews cr WHERE cr.document_id = d.id);
   RETURN n;
 END; $$;
 REVOKE ALL ON FUNCTION public.prune_old_contract_reviews(INTERVAL) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.prune_old_contract_reviews(INTERVAL) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.prune_ai_usage(p_older_than INTERVAL DEFAULT '180 days')
-RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
   DELETE FROM public.ai_usage WHERE created_at < now() - p_older_than;
 $$;
 REVOKE ALL ON FUNCTION public.prune_ai_usage(INTERVAL) FROM PUBLIC;

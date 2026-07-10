@@ -20,6 +20,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 13. `migrations/00014_documents_storage_path_tenant_scoped.sql`
 14. `migrations/00015_contract_review_followups.sql`
 15. `migrations/00016_ai_usage_audit_retention.sql`
+16. `migrations/00017_contract_review_readiness.sql`
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -33,11 +34,25 @@ If the DB is already at `00013`, apply the new ones in order:
 00014_documents_storage_path_tenant_scoped.sql
 00015_contract_review_followups.sql
 00016_ai_usage_audit_retention.sql
+00017_contract_review_readiness.sql
 ```
 
 Until `00015` is applied, the review route degrades gracefully (multi-chunk re-bill protection off,
 weaker precedent exclusion). Until `00016`, the per-tenant token cap + usage ledger + audit are inactive
-(the count rate-limit still applies). Confirm with `GET /api/health` after deploy.
+(the count rate-limit still applies). Until `00017`, the per-user consent record is not written (the
+localStorage ack + firm-level `ai_enabled` gate still apply).
+
+**Verify the migration state after deploy** with the health endpoint's `migrations` block — a plain
+`GET /api/health` returns only `{ ok }` (liveness), which stays 200 even on a partial migration. Pass the
+worker secret to see the detail:
+
+```
+curl -s -H "x-health-secret: $EMBED_CORPUS_SECRET" https://<APP_URL>/api/health | jq '{ok, migrationsComplete, migrations}'
+```
+
+`migrationsComplete: true` confirms `00015`+`00016` are applied (the token cap, usage ledger, re-bill
+cache, and audit trail are live). If it is `false`, those protections are silently off — finish applying
+before onboarding a firm.
 
 ## Storage
 

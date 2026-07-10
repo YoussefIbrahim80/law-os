@@ -2,12 +2,13 @@
 //
 // DYNAMICALLY imported by the page (only on "Export Suggestions") so the heavy PDF library never
 // bloats the initial load. Arabic is the hard part (see the §6 case-summary PDF): @react-pdf ships
-// only Latin fonts and does NOT propagate the page's RTL base direction down to <Text>, so we register
-// IBM Plex Sans Arabic and set direction:"rtl" explicitly on every Arabic text block, put list markers
-// in their own <Text> with a row-reverse row, and render always-Latin runs (clause numbers) LTR.
+// only Latin fonts and does NOT propagate a base direction down to <Text>, so we register IBM Plex
+// Sans Arabic and set direction + text-align on every block explicitly. Direction is decided by each
+// block's OWN content (contentDir), not the page locale, because a review exported from /en can hold
+// Arabic clause text (and vice versa); rows put their marker on the side that matches the content.
 
 import { Document, Page, Text, View, StyleSheet, Font, pdf } from "@react-pdf/renderer";
-import { displayOverviewValue, type ContractReview, type ClauseStatus } from "@/lib/ai/contract-review";
+import { contentDir, displayOverviewValue, type ContractReview, type ClauseStatus } from "@/lib/ai/contract-review";
 
 Font.register({
   family: "IBMPlexSansArabic",
@@ -56,8 +57,6 @@ const styles = StyleSheet.create({
   },
   title: { fontSize: 18, fontWeight: "bold", lineHeight: 1.2, color: "#000" },
   docName: { fontSize: 9, color: "#9ca3af", marginTop: 4, marginBottom: 12 },
-  ltrInline: { direction: "ltr" as const },
-  rtlText: { direction: "rtl" as const },
   metaBox: {
     backgroundColor: "#f9fafb",
     borderWidth: 1,
@@ -169,15 +168,29 @@ export function ContractReviewDocument({
   locale: string;
   truncated?: boolean;
 }) {
-  const isRtl = locale === "ar";
-  const align = isRtl ? "right" : "left";
+  const pageDir: "rtl" | "ltr" = locale === "ar" ? "rtl" : "ltr";
+  const align = pageDir === "rtl" ? "right" : "left";
   const pageStyle = {
     ...styles.page,
-    direction: (isRtl ? "rtl" : "ltr") as "rtl" | "ltr",
+    direction: pageDir,
     textAlign: align as "right" | "left",
   };
-  const rtl = isRtl ? [styles.rtlText] : [];
-  const rowDir = { flexDirection: (isRtl ? "row-reverse" : "row") as "row" | "row-reverse" };
+  // @react-pdf does NOT cascade a base direction down to <Text>, so every block sets direction + align
+  // explicitly. Two cases:
+  //  - COMMENTARY the lawyer reads (title, labels, annotation, risk note, key actions, redline reason) is
+  //    always in the page locale -> pageTd / pageRow (the page direction).
+  //  - CONTENT whose language can differ from the page (contract wording, verbatim overview values, the
+  //    document name) -> td() / rowFor(), which lay it out by its OWN script. Neutral text (no letters)
+  //    falls back to the page direction.
+  const td = (text: string) => {
+    const d = contentDir(text) ?? pageDir;
+    return { direction: d, textAlign: (d === "rtl" ? "right" : "left") as "right" | "left" };
+  };
+  const rowFor = (text: string) => ({
+    flexDirection: ((contentDir(text) ?? pageDir) === "rtl" ? "row-reverse" : "row") as "row" | "row-reverse",
+  });
+  const pageTd = { direction: pageDir, textAlign: align as "right" | "left" };
+  const pageRow = { flexDirection: (pageDir === "rtl" ? "row-reverse" : "row") as "row" | "row-reverse" };
 
   const ov = review.overview;
   const nv = (v: string) => displayOverviewValue(v, labels.notStated);
@@ -193,23 +206,23 @@ export function ContractReviewDocument({
   return (
     <Document title={`${labels.pdfTitle} — ${documentName}`}>
       <Page size="A4" style={pageStyle}>
-        <Text style={styles.title}>{labels.pdfTitle}</Text>
-        <Text style={styles.docName}>{documentName}</Text>
+        <Text style={[styles.title, pageTd]}>{labels.pdfTitle}</Text>
+        <Text style={[styles.docName, td(documentName)]}>{documentName}</Text>
 
         <View style={styles.metaBox}>
-          <Text style={[styles.metaLine, ...rtl]}>
+          <Text style={[styles.metaLine, pageTd]}>
             {labels.riskScore}: {review.riskScore}/100
           </Text>
         </View>
 
-        <Text style={[styles.disclaimer, ...rtl]}>{labels.disclaimer}</Text>
-        {truncated && <Text style={[styles.truncated, ...rtl]}>{labels.truncatedNotice}</Text>}
+        <Text style={[styles.disclaimer, pageTd]}>{labels.disclaimer}</Text>
+        {truncated && <Text style={[styles.truncated, pageTd]}>{labels.truncatedNotice}</Text>}
 
         <Section title={labels.overview}>
           {overviewLines.map((l, i) => (
             <View key={i} style={styles.overviewItem}>
-              <Text style={[styles.overviewLabel, ...rtl]}>{l.label}</Text>
-              <Text style={[styles.overviewValue, ...rtl]}>{l.value}</Text>
+              <Text style={[styles.overviewLabel, pageTd]}>{l.label}</Text>
+              <Text style={[styles.overviewValue, td(l.value)]}>{l.value}</Text>
             </View>
           ))}
         </Section>
@@ -218,20 +231,19 @@ export function ContractReviewDocument({
           <Section title={labels.redlineChanges}>
             {review.redlines.map((r, i) => (
               <View key={i} style={styles.redlineBlock}>
-                {/* "Clause N" with a localized label, rendered in the page direction (an Arabic clause
-                    reference must NOT be forced LTR). */}
-                <Text style={[styles.redlineHeader, ...rtl]}>
+                {/* "Clause N": commentary label in the page language, so it follows the page direction. */}
+                <Text style={[styles.redlineHeader, pageTd]}>
                   {labels.clauseWord} {r.clause}
                 </Text>
-                <View style={[styles.tagRow, rowDir]}>
+                <View style={[styles.tagRow, rowFor(r.original)]}>
                   <Text style={styles.tagDel}>{labels.del}</Text>
-                  <Text style={[styles.redlineOriginal, ...rtl]}>{r.original}</Text>
+                  <Text style={[styles.redlineOriginal, td(r.original)]}>{r.original}</Text>
                 </View>
-                <View style={[styles.tagRow, rowDir]}>
+                <View style={[styles.tagRow, rowFor(r.revised)]}>
                   <Text style={styles.tagAdd}>{labels.add}</Text>
-                  <Text style={[styles.redlineRevised, ...rtl]}>{r.revised}</Text>
+                  <Text style={[styles.redlineRevised, td(r.revised)]}>{r.revised}</Text>
                 </View>
-                {!!r.reason && <Text style={[styles.redlineReason, ...rtl]}>{r.reason}</Text>}
+                {!!r.reason && <Text style={[styles.redlineReason, pageTd]}>{r.reason}</Text>}
               </View>
             ))}
           </Section>
@@ -241,24 +253,24 @@ export function ContractReviewDocument({
           <Section title={labels.clauseReview}>
             {review.clauses.map((c, i) => (
               <View key={i} style={styles.clauseBlock}>
-                <View style={[styles.clauseHead, rowDir]}>
+                <View style={[styles.clauseHead, pageRow]}>
                   <View style={[styles.clauseDot, { backgroundColor: STATUS_COLOR[c.status] }]} />
-                  <Text style={[styles.clauseTitle, ...rtl]}>{c.title}</Text>
+                  <Text style={[styles.clauseTitle, pageTd]}>{c.title}</Text>
                   <Text style={[styles.clauseStatus, { color: STATUS_TEXT_COLOR[c.status] }]}>
                     {labels.statusLabels[c.status]}
                   </Text>
                 </View>
-                {!!c.annotation && <Text style={[styles.clauseText, ...rtl]}>{c.annotation}</Text>}
+                {!!c.annotation && <Text style={[styles.clauseText, pageTd]}>{c.annotation}</Text>}
                 {!!c.suggestedEdit && (
                   <View>
-                    <Text style={[styles.suggestLabel, ...rtl]}>{labels.suggestedRevision}</Text>
-                    <Text style={[styles.suggestBox, ...rtl]}>{c.suggestedEdit}</Text>
+                    <Text style={[styles.suggestLabel, pageTd]}>{labels.suggestedRevision}</Text>
+                    <Text style={[styles.suggestBox, td(c.suggestedEdit)]}>{c.suggestedEdit}</Text>
                   </View>
                 )}
                 {!!c.riskNote && (
                   <View>
-                    <Text style={[styles.riskWarnLabel, ...rtl]}>{labels.riskWarning}</Text>
-                    <Text style={[styles.riskWarnBox, ...rtl]}>{c.riskNote}</Text>
+                    <Text style={[styles.riskWarnLabel, pageTd]}>{labels.riskWarning}</Text>
+                    <Text style={[styles.riskWarnBox, pageTd]}>{c.riskNote}</Text>
                   </View>
                 )}
               </View>
@@ -269,9 +281,9 @@ export function ContractReviewDocument({
         {review.keyActions.length > 0 && (
           <Section title={labels.keyActions}>
             {review.keyActions.map((a, i) => (
-              <View key={i} style={[styles.listRow, rowDir]}>
+              <View key={i} style={[styles.listRow, pageRow]}>
                 <View style={[styles.dot, { backgroundColor: severityColor(a.severity) }]} />
-                <Text style={[styles.listText, ...rtl]}>{a.action}</Text>
+                <Text style={[styles.listText, pageTd]}>{a.action}</Text>
               </View>
             ))}
           </Section>

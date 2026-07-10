@@ -8,11 +8,12 @@
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { log } from "@/lib/log";
+import { log, newRequestId } from "@/lib/log";
 
 export const runtime = "nodejs";
 
 export async function POST(request: NextRequest) {
+  const rid = newRequestId();
   const body = (await request.json().catch(() => null)) as { enabled?: unknown } | null;
   const enabled = body?.enabled === true;
 
@@ -37,11 +38,11 @@ export async function POST(request: NextRequest) {
     const service = createServiceClient();
     const { error } = await service.from("tenants").update({ ai_enabled: enabled }).eq("id", tenantId);
     if (error) {
-      log.error("admin_ai_enabled_update_failed", { code: error.code });
+      log.error("admin_ai_enabled_update_failed", { rid, code: error.code });
       return Response.json({ error: "Could not update the setting.", code: "update_failed" }, { status: 502 });
     }
   } catch (e) {
-    log.error("admin_ai_enabled_service_failed", { err: e instanceof Error ? e.message : String(e) });
+    log.error("admin_ai_enabled_service_failed", { rid, err: e instanceof Error ? e.message : String(e) });
     return Response.json({ error: "Could not update the setting.", code: "service_error" }, { status: 500 });
   }
 

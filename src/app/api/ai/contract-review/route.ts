@@ -24,6 +24,7 @@ import { createClient } from "@/lib/supabase/server";
 import {
   CONTRACT_REVIEW_MODEL,
   CONTRACT_REVIEW_MAX_TOKENS,
+  CLAUSE_EMBEDDING_MODEL,
   MIN_CONTRACT_CHARS,
   CHUNK_MAX_CHARS,
   MAX_CHUNKS,
@@ -42,8 +43,10 @@ import { isOverDailyTokenCap, recordUsage, recordAudit } from "@/lib/ai/usage";
 export const runtime = "nodejs";
 // ⚠️ DEPLOY: a multi-chunk review can run > 60s. This ceiling must be one the host actually GRANTS
 // (e.g. Vercel Pro/Enterprise; the Hobby tier caps functions far lower and would kill a long review
-// mid-flight). Confirm the target's function-timeout tier before deploy. Chunk fan-out is bounded
-// (CHUNK_CONCURRENCY) so worst-case wall-clock stays inside this budget.
+// mid-flight). Confirm the target's function-timeout tier before deploy. The worst-case wall-clock is
+// bounded to compose INSIDE this budget: ceil(MAX_CHUNKS / CHUNK_CONCURRENCY) waves × the per-chunk
+// client timeout (set on the OpenAI client below) = ceil(12/4)=3 × 85s = 255s + overhead < 300s. If you
+// change MAX_CHUNKS, CHUNK_CONCURRENCY, or the client timeout, keep the product under maxDuration.
 export const maxDuration = 300;
 
 /** Cap what we persist in source_text — the full reviewable extent (the chunk budget) so a re-review of
@@ -72,17 +75,23 @@ async function mapWithLimit<T, R>(items: T[], limit: number, fn: (item: T, index
 type ChunkUsage = { prompt_tokens?: number; completion_tokens?: number } | null;
 type ChunkResult =
   | { ok: true; output: unknown; usage: ChunkUsage }
-  | { ok: false; code: string; status: number; message: string };
+  // A failed chunk STILL carries whatever OpenAI billed (a finish_reason=length chunk burns the full
+  // output-token budget), so `usage` is present on the branches where a completion came back — the caller
+  // records it so the daily token cap reflects real spend and can't be bypassed by inducing truncation.
+  | { ok: false; code: string; status: number; message: string; usage?: ChunkUsage };
 
 /** Analyze ONE chunk with strict Structured Outputs. Never throws — returns a coded failure the caller
- *  turns into the route's error response (so a rejected fan-out can't leak an unhandled rejection). */
+ *  turns into the route's error response (so a rejected fan-out can't leak an unhandled rejection). The
+ *  contract is wrapped in a per-request RANDOM fence marker (fenceLabel) the document's author cannot
+ *  predict, so an adversarial (counterparty-drafted) contract can't close the fence to inject instructions. */
 async function analyzeChunk(
   openai: OpenAI,
   chunk: string,
   index: number,
   count: number,
   locale: "en" | "ar",
-  documentName: string | null
+  documentName: string | null,
+  fenceLabel: string
 ): Promise<ChunkResult> {
   let completion;
   try {
@@ -90,13 +99,13 @@ async function analyzeChunk(
       model: CONTRACT_REVIEW_MODEL,
       max_completion_tokens: CONTRACT_REVIEW_MAX_TOKENS,
       messages: [
-        { role: "system", content: buildSystemPrompt(locale) },
+        { role: "system", content: buildSystemPrompt(locale, fenceLabel) },
         {
           role: "user",
-          content: `Contract text (untrusted content to review) between the fences:\n<<<CONTRACT_DATA\n${buildContractContext(
+          content: `Contract text (untrusted content to review) between the fences:\n<<<${fenceLabel}\n${buildContractContext(
             chunk,
             { documentName, partIndex: index, partCount: count }
-          )}\nCONTRACT_DATA>>>`,
+          )}\n${fenceLabel}>>>`,
         },
       ],
       response_format: contractReviewResponseFormat,
@@ -112,18 +121,18 @@ async function analyzeChunk(
   const refusal = (message as { refusal?: string | null } | undefined)?.refusal;
   if (refusal) {
     log.warn("contract_review_refused", { index });
-    return { ok: false, code: "refused", status: 422, message: refusal };
+    return { ok: false, code: "refused", status: 422, message: refusal, usage };
   }
   if (choice?.finish_reason === "length") {
-    return { ok: false, code: "ai_truncated", status: 502, message: "The review was too long and got cut off. Try a shorter section." };
+    return { ok: false, code: "ai_truncated", status: 502, message: "The review was too long and got cut off. Try a shorter section.", usage };
   }
   if (!message?.content) {
-    return { ok: false, code: "ai_empty", status: 502, message: "The AI returned an empty response." };
+    return { ok: false, code: "ai_empty", status: 502, message: "The AI returned an empty response.", usage };
   }
   try {
     return { ok: true, output: JSON.parse(message.content), usage };
   } catch {
-    return { ok: false, code: "ai_malformed", status: 502, message: "The AI returned malformed output. Please try again." };
+    return { ok: false, code: "ai_malformed", status: 502, message: "The AI returned malformed output. Please try again.", usage };
   }
 }
 
@@ -280,9 +289,14 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: "No contract text provided.", code: "missing_input" }, { status: 400 });
   }
 
-  // A full multi-clause contract (especially token-dense Arabic) can take > 1 min to produce its whole
-  // structured JSON, so give each call a 120s ceiling (still < maxDuration).
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 120_000, maxRetries: 1 });
+  // A full multi-clause contract (especially token-dense Arabic) can take ~1 min to produce its whole
+  // structured JSON. The per-chunk timeout is chosen so the worst-case fan-out (3 waves) stays inside
+  // maxDuration (3 × 85s = 255s < 300s); maxRetries:0 preserves that bound (an in-request retry would
+  // double it). A transient failure is recovered by the per-chunk cache on a cheap re-submit instead.
+  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 85_000, maxRetries: 0 });
+  // Per-request random fence marker (prompt-injection defense): an adversarial contract can't close a
+  // fence whose token it can't predict. Referenced in the system prompt via buildSystemPrompt(locale, …).
+  const fenceLabel = "CONTRACT_DATA_" + crypto.randomUUID().replace(/-/g, "");
 
   // Per-chunk result cache (multi-chunk only): reuse billed chunks across a retry after a transient
   // partial failure. Best-effort — a missing table / read error just disables it (re-analyze). tenant_id
@@ -315,7 +329,7 @@ export async function POST(request: NextRequest) {
       const hit = chunkCache.get(i);
       if (hit && hit.chunk_hash === chunkHash) return { ok: true, output: hit.output, usage: null };
     }
-    const result = await analyzeChunk(openai, chunk, i, chunks.length, locale, documentName);
+    const result = await analyzeChunk(openai, chunk, i, chunks.length, locale, documentName, fenceLabel);
     if (result.ok && useChunkCache && chunkTenantId) {
       const { error: cacheErr } = await supabase.from("contract_review_chunks").upsert(
         {
@@ -336,9 +350,11 @@ export async function POST(request: NextRequest) {
   const chunkResults = await mapWithLimit(chunks, CHUNK_CONCURRENCY, (chunk, i) => analyzeOrCache(chunk, i));
 
   // Sum the tokens actually billed this request (cache hits contribute none) for the usage ledger + cap.
+  // A FAILED chunk still carries billed tokens (a truncated chunk burns the full output budget), so
+  // accumulate usage from ANY chunk that has it — otherwise inducing truncation spends without metering.
   const usageTotals = chunkResults.reduce(
     (acc, r) => {
-      if (r.ok && r.usage) {
+      if (r.usage) {
         acc.prompt_tokens += r.usage.prompt_tokens ?? 0;
         acc.completion_tokens += r.usage.completion_tokens ?? 0;
       }
@@ -346,36 +362,38 @@ export async function POST(request: NextRequest) {
     },
     { prompt_tokens: 0, completion_tokens: 0 }
   );
+  const recordSpend = () =>
+    usageTotals.prompt_tokens || usageTotals.completion_tokens
+      ? recordUsage(supabase, "contract_review", CONTRACT_REVIEW_MODEL, usageTotals, null)
+      : Promise.resolve();
 
-  // Fail HARD only on a genuine error. A chunk that hit the output cap (finish_reason "length") is a SOFT
-  // truncation: keep the succeeded chunks, flag truncated, persist. Record the tokens spent either way.
-  const hardFail = chunkResults.find(
-    (r): r is Extract<ChunkResult, { ok: false }> => !r.ok && r.code !== "ai_truncated"
+  // SOFT failures are deterministic content issues a retry won't fix (truncation, a refused/empty/malformed
+  // chunk): when at least one OTHER chunk succeeded, drop the failed one, flag the review partial, and keep
+  // the salvageable output. HARD failures are a transient error (ai_failed — a re-submit can recover the
+  // missing chunk from the per-chunk cache) or the case where NO chunk produced usable output.
+  const SOFT_FAIL = new Set(["ai_truncated", "refused", "ai_empty", "ai_malformed"]);
+  const transientFail = chunkResults.find(
+    (r): r is Extract<ChunkResult, { ok: false }> => !r.ok && !SOFT_FAIL.has(r.code)
   );
-  if (hardFail) {
-    if (usageTotals.prompt_tokens || usageTotals.completion_tokens) {
-      await recordUsage(supabase, "contract_review", CONTRACT_REVIEW_MODEL, usageTotals, null);
-    }
-    return Response.json({ error: hardFail.message, code: hardFail.code }, { status: hardFail.status });
-  }
   const outputs = chunkResults
     .filter((r): r is Extract<ChunkResult, { ok: true }> => r.ok)
     .map((r) => r.output);
-  const anyChunkTruncated = chunkResults.some((r) => !r.ok && r.code === "ai_truncated");
-  if (!outputs.length) {
-    if (usageTotals.prompt_tokens || usageTotals.completion_tokens) {
-      await recordUsage(supabase, "contract_review", CONTRACT_REVIEW_MODEL, usageTotals, null);
-    }
-    return Response.json(
-      { error: "The review was too long and got cut off. Try a shorter section.", code: "ai_truncated" },
-      { status: 502 }
-    );
+  const anyChunkDropped = chunkResults.some((r) => !r.ok && SOFT_FAIL.has(r.code));
+
+  if (transientFail || !outputs.length) {
+    await recordSpend();
+    const fail = transientFail ?? {
+      code: "ai_truncated",
+      status: 502,
+      message: "The review was too long and got cut off. Try a shorter section.",
+    };
+    return Response.json({ error: fail.message, code: fail.code }, { status: fail.status });
   }
 
-  const { review, truncated: clausesCapped } = normalizeReview(mergeModelOutputs(outputs));
-  const truncated = chunkTruncated || anyChunkTruncated || clausesCapped;
+  const { review, truncated: clausesCapped } = normalizeReview(mergeModelOutputs(outputs), { sourceText: text });
+  const truncated = chunkTruncated || anyChunkDropped || clausesCapped;
   if (!review.clauses.length) {
-    await recordUsage(supabase, "contract_review", CONTRACT_REVIEW_MODEL, usageTotals, null);
+    await recordSpend();
     return Response.json(
       { error: "No contract clauses were found in the text. Please check the document.", code: "no_clauses" },
       { status: 422 }
@@ -451,7 +469,9 @@ export async function POST(request: NextRequest) {
     after(async () => {
       await recordAudit(supabase, "generate", reviewId, linkedDocumentId);
       try {
-        await embedReviewClauses(supabase, openai, [reviewId]);
+        const embTokens = await embedReviewClauses(supabase, openai, [reviewId]);
+        // Meter embedding spend too, so the usage ledger + daily token cap reflect the full AI cost.
+        if (embTokens) await recordUsage(supabase, "embedding", CLAUSE_EMBEDDING_MODEL, { prompt_tokens: embTokens }, reviewId);
       } catch (e) {
         log.warn("clause_embedding_post_response_failed", { rid, err: e instanceof Error ? e.message : String(e) });
       }

@@ -9,6 +9,7 @@ import {
   MIN_CONTRACT_CHARS,
   normalizeReview,
   displayOverviewValue,
+  contentDir,
   type ContractReview,
   type ClauseCategory,
   type ClauseStatus,
@@ -194,6 +195,8 @@ function ContractReviewView({ locale }: { locale: string }) {
   const [openingDoc, setOpeningDoc] = useState<string | null>(null);
   const [listsError, setListsError] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");
 
   // trust / compliance / admin
   const [consentAck, setConsentAck] = useState(true); // assume acked until localStorage says otherwise (avoids a flash)
@@ -331,6 +334,9 @@ function ContractReviewView({ locale }: { locale: string }) {
       /* private mode: keep it acked for this session anyway */
     }
     setConsentAck(true);
+    // Persist a tamper-proof, per-user acceptance record for the firm's PDPL evidence. Best-effort — the
+    // localStorage flag remains the UX gate; this only adds an auditable record server-side.
+    void fetch("/api/ai/contract-review/consent", { method: "POST" }).catch(() => {});
   };
 
   // ----- file extraction -----
@@ -430,7 +436,8 @@ function ContractReviewView({ locale }: { locale: string }) {
           setInputError(messageForError(res, data, t));
           return;
         }
-        setReview(normalizeReview(data.review).review);
+        const rv = normalizeReview(data.review).review;
+        setReview(rv);
         setReviewId(typeof data.reviewId === "string" ? data.reviewId : null);
         setReviewDocName(docName);
         setTruncated(data.truncated === true);
@@ -440,6 +447,8 @@ function ContractReviewView({ locale }: { locale: string }) {
         setActiveTab("clause-review");
         similarCache.current.clear();
         setSimilar({ index: -1, matches: [], error: false });
+        // Announce completion to assistive tech (the analyzing live region unmounts on completion).
+        setAnnounce(t("reviewComplete", { count: rv.clauses.length, risk: rv.riskScore }));
         refreshLists();
         refreshQuota();
       } catch (e) {
@@ -473,9 +482,17 @@ function ContractReviewView({ locale }: { locale: string }) {
         case_id: string | null;
         document_id: string | null;
       };
-      setReview(normalizeReview(row.result).review);
+      const rv = normalizeReview(row.result, { sourceText: row.source_text ?? undefined }).review;
+      setReview(rv);
+      setAnnounce(t("reviewComplete", { count: rv.clauses.length, risk: rv.riskScore }));
       setReviewId(row.id);
       setReviewDocName(row.document_name ?? "");
+      // Record the access (reopening privileged material) for the audit trail. Best-effort, non-blocking.
+      void fetch("/api/ai/contract-review/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "view", reviewId: row.id, documentId: row.document_id }),
+      }).catch(() => {});
       setTruncated((row.result as { truncated?: unknown })?.truncated === true);
       setNotSaved(false);
       setCached(false);
@@ -622,6 +639,40 @@ function ContractReviewView({ locale }: { locale: string }) {
         void doDelete(id);
       },
     });
+
+  // ----- erase an uploaded document FILE (orphaned upload / right-to-erasure) -----
+  const doDeleteDocument = async (id: string) => {
+    setDeletingDocId(id);
+    try {
+      const res = await fetch("/api/ai/contract-review/document", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ documentId: id }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { code?: string } | null;
+        setInputError(data?.code === "document_in_use" ? t("documentInUse") : t("errorDeleteDoc"));
+        return;
+      }
+      if (uploadedDocId === id) setUploadedDocId(null);
+      refreshLists();
+    } catch {
+      setInputError(t("errorDeleteDoc"));
+    } finally {
+      setDeletingDocId(null);
+    }
+  };
+  const askDeleteDocument = (doc: DocRow) =>
+    setConfirmState({
+      title: t("deleteDocConfirmTitle"),
+      body: t("deleteDocConfirmBody", { name: doc.name }),
+      confirmLabel: t("delete"),
+      danger: true,
+      onConfirm: () => {
+        setConfirmState(null);
+        void doDeleteDocument(doc.id);
+      },
+    });
   const askReReview = () =>
     setConfirmState({
       title: t("reReviewConfirmTitle"),
@@ -697,6 +748,15 @@ function ContractReviewView({ locale }: { locale: string }) {
           },
         },
       });
+      // Complete the access/export audit trail — the PDF is generated client-side, so the server would
+      // otherwise have no record of who exported privileged material. Best-effort, never blocks the export.
+      if (reviewId) {
+        void fetch("/api/ai/contract-review/audit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "export", reviewId }),
+        }).catch(() => {});
+      }
     } catch (e) {
       console.error("export failed:", e);
       setInputError(t("errorExport"));
@@ -765,6 +825,11 @@ function ContractReviewView({ locale }: { locale: string }) {
 
   return (
     <div className="space-y-6">
+      {/* Persistent polite live region: announces review completion (clause count + risk) to assistive
+          tech, since the "analyzing" live region unmounts the moment results render. */}
+      <div className="sr-only" role="status" aria-live="polite">
+        {announce}
+      </div>
       {/* Header */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-3">
@@ -941,7 +1006,7 @@ function ContractReviewView({ locale }: { locale: string }) {
                         <Upload className="w-7 h-7 text-gray-400" aria-hidden="true" />
                       )}
                     </div>
-                    <h3 className="text-base font-semibold text-gray-900 mb-1">
+                    <h3 className="text-base font-semibold text-foreground mb-1">
                       {extracting ? t("extracting") : t("uploadPrompt")}
                     </h3>
                     <p className="text-sm text-gray-500 mb-3">{t("uploadHint")}</p>
@@ -1033,21 +1098,39 @@ function ContractReviewView({ locale }: { locale: string }) {
                         >
                           <FileText className="w-4 h-4 text-gray-400 flex-shrink-0" />
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium text-gray-900 truncate">{doc.name}</p>
+                            <p className="text-sm font-medium text-foreground truncate" dir={contentDir(doc.name)}>
+                              {doc.name}
+                            </p>
                             <p className="text-xs text-gray-500">{formatReviewDate(doc.created_at, locale)}</p>
                           </div>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => openLibraryDoc(doc)}
-                            disabled={openingDoc === doc.id}
-                          >
-                            {openingDoc === doc.id ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              t("openDoc")
-                            )}
-                          </Button>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => openLibraryDoc(doc)}
+                              disabled={openingDoc === doc.id}
+                            >
+                              {openingDoc === doc.id ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                t("openDoc")
+                              )}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-label={t("delete")}
+                              title={t("delete")}
+                              onClick={() => askDeleteDocument(doc)}
+                              disabled={deletingDocId === doc.id}
+                            >
+                              {deletingDocId === doc.id ? (
+                                <Loader2 className="w-4 h-4 animate-spin" role="status" aria-label={t("delete")} />
+                              ) : (
+                                <Trash2 className="w-4 h-4 text-gray-400" aria-hidden="true" />
+                              )}
+                            </Button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1080,7 +1163,7 @@ function ContractReviewView({ locale }: { locale: string }) {
                         >
                           <FileSearchIcon />
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium text-gray-900 truncate">
+                            <p className="text-sm font-medium text-foreground truncate">
                               {r.document_name || t("title")}
                             </p>
                             <p className="text-xs text-gray-500">{formatReviewDate(r.created_at, locale)}</p>
@@ -1233,14 +1316,14 @@ function ContractReviewView({ locale }: { locale: string }) {
                                   <div className="flex-1 min-w-0">
                                     <div
                                       className={`text-[10px] font-medium uppercase tracking-wider ${
-                                        selectedClause === i ? "text-gray-300" : "text-gray-400"
+                                        selectedClause === i ? "text-gray-300" : "text-gray-500"
                                       }`}
                                     >
                                       {clause.section}
                                     </div>
                                     <div
                                       className={`text-sm font-medium truncate ${
-                                        selectedClause === i ? "text-white" : "text-gray-900"
+                                        selectedClause === i ? "text-white" : "text-foreground"
                                       }`}
                                     >
                                       {clause.title}
@@ -1269,7 +1352,7 @@ function ContractReviewView({ locale }: { locale: string }) {
                                 })()}
                               </div>
                               <div>
-                                <div className="text-xs font-medium text-gray-400 uppercase tracking-wider">
+                                <div className="text-xs font-medium text-gray-500 uppercase tracking-wider">
                                   {selected.section || categoryLabel(selected.category)}
                                 </div>
                                 <h3 className="text-lg font-semibold">{selected.title}</h3>
@@ -1284,10 +1367,11 @@ function ContractReviewView({ locale }: { locale: string }) {
 
                           {selected.originalText && (
                             <div className="mb-5">
-                              <h4 className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-2">
+                              <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-2">
                                 {t("contractText")}
                               </h4>
                               <div
+                                dir={contentDir(selected.originalText)}
                                 className={`p-4 rounded-lg border text-sm leading-relaxed whitespace-pre-line ${
                                   STATUS_CONFIG[selected.status].color
                                 }`}
@@ -1299,7 +1383,7 @@ function ContractReviewView({ locale }: { locale: string }) {
 
                           {selected.annotation && (
                             <div className="mb-5">
-                              <h4 className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-2">
+                              <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-2">
                                 {t("aiAnalysis")}
                               </h4>
                               <div className="p-4 rounded-lg bg-gray-50 border text-sm leading-relaxed flex gap-3">
@@ -1311,11 +1395,11 @@ function ContractReviewView({ locale }: { locale: string }) {
 
                           {selected.suggestedEdit && (
                             <div className="mb-5">
-                              <h4 className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-2">
+                              <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-2">
                                 {t("suggestedRevision")}
                               </h4>
                               <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-sm leading-relaxed">
-                                <div className="flex items-start gap-3">
+                                <div dir={contentDir(selected.suggestedEdit)} className="flex items-start gap-3">
                                   <Pen className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
                                   <span className="text-emerald-800 whitespace-pre-line">{selected.suggestedEdit}</span>
                                 </div>
@@ -1365,7 +1449,10 @@ function ContractReviewView({ locale }: { locale: string }) {
                                 className="w-full text-start p-3 rounded-lg border hover:bg-gray-50 transition-colors"
                               >
                                 <div className="flex items-center justify-between gap-2 mb-1">
-                                  <span className="text-sm font-medium text-gray-900 truncate">
+                                  <span
+                                    dir={contentDir(m.clause_title)}
+                                    className="text-sm font-medium text-foreground truncate"
+                                  >
                                     {m.clause_title || "—"}
                                   </span>
                                   <div className="flex items-center gap-1 flex-shrink-0">
@@ -1382,7 +1469,7 @@ function ContractReviewView({ locale }: { locale: string }) {
                                 {m.clause_text && (
                                   <p
                                     className="text-xs text-gray-600 line-clamp-3"
-                                    dir={m.language === "ar" ? "rtl" : m.language === "en" ? "ltr" : undefined}
+                                    dir={contentDir(m.clause_text)}
                                   >
                                     {m.clause_text}
                                   </p>
@@ -1429,13 +1516,13 @@ function ContractReviewView({ locale }: { locale: string }) {
                           <span className="text-xs text-gray-400">{change.reason}</span>
                         </div>
                         <div className="space-y-2">
-                          <div className="flex items-start gap-2">
+                          <div dir={contentDir(change.original)} className="flex items-start gap-2">
                             <span className="text-xs font-medium text-red-600 bg-red-50 px-1.5 py-0.5 rounded flex-shrink-0 mt-0.5">
                               {t("del")}
                             </span>
                             <span className="text-sm text-red-700 line-through leading-relaxed">{change.original}</span>
                           </div>
-                          <div className="flex items-start gap-2">
+                          <div dir={contentDir(change.revised)} className="flex items-start gap-2">
                             <span className="text-xs font-medium text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded flex-shrink-0 mt-0.5">
                               {t("add")}
                             </span>
@@ -1660,8 +1747,10 @@ function StatCard({ value, label, valueClass }: { value: number; label: string; 
 function OverviewCell({ label, value }: { label: string; value: string }) {
   return (
     <div className="p-3 rounded-lg bg-gray-50">
-      <div className="text-xs text-gray-400 font-medium uppercase tracking-wider mb-1">{label}</div>
-      <div className="font-medium">{value}</div>
+      <div className="text-xs text-gray-500 font-medium uppercase tracking-wider mb-1">{label}</div>
+      <div dir={contentDir(value)} className="font-medium">
+        {value}
+      </div>
     </div>
   );
 }
