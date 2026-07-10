@@ -269,12 +269,26 @@ The sidebar organizes 87 features into collapsible groups:
 
 ## Environment Variables
 
+See `.env.example` for the full list with notes. Summary:
+
 ```env
+# Supabase
 NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
+SUPABASE_SECRET_KEY=your_secret_key        # server-only; required for §8 Storage (upload/download) + workers
+# SUPABASE_SERVICE_ROLE_KEY=...            # legacy fallback for the above
+
+# OpenAI (all AI features)
 OPENAI_API_KEY=your_openai_key
+
+# Durable embedding workers (schedule /api/ai/embed-contracts + /embed-corpus)
+EMBED_CORPUS_SECRET=your_random_secret
+
+# Optional: per-tenant daily token spend cap (default 2000000; 0 disables)
+# AI_TENANT_DAILY_TOKEN_CAP=2000000
 ```
+
+Verify config + DB reachability after deploy with `GET /api/health`.
 
 ---
 
