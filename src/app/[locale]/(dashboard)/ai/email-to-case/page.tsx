@@ -26,7 +26,8 @@ import { useTranslations } from "next-intl";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
-import { getCasesByIds, type CaseListItem } from "@/lib/supabase/queries";
+import { getCasesByIds, searchCases, type CaseListItem } from "@/lib/supabase/queries";
+import { Input } from "@/components/ui/input";
 import {
   MIN_EMAIL_CHARS,
   mergeDeadlines,
@@ -38,7 +39,7 @@ import {
   type MergedDeadline,
   type SenderType,
 } from "@/lib/ai/email-to-case";
-import { contentDir, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
+import { contentDir, contentLang, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
 import { ConsentGate } from "@/components/ai/consent-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -122,6 +123,7 @@ const EMPTY_KEYS: Set<string> = new Set();
 
 interface HistoryRow {
   id: string;
+  language: string | null;
   result: Record<string, unknown> | null;
   matched_case_id: string | null;
   created_at: string;
@@ -195,6 +197,15 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // page-level
   const [error, setError] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
+  // A REPEATED identical status ("Task created" for a 2nd deadline, "Deleted" for a 2nd email) must still be
+  // spoken: React does not mutate the DOM text node for an equal string, so the live region would stay silent.
+  // setAnnounceMsg appends an alternating zero-width space (invisible + inaudible) so the text node always
+  // changes and the reader re-announces. Use it for real messages; setAnnounce("") is still fine for clearing.
+  const announceSeqRef = useRef(0);
+  const setAnnounceMsg = useCallback((msg: string) => {
+    announceSeqRef.current += 1;
+    setAnnounce(msg + "\u200B".repeat(announceSeqRef.current % 2));
+  }, []);
   const [confirmState, setConfirmState] = useState<
     { title: string; body: string; confirmLabel: string; onConfirm: () => void } | null
   >(null);
@@ -209,6 +220,15 @@ function EmailToCaseView({ locale }: { locale: string }) {
   const linkedLookupRef = useRef<Set<string>>(new Set());
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState(false);
+  // Keyset-free pagination: how many distinct emails the history list shows, grown by "Load more".
+  const [historyLimit, setHistoryLimit] = useState(20);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  // Manual case search (the confirm section's escape hatch when the right case is outside the AI shortlist).
+  const [caseSearch, setCaseSearch] = useState("");
+  const [caseSearchResults, setCaseSearchResults] = useState<CaseListItem[]>([]);
+  const [caseSearching, setCaseSearching] = useState(false);
+  const caseSearchSeqRef = useRef(0);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // A failed DELETE is reported inside the history card, not in the two banners above: the control that
   // raised it sits at the bottom of the page, and an error rendered a full screen away from the button
@@ -226,20 +246,37 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // Loaders
   // ---------------------------------------------------------------------------------------------
 
-  /** Real history rows, scoped to this tenant by RLS and to this locale (the commentary in a stored row
-   *  is written in the language it was generated in, so an /ar reader must not be shown /en commentary). */
-  const loadHistory = useCallback(async (): Promise<{
+  /** Real history rows, tenant-scoped by RLS. CROSS-LOCALE with one row PER EMAIL: an email processed in the
+   *  other language is the same email (shared grounding_hash) and must stay discoverable, so we do not filter
+   *  by locale — we fetch both languages and keep one row per grounding_hash, preferring the page-locale
+   *  sibling so the commentary reads in the reader's language, else showing the other so the email is not
+   *  hidden. `limit` is the number of distinct emails to show; we over-fetch to absorb the sibling dedup. */
+  const loadHistory = useCallback(async (limit: number): Promise<{
     rows: HistoryRow[];
     cases: Map<string, CaseListItem>;
+    hasMore: boolean;
   }> => {
+    const window = limit * 2 + 4; // each email has up to 2 language rows; over-fetch to still yield ~limit distinct
     const { data, error: err } = await supabase
       .from("ai_email_extractions")
-      .select("id, result, matched_case_id, created_at, applied_actions, grounding_hash")
-      .eq("language", locale)
+      .select("id, language, result, matched_case_id, created_at, applied_actions, grounding_hash")
       .order("created_at", { ascending: false })
-      .limit(20);
+      .limit(window);
     if (err) throw err;
-    const rows = (data ?? []) as HistoryRow[];
+    const raw = (data ?? []) as HistoryRow[];
+
+    // Dedup by email (grounding_hash; legacy null-hash rows are singletons keyed by id). raw is created_at
+    // DESC, so the FIRST row per email is its newest; upgrade to the page-locale sibling if a later one is it.
+    const byEmail = new Map<string, HistoryRow>();
+    for (const r of raw) {
+      const key = r.grounding_hash ?? `id:${r.id}`;
+      const seen = byEmail.get(key);
+      if (!seen) byEmail.set(key, r);
+      else if (seen.language !== locale && r.language === locale) byEmail.set(key, { ...r, created_at: seen.created_at });
+    }
+    const deduped = [...byEmail.values()];
+    const rows = deduped.slice(0, limit);
+    const hasMore = deduped.length > limit || raw.length >= window;
 
     // Resolve the linked cases so a row shows a file number, never a raw UUID. getCasesByIds (not the
     // newest-N getCases) because a linked case can be older than any fetch window.
@@ -247,34 +284,20 @@ function EmailToCaseView({ locale }: { locale: string }) {
     const caseRows = ids.length ? await getCasesByIds(supabase, ids).catch(() => [] as CaseListItem[]) : [];
     const map = new Map<string, CaseListItem>();
     for (const c of caseRows) map.set(c.id, c);
-    return { rows, cases: map };
+    return { rows, cases: map, hasMore };
   }, [supabase, locale]);
 
-  /** The three KPI cards, computed from real rows. head:true + count:"exact" so we count in Postgres
-   *  instead of dragging 3 x N rows across the wire just to call .length on them.
-   *
-   *  Scoped to the page locale for the SAME reason loadHistory is: the counts sit directly above the list,
-   *  and a header that counts every locale's rows over a list that shows one locale's ("12 processed" above
-   *  five items) makes the page contradict itself. Header and list must describe the same set. */
+  /** The three KPI cards — a FIRM-WIDE total by DISTINCT EMAIL (grounding_hash), via 00024's RLS-scoped
+   *  email_to_case_stats() RPC. An email is one thing across its language rows, so counting per-locale rows (as
+   *  this once did) both under-reported a bilingual firm and made the big number change on a locale switch. The
+   *  RPC does one distinct-count query instead of three exact COUNT(*)s. Returns null on error (pre-00024 or a
+   *  transient blip) so the cards fall back to a dash rather than a wrong number. */
   const loadStats = useCallback(async (): Promise<Stats | null> => {
-    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const table = () =>
-      supabase
-        .from("ai_email_extractions")
-        .select("id", { count: "exact", head: true })
-        .eq("language", locale);
-    const [all, linked, week] = await Promise.all([
-      table(),
-      table().not("matched_case_id", "is", null),
-      table().gte("created_at", since),
-    ]);
-    if (all.error || linked.error || week.error) return null;
-    return {
-      processed: all.count ?? 0,
-      linked: linked.count ?? 0,
-      thisWeek: week.count ?? 0,
-    };
-  }, [supabase, locale]);
+    const { data, error: err } = await supabase.rpc("email_to_case_stats").maybeSingle();
+    if (err || !data) return null;
+    const d = data as { processed: number | string; linked: number | string; this_week: number | string };
+    return { processed: Number(d.processed) || 0, linked: Number(d.linked) || 0, thisWeek: Number(d.this_week) || 0 };
+  }, [supabase]);
 
   const refreshQuota = useCallback(() => {
     fetch("/api/ai/usage")
@@ -291,12 +314,23 @@ function EmailToCaseView({ locale }: { locale: string }) {
   useEffect(() => {
     let active = true;
     refreshQuota();
-    loadHistory()
-      .then(({ rows, cases }) => {
+    loadHistory(20)
+      .then(({ rows, cases, hasMore }) => {
         if (!active) return;
         setHistory(rows);
         setKnownCases((prev) => mergeCases(prev, cases));
+        setHistoryHasMore(hasMore);
         setHistoryError(false);
+        // Passive access is access: landing here and reading the sender + subject of stored correspondence is
+        // itself a view of privileged material, so trail it once (no single entity — a list-level marker) so
+        // the audit is not blind to metadata browsing, only to deep opens. Best-effort; never blocks the UI.
+        if (rows.length > 0) {
+          fetch("/api/ai/audit", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ feature: "email_to_case", action: "view" }),
+          }).catch(() => {});
+        }
       })
       .catch((e) => {
         console.error("email-to-case history load failed:", e);
@@ -327,13 +361,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
   /** A BACKGROUND refresh must never blank an already-loaded list on a transient failure — only the
    *  first load drives historyError (which distinguishes "empty" from "broken"). */
   const refreshLists = useCallback(() => {
-    loadHistory()
-      .then(({ rows, cases }) => {
+    loadHistory(historyLimit)
+      .then(({ rows, cases, hasMore }) => {
         setHistory(rows);
         // MERGE, never replace: the case the OPEN extraction is linked to was resolved by id and may be in
         // no history row of this locale (and in no candidate shortlist). A wholesale replace here would drop
         // it on the next background refresh and blank the "Linked to <fileNumber>" banner mid-session.
         setKnownCases((prev) => mergeCases(prev, cases));
+        setHistoryHasMore(hasMore);
         setHistoryError(false);
       })
       .catch((e) => console.error("email-to-case history refresh failed:", e));
@@ -342,7 +377,59 @@ function EmailToCaseView({ locale }: { locale: string }) {
         if (s) setStats(s);
       })
       .catch(() => {});
-  }, [loadHistory, loadStats]);
+  }, [loadHistory, loadStats, historyLimit]);
+
+  /** "Load more" — grow the history window by 20 distinct emails. */
+  const loadMore = useCallback(() => {
+    const next = historyLimit + 20;
+    setHistoryLoadingMore(true);
+    loadHistory(next)
+      .then(({ rows, cases, hasMore }) => {
+        setHistory(rows);
+        setKnownCases((prev) => mergeCases(prev, cases));
+        setHistoryHasMore(hasMore);
+        setHistoryLimit(next);
+      })
+      .catch((e) => console.error("email-to-case history load-more failed:", e))
+      .finally(() => setHistoryLoadingMore(false));
+  }, [loadHistory, historyLimit]);
+
+  /** Manual case search for the confirm section — reach ANY case, not just the ≤5 AI shortlist, so link recall
+   *  does not fall as the corpus grows. searchCases is RLS-scoped + input-sanitised; the seq guard drops
+   *  out-of-order responses so fast typing can't leave stale results. */
+  const runCaseSearch = useCallback(
+    (q: string) => {
+      setCaseSearch(q);
+      const query = q.trim();
+      const seq = ++caseSearchSeqRef.current;
+      if (query.length < 2) {
+        setCaseSearchResults([]);
+        setCaseSearching(false);
+        return;
+      }
+      setCaseSearching(true);
+      searchCases(supabase, query, 8)
+        .then((rows) => {
+          if (seq === caseSearchSeqRef.current) setCaseSearchResults(rows);
+        })
+        .catch(() => {
+          if (seq === caseSearchSeqRef.current) setCaseSearchResults([]);
+        })
+        .finally(() => {
+          if (seq === caseSearchSeqRef.current) setCaseSearching(false);
+        });
+    },
+    [supabase]
+  );
+
+  /** Pick a searched case: it becomes the selection (the confirm route tenant-validates any caseId) and is
+   *  added to knownCases so "Linked to <fileNumber>" resolves after confirm. */
+  const pickSearchedCase = useCallback((c: CaseListItem) => {
+    setSelection(c.id);
+    setKnownCases((prev) => mergeCases(prev, new Map([[c.id, c]])));
+    setCaseSearch("");
+    setCaseSearchResults([]);
+  }, []);
 
   // ---------------------------------------------------------------------------------------------
   // Helpers
@@ -601,9 +688,9 @@ function EmailToCaseView({ locale }: { locale: string }) {
       // model's pick, and only when it is genuinely confident — below the bar we pre-select nothing rather
       // than nudge a lawyer at a case that is probably wrong.
       setSelection(opts.linkedCaseId ?? (ex.confident && ex.matchedCaseId ? ex.matchedCaseId : ""));
-      setAnnounce(announceFor(ex, opts.linkedCaseId));
+      setAnnounceMsg(announceFor(ex, opts.linkedCaseId));
     },
-    [announceFor]
+    [announceFor, setAnnounceMsg]
   );
 
   // ---------------------------------------------------------------------------------------------
@@ -782,7 +869,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
       // B, an unlink/re-confirm leaves the real tasks untouched, and because that read is language-invariant it
       // also reflects tasks created from the OTHER language's row of this same email. Nothing else to sync.
       setOptimisticApplied(new Set());
-      setAnnounce(
+      setAnnounceMsg(
         selectedCaseId
           ? t("announceLinked", { fileNumber: fileNumberFor(selectedCaseId) })
           : t("historyUnlinked")
@@ -842,7 +929,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
       // counts. If the re-read fails we keep the optimistic marker rather than re-arming a button over a task
       // that now exists.
       setOptimisticApplied((prev) => new Set(prev).add(sk));
-      setAnnounce(t("taskCreated"));
+      setAnnounceMsg(t("taskCreated"));
       const applied = await fetchAppliedSourceKeys(linkedCaseId, groundingHash);
       if (applied && linkedCaseId && groundingHash) {
         setAppliedLoad({ caseId: linkedCaseId, hash: groundingHash, keys: applied });
@@ -899,11 +986,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
         // Drop the row NOW rather than wait for the refetch: a list that still offers a row the server has
         // already destroyed hands out clicks that can only fail.
         setHistory((rows) => rows.filter((r) => r.id !== id));
+        // Move focus off the row that just unmounted (the AlertDialog restored it to the now-gone Delete
+        // button) to the stable history heading, so a keyboard/SR user is not dropped to <body>.
+        requestAnimationFrame(() => document.getElementById("e2c-history-heading")?.focus());
         // The results panel is A VIEW OF ONE ROW. If it is a view of THIS row, it has to go with it —
         // otherwise the lawyer is left looking at an extraction that no longer exists, above a live Confirm
         // and live Create-task buttons, every one of which would now 404 against the row we just erased.
         if (id === extractionId) resetResult();
-        setAnnounce(t("deleted"));
+        setAnnounceMsg(t("deleted"));
         // The KPI cards count these rows, so one fewer row is one fewer count. Refresh both, or the header
         // contradicts the list directly beneath it.
         refreshLists();
@@ -914,7 +1004,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
         setDeletingId(null);
       }
     },
-    [deletingId, extractionId, resetResult, refreshLists, t]
+    [deletingId, extractionId, resetResult, refreshLists, t, setAnnounceMsg]
   );
 
   /** Erasure is irreversible, so it goes behind the SAME confirm primitive the billable re-run does. */
@@ -943,6 +1033,11 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // due date already is. Without this an Arabic page prints a raw English placeholder.
   const senderNameShown = extraction ? displayNotStated(extraction.senderName, t("notStated")) : "";
   const subjectShown = extraction ? displayNotStated(extraction.subject, t("notStated")) : "";
+  // The file number of the AI-suggested case, so the "Suggested match" banner can name what it is proposing
+  // (prefer the shortlist's own value, fall back to a by-id resolve).
+  const suggestedFileNumber = extraction?.matchedCaseId
+    ? candidates.find((c) => c.caseId === extraction.matchedCaseId)?.fileNumber || fileNumberFor(extraction.matchedCaseId)
+    : "";
 
   return (
     <div className="space-y-6">
@@ -969,7 +1064,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
           </div>
         </div>
         {extraction && (
-          <Button variant="outline" className="gap-2" onClick={handleNewEmail}>
+          // Disabled while a run is in flight: a forced Re-analyze deliberately keeps the previous result on
+          // screen until a successful run replaces it, so without this guard clicking New email mid-flight
+          // resets the page and the late response then re-adopts the old result over the cleared input.
+          <Button variant="outline" className="gap-2" onClick={handleNewEmail} disabled={processing}>
             <MailOpen className="w-4 h-4" aria-hidden="true" />
             {t("newEmail")}
           </Button>
@@ -1037,6 +1135,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
               placeholder={t("pastePlaceholder")}
               // SOURCE: an Arabic email pasted on /en must read right-to-left, and vice versa.
               dir={contentDir(emailText)}
+              lang={contentLang(emailText)}
               className="min-h-[200px] text-sm leading-relaxed"
             />
             <div className="flex items-center justify-between gap-2 mt-1.5 flex-wrap">
@@ -1162,7 +1261,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   );
                 })()}
                 {senderNameShown && (
-                  <span dir={contentDir(senderNameShown)} className="text-sm font-semibold text-foreground">
+                  <span dir={contentDir(senderNameShown)} lang={contentLang(senderNameShown)} className="text-sm font-semibold text-foreground">
                     {senderNameShown}
                   </span>
                 )}
@@ -1223,6 +1322,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
               {subjectShown && (
                 <p
                   dir={contentDir(subjectShown)}
+                  lang={contentLang(subjectShown)}
                   className="mt-2 text-sm font-medium text-foreground border-t pt-2"
                 >
                   {subjectShown}
@@ -1294,9 +1394,16 @@ function EmailToCaseView({ locale }: { locale: string }) {
                 </div>
               ) : extraction.confident && extraction.matchedCaseId ? (
                 <div className="mb-3 p-3 rounded-lg border border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950">
-                  <p className="text-xs font-semibold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-200">
-                    <CheckCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                  <p className="text-xs font-semibold flex items-center gap-1.5 flex-wrap text-emerald-800 dark:text-emerald-200">
+                    <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
                     {t("suggestedMatch")}
+                    {/* NAME the proposed case — confirming files privileged correspondence onto it, so the human
+                        must be able to read WHICH case without decoding which radio is pre-selected below. */}
+                    {suggestedFileNumber && (
+                      <span dir="ltr" className="font-mono text-xs font-semibold">
+                        {suggestedFileNumber}
+                      </span>
+                    )}
                     <Badge variant="outline" className="text-[10px] ms-1">
                       {t("confidencePct", { pct: extraction.match.confidence })}
                     </Badge>
@@ -1363,6 +1470,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                         {/* SOURCE-ish: a case subject is DB content and may be Arabic on /en. */}
                         <span
                           dir={contentDir(c.subject)}
+                          lang={contentLang(c.subject)}
                           className="block text-sm text-foreground mt-0.5 truncate"
                         >
                           {c.subject}
@@ -1396,6 +1504,55 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   <span className="text-sm text-muted-foreground">{t("noLinkOption")}</span>
                 </label>
               </RadioGroup>
+
+              {/* The shortlist is the AI's top ≤5; the right case may be outside it (and increasingly so as the
+                  corpus grows), so a manual search reaches ANY case. A picked result becomes the selection. */}
+              <div className="mt-3 pt-3 border-t border-border">
+                <label htmlFor="case-search" className="text-xs font-medium text-muted-foreground">
+                  {t("searchOtherCase")}
+                </label>
+                <Input
+                  id="case-search"
+                  value={caseSearch}
+                  onChange={(e) => runCaseSearch(e.target.value)}
+                  placeholder={t("searchPlaceholder")}
+                  className="mt-1.5"
+                />
+                {caseSearching && (
+                  <p className="mt-1.5 text-xs text-muted-foreground flex items-center gap-1.5">
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    {t("searching")}
+                  </p>
+                )}
+                {!caseSearching && caseSearch.trim().length >= 2 && caseSearchResults.length === 0 && (
+                  <p className="mt-1.5 text-xs text-muted-foreground">{t("searchNoResults")}</p>
+                )}
+                {caseSearchResults.length > 0 && (
+                  <div className="mt-1.5 space-y-1">
+                    {caseSearchResults.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => pickSearchedCase(c)}
+                        className={`w-full flex items-center gap-2 p-2 rounded-lg border text-start transition-colors hover:bg-muted ${
+                          selection === c.id ? "border-foreground bg-muted" : "border-border"
+                        }`}
+                      >
+                        <span dir="ltr" className="font-mono text-xs font-semibold flex-shrink-0">
+                          {c.file_number}
+                        </span>
+                        <span
+                          dir={contentDir(c.subject)}
+                          lang={contentLang(c.subject)}
+                          className="flex-1 min-w-0 text-sm text-foreground truncate"
+                        >
+                          {c.subject}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               <div className="flex items-center gap-3 flex-wrap mt-3">
                 <Button
@@ -1460,6 +1617,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                             <p
                               className="text-sm font-medium text-foreground"
                               dir={md.borrowed ? contentDir(md.title) : undefined}
+                              lang={md.borrowed ? contentLang(md.title) : undefined}
                             >
                               {md.title}
                             </p>
@@ -1492,7 +1650,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                               // Arabic email is read on /en. Two elements.
                               <div className="mt-2 text-xs text-muted-foreground border-s-2 ps-2 py-0.5">
                                 <p className="font-medium">{t("quotedFrom")}:</p>
-                                <p dir={contentDir(md.quote)}>{md.quote}</p>
+                                <p dir={contentDir(md.quote)} lang={contentLang(md.quote)}>{md.quote}</p>
                               </div>
                             )}
                           </div>
@@ -1532,7 +1690,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                     {extraction.attachments.map((name, i) => (
                       <li key={i} className="flex items-center gap-2 text-sm">
                         <Paperclip className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" aria-hidden="true" />
-                        <span dir={contentDir(name)} className="text-foreground break-all">
+                        <span dir={contentDir(name)} lang={contentLang(name)} className="text-foreground break-all">
                           {name}
                         </span>
                       </li>
@@ -1551,7 +1709,11 @@ function EmailToCaseView({ locale }: { locale: string }) {
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
             <Clock className="w-5 h-5 text-muted-foreground" aria-hidden="true" />
-            {t("historyHeading")}
+            {/* Focus lands here after a delete removes the focused row, so a keyboard/SR user is not dropped
+                to <body> and forced to re-traverse the list. */}
+            <span id="e2c-history-heading" tabIndex={-1} className="outline-none">
+              {t("historyHeading")}
+            </span>
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -1609,12 +1771,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
                         <span className="flex-1 min-w-0">
                           <span
                             dir={contentDir(subject)}
+                            lang={contentLang(subject)}
                             className="block text-sm font-medium text-foreground truncate"
                           >
                             {subject || t("title")}
                           </span>
                           <span
                             dir={contentDir(sender)}
+                            lang={contentLang(sender)}
                             className="block text-xs text-muted-foreground truncate"
                           >
                             {sender}
@@ -1623,10 +1787,21 @@ function EmailToCaseView({ locale }: { locale: string }) {
                             {t("processedOn", { date: formatTimestamp(row.created_at, locale) })}
                           </span>
                         </span>
-                        {linked ? (
-                          <Badge variant="outline" className="text-[10px] font-mono flex-shrink-0" dir="ltr">
-                            {linked.file_number}
-                          </Badge>
+                        {/* THREE states, not two. "Not linked" is only for a genuinely null matched_case_id.
+                            A row that IS linked but whose file number has not resolved (a transient
+                            getCasesByIds miss, swallowed above) must never assert "Not linked" — that false
+                            negative can push a lawyer to re-file privileged correspondence. Show a neutral
+                            "Linked" instead until the number lands. */}
+                        {row.matched_case_id ? (
+                          linked ? (
+                            <Badge variant="outline" className="text-[10px] font-mono flex-shrink-0" dir="ltr">
+                              {linked.file_number}
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="text-[10px] flex-shrink-0 text-muted-foreground">
+                              {t("linkedShort")}
+                            </Badge>
+                          )
                         ) : (
                           <Badge variant="outline" className="text-[10px] flex-shrink-0 text-muted-foreground">
                             {t("historyUnlinked")}
@@ -1657,6 +1832,20 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   </div>
                 );
               })}
+            </div>
+          )}
+          {!historyLoading && !historyError && historyHasMore && (
+            <div className="mt-3 flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={loadMore}
+                disabled={historyLoadingMore}
+                className="gap-2"
+              >
+                {historyLoadingMore && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                {t("loadMore")}
+              </Button>
             </div>
           )}
         </CardContent>

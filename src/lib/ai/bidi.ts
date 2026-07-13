@@ -41,6 +41,18 @@ export function contentDir(text: string | null | undefined): "rtl" | "ltr" | und
   return arabic > latin ? "rtl" : "ltr";
 }
 
+/** BCP-47 language of a block whose language may differ from the page locale — the `lang` companion to
+ *  contentDir, for the same "language of parts" reason (WCAG 3.1.2 Language of Parts, AA): a screen reader
+ *  must switch its speech engine to Arabic for an Arabic name / matter subject / quoted passage rendered on
+ *  /en (and to English for the mirror case), or it reads the load-bearing facts as mispronounced gibberish.
+ *  Same script-majority rule and same usage constraint as contentDir — apply ONLY to source content, never to
+ *  page-locale commentary. Returns undefined for a letterless value so the attribute is omitted and the block
+ *  inherits the page lang. */
+export function contentLang(text: string | null | undefined): "ar" | "en" | undefined {
+  const dir = contentDir(text);
+  return dir === "rtl" ? "ar" : dir === "ltr" ? "en" : undefined;
+}
+
 /** Canonical "the source does not state this" sentinel. Stored values are ALWAYS this English literal so
  *  comparison/merge stays language-invariant; the UI localizes it at render via displayNotStated (never
  *  store a localized placeholder — an untranslated equality check would then treat it as a real value). */
