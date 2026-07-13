@@ -13,12 +13,23 @@
 // No rate limit and no token cap here — this is a plain DB write that costs nothing. Gating it would only
 // punish the careful user who re-links twice.
 //
-// LINKING ALSO RECONCILES THE LEDGER WITH REALITY. The same email exists as TWO extraction rows (one per
-// language), each with its own apply-once ledger — so a deadline the /en row already turned into a task is
-// still offered as a live "Create task" button on the /ar row. The click is now harmless (00019's unique
-// index refuses the second task and /apply reports it as already created), but offering a button that
-// cannot do anything is a lie the UI tells. So on every link we ask the CASE which of this email's
-// deadlines already became tasks on it, and mark those applied on this row before answering.
+// THE LINK BELONGS TO THE EMAIL, NOT TO THE LANGUAGE IT WAS READ IN (00021). The same email exists as one
+// row PER LANGUAGE, and which case it belongs to is a SOURCE fact — a property of the correspondence, not of
+// who is looking at it — so all of an email's rows must agree. That invariant is now enforced in the
+// DATABASE: a BEFORE INSERT trigger makes a new sibling INHERIT the link, and an AFTER UPDATE trigger
+// PROPAGATES a link / relink / unlink (NULL included — an unlink is equally an assertion) to the siblings.
+// This route therefore writes matched_case_id on ONE row and the siblings follow. It does not fan the link
+// out itself.
+//
+// WHAT IT MUST STILL DO ITSELF IS THE LEDGER. applied_actions is NOT propagated by the DB and must not be:
+// its keys embed the deadline TITLE, which is COMMENTARY and language-specific by design, so an EN key means
+// nothing in an AR row. A ledger cannot be copied across languages — it has to be RE-DERIVED per row from
+// the tasks that ACTUALLY EXIST on the linked case, matched by their language-invariant source key. So on
+// every link, relink and unlink we reconcile EVERY row of this email, not just the one the request named.
+// Otherwise the /ar twin of a link confirmed on /en would still offer live "Create task" buttons for
+// deadlines the /en row already turned into tasks. The click would be harmless (00019's unique index refuses
+// the second task and /apply reports it as created), but a button whose only possible outcome is a bounce is
+// exactly the dead control this feature exists not to have.
 //
 // ERROR CODES: missing_input(400) unauthenticated(401) not_found(404) case_not_found(404)
 //              db_unavailable(503)
@@ -26,20 +37,12 @@
 import { after } from "next/server";
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import {
-  normalizeExtraction,
-  taskActionKey,
-  deadlineSourceKeys,
-  type MatchCandidate,
-} from "@/lib/ai/email-to-case";
+import { reconcileAppliedActions, toActionKeys } from "@/lib/ai/email-to-case-ledger";
 import { log, newRequestId } from "@/lib/log";
 import { recordFeatureAudit } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 export const maxDuration = 15;
-
-/** Must match the value /apply stamps on tasks.source_feature. */
-const TASK_SOURCE_FEATURE = "email_to_case";
 
 export async function POST(request: NextRequest) {
   const rid = newRequestId();
@@ -66,12 +69,13 @@ export async function POST(request: NextRequest) {
   // The RLS read IS the authorization: another tenant's extraction is not visible, so it comes back empty
   // and we answer 404 — the same answer a genuinely missing row gets, which also means the endpoint cannot
   // be used to probe whether an id exists elsewhere.
-  // result + grounding_hash are SELECTED for the reconciliation below: `result` carries the deadlines this
-  // row knows about, and grounding_hash is the email's identity ACROSS both language rows — which is what
-  // makes "did the other language already create this task?" answerable at all.
+  // grounding_hash is SELECTED because it is the email's identity ACROSS its language rows — the key the
+  // ledger reconciliation below needs to find the siblings and the tasks they created. (The extraction
+  // `result` is deliberately NOT selected here: reconcileAppliedActions loads every sibling's result itself,
+  // this row's included, and pulling that JSONB blob twice would be waste.)
   const { data: row, error: rowErr } = await supabase
     .from("ai_email_extractions")
-    .select("id, matched_case_id, applied_actions, result, grounding_hash")
+    .select("id, matched_case_id, applied_actions, grounding_hash")
     .eq("id", extractionId)
     .maybeSingle();
   if (rowErr) {
@@ -84,6 +88,13 @@ export async function POST(request: NextRequest) {
   if (!row) {
     return Response.json({ error: "That extraction no longer exists.", code: "not_found" }, { status: 404 });
   }
+
+  const stored = row as {
+    id: string;
+    matched_case_id: string | null;
+    applied_actions: unknown;
+    grounding_hash: string | null;
+  };
 
   // TENANT-VALIDATE the case before writing it into an FK. The client supplies this id, so it is a claim,
   // not a fact — read it back through the RLS client and let a foreign or deleted case simply not resolve.
@@ -107,22 +118,28 @@ export async function POST(request: NextRequest) {
   }
 
   // RELINKING TO A DIFFERENT CASE CLEARS THE APPLY-ONCE LEDGER. applied_actions is keyed by ACTION, not by
-  // case, so a deadline applied to the WRONG case leaves "create_task#0" marked forever and /apply then
-  // 409s already_applied for the CORRECTED case — the lawyer could never create the task where it belongs,
-  // which is the exact scenario the correction path exists for. Moving the email to another case means none
-  // of those actions have happened on THAT case, so the markers do not apply to it.
+  // case, so a deadline applied to the WRONG case leaves its marker set forever and /apply then 409s
+  // already_applied for the CORRECTED case — the lawyer could never create the task where it belongs, which
+  // is the exact scenario the correction path exists for. Moving the email to another case means none of
+  // those actions have happened on THAT case, so the markers do not apply to it.
   //
-  // HONEST TRADE-OFF: the task already created on the wrong case is NOT deleted. Silently deleting a row a
-  // lawyer can see — and may have reassigned or already worked — is worse than leaving a visible one to be
-  // removed deliberately. Clearing the marker only re-enables applying to the corrected case.
+  // The reconciliation below RE-DERIVES this row's ledger from the tasks on the new case anyway, so the
+  // clear is not the mechanism — it is the CONSERVATIVE BASELINE for the path where the reconciliation
+  // cannot run (a DB blip; it is best-effort by design). Left uncleared on that path, the row would keep
+  // markers describing a case it is no longer linked to, and a false "already applied" BLOCKS a task the
+  // lawyer legitimately needs; a false "not applied" only re-arms a button whose click is caught by 00019's
+  // unique index and reported as created. Of the two ways to be wrong, only one is recoverable.
   //
-  // Re-confirming the SAME case does not reset (a double-click on Confirm must not re-arm the very
-  // duplicate the ledger prevents), and neither does an UNLINK: null is not "a different case", and the
-  // usual correction is a direct relink. The residual gap is unlink-then-relink-to-the-same-case, which
-  // re-arms the buttons; keying the ledger per case (a schema change) is the complete fix.
-  const previousCaseId = (row as { matched_case_id: string | null }).matched_case_id;
+  // HONEST TRADE-OFF: the task already created on the wrong case is NOT deleted (here or in the
+  // reconciliation). Silently deleting a row a lawyer can see — and may have reassigned or already worked —
+  // is worse than leaving a visible one to be removed deliberately. Clearing the marker only re-enables
+  // applying to the corrected case.
+  const previousCaseId = stored.matched_case_id;
   const relinkedToDifferentCase = caseId !== null && caseId !== previousCaseId;
 
+  // ONE row is written. The 00021 AFTER UPDATE trigger propagates matched_case_id to this email's sibling
+  // language rows (including a NULL — an unlink is an assertion about the email, not about the reader), so
+  // the app never fans the link out by hand.
   const { error: updErr } = await supabase
     .from("ai_email_extractions")
     .update(
@@ -144,86 +161,41 @@ export async function POST(request: NextRequest) {
   });
 
   // The ledger AS WRITTEN ABOVE — a relink that cleared it and a re-confirm that did not must not be
-  // guessed at by the client.
-  let appliedActions = relinkedToDifferentCase
-    ? []
-    : ((row as { applied_actions?: unknown }).applied_actions as unknown[] | null ?? []).filter(
-        (v): v is string => typeof v === "string"
-      );
+  // guessed at by the client. This is the FALLBACK the answer degrades to if the reconciliation below cannot
+  // run: it is what the row actually holds, which is the only thing we are entitled to report.
+  let appliedActions = relinkedToDifferentCase ? [] : toActionKeys(stored.applied_actions);
 
   // ---------------------------------------------------------------------------------------------------
-  // RECONCILE THE LEDGER WITH THE TASKS THAT ACTUALLY EXIST ON THIS CASE.
+  // RECONCILE EVERY LANGUAGE ROW OF THIS EMAIL AGAINST THE TASKS THAT ACTUALLY EXIST ON THE LINKED CASE.
   //
-  // The tasks may have been created from the SIBLING-LANGUAGE row of this same email — a task created from
-  // the /en row is just as real on the case when the lawyer is reading /ar, and offering to create it again
-  // is offering a button whose only possible outcome is a duplicate:true bounce from /apply.
+  // EVERY row, not just this one — that is the whole point. The DB propagated the LINK to the siblings, so
+  // the /ar twin of a link confirmed on /en is now linked too; but its LEDGER is untouched and therefore
+  // stale, and it would go on offering live "Create task" buttons for deadlines the /en row already turned
+  // into tasks. The click is safe (00019's unique index refuses the duplicate and /apply reports "Task
+  // created"), but a button that can only bounce is a dead control, and this feature does not ship those.
   //
-  // ORDER IS LOAD-BEARING, and the two rules compose exactly because of it:
-  //   1. the UPDATE above already CLEARED the ledger if this was a relink to a DIFFERENT case (those
-  //      applications happened on the OLD case, so they say nothing about this one);
-  //   2. this lookup then RE-POPULATES it from the tasks that genuinely exist ON THE NEW CASE.
-  // Clearing first and re-deriving second means the ledger always describes THIS case, never a previous one.
+  // RECOMPUTE, NOT MERGE. The ledger answers "which of this row's buttons are already done ON THE CASE IT IS
+  // LINKED TO NOW?", so the answer is derived from the tasks that exist on THAT case and from nothing else.
+  // That is correct on a first link, on a relink to a different case (where the right answer may well be
+  // "none"), and on a re-confirm. Merging would be right only for the first of those.
   //
-  // Cross-language identity is the SOURCE key (due date + ordinal within that date — no model-written text,
-  // so it is identical in both languages); the ledger's own key is taskActionKey (it includes the title, so
-  // it is per-row). This route is the only place both are needed at once: read by one key, write by the
-  // other. The source key is a function of the WHOLE deadline list (the ordinal disambiguates obligations
-  // that share a date), so it is computed once for the array and read positionally — never per deadline.
+  // An UNLINK (caseId === null) empties every sibling's ledger: with no case, nothing has been applied to
+  // anything. The TASKS ARE NOT DELETED — a deadline on a live matter is the lawyer's work product, and
+  // removing it is a deliberate act, not a side effect of correcting a link. Only the "already applied"
+  // marker goes, because it described a link that no longer exists.
   //
-  // BEST-EFFORT BY DESIGN. A failure here must not fail the link — the link is the user's actual request,
-  // and the guarantee against duplicates is 00019's unique index plus /apply's 23505 handler, not this.
-  // The worst case of a failed lookup is a button that bounces, not a duplicate deadline.
-  if (caseId && row) {
-    const groundingHash = (row as { grounding_hash?: string | null }).grounding_hash ?? null;
-    const storedResult = (row as { result?: unknown }).result;
-    if (groundingHash) {
-      const { data: taskRows, error: tasksErr } = await supabase
-        .from("tasks")
-        .select("source_key")
-        .eq("case_id", caseId)
-        .eq("source_feature", TASK_SOURCE_FEATURE)
-        .eq("source_hash", groundingHash);
-
-      if (tasksErr) {
-        log.warn("confirm_applied_reconcile_failed", { rid, code: tasksErr.code });
-      } else {
-        const existingKeys = new Set(
-          ((taskRows ?? []) as { source_key: string | null }[])
-            .map((t) => t.source_key)
-            .filter((k): k is string => typeof k === "string" && k.length > 0)
-        );
-
-        if (existingKeys.size > 0) {
-          const storedCandidates =
-            ((storedResult ?? {}) as { candidates?: MatchCandidate[] }).candidates ?? [];
-          const extraction = normalizeExtraction(storedResult, { candidates: storedCandidates });
-
-          // sourceKeys[i] is the language-invariant key of deadlines[i]; taskActionKey(deadlines[i]) is the
-          // button THIS row offers for it. Walking them together is the whole translation: "a task with this
-          // source key already exists on the case" -> "mark this row's button applied".
-          const sourceKeys = deadlineSourceKeys(extraction.deadlines);
-          const merged = new Set(appliedActions);
-          extraction.deadlines.forEach((d, i) => {
-            if (existingKeys.has(sourceKeys[i])) merged.add(taskActionKey(d));
-          });
-
-          if (merged.size !== appliedActions.length) {
-            const next = [...merged];
-            const { error: mergeErr } = await supabase
-              .from("ai_email_extractions")
-              .update({ applied_actions: next })
-              .eq("id", extractionId);
-            if (mergeErr) {
-              // The link SUCCEEDED. Persisting the reconciled ledger did not, so we neither fail the request
-              // nor claim a state the row does not hold — return the ledger as actually stored.
-              log.warn("confirm_applied_merge_persist_failed", { rid, code: mergeErr.code });
-            } else {
-              appliedActions = next;
-            }
-          }
-        }
-      }
-    }
+  // BEST-EFFORT: a failure to reconcile a sibling (or this row) must not fail the LINK, which is what the
+  // user actually asked for. reconcileAppliedActions logs and degrades, and it returns each row's ledger AS
+  // ACTUALLY STORED — so a failed write leaves us reporting what the row holds rather than what we wanted it
+  // to hold.
+  if (stored.grounding_hash) {
+    const ledgers = await reconcileAppliedActions(supabase, {
+      groundingHash: stored.grounding_hash,
+      caseId,
+      rid,
+    });
+    const mine = ledgers.get(extractionId);
+    if (mine) appliedActions = mine;
   }
 
   return Response.json({ ok: true, matchedCaseId: caseId, appliedActions });

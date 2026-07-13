@@ -48,6 +48,7 @@ import {
   type MatchCandidate,
   type MatchSource,
 } from "@/lib/ai/email-to-case";
+import { reconcileAppliedActions, toActionKeys } from "@/lib/ai/email-to-case-ledger";
 import { EMBEDDING_MODEL, EMBEDDING_SIGNATURE, buildEmbeddingText } from "@/lib/ai/case-classification";
 import { hashText, backfillCorpus } from "@/lib/ai/embeddings";
 import { localizedName, firstEmbed, type CaseListItem } from "@/lib/supabase/queries";
@@ -117,11 +118,6 @@ const RANK: Record<MatchSource, number> = { file_number: 0, sender_email: 1, sim
 function openaiErrInfo(e: unknown): { status?: number; errCode?: string } {
   const err = e as { status?: number; code?: string; type?: string; name?: string } | null;
   return { status: err?.status, errCode: err?.code ?? err?.type ?? err?.name ?? "unknown" };
-}
-
-/** applied_actions comes back as JSONB — coerce it without trusting its shape. */
-function toActionKeys(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
 /**
@@ -550,6 +546,28 @@ export async function POST(request: NextRequest) {
       });
 
       const extractionId = priorRow.id;
+
+      // The row is read FRESH on every request, so a link the DB propagated onto it from a SIBLING language
+      // row since it was written (00021's AFTER UPDATE trigger) comes back linked here — there is no cached
+      // copy of matched_case_id anywhere to go stale.
+      //
+      // The LEDGER, though, can be stale even when the link is current: /apply marks only the row it was
+      // called on, so a task created from the /en row leaves the /ar row's applied_actions empty for a
+      // deadline that now genuinely has a task. Reconciling on this read is what stops that row offering a
+      // button whose only outcome is a duplicate:true bounce. Cheap (one indexed tasks read, and a write
+      // only when something actually changed) and best-effort — a failure just returns the row as stored.
+      let appliedActions = toActionKeys(priorRow.applied_actions);
+      if (priorRow.matched_case_id) {
+        const ledgers = await reconcileAppliedActions(supabase, {
+          groundingHash,
+          caseId: priorRow.matched_case_id,
+          rid,
+          rowIds: [extractionId],
+        });
+        const mine = ledgers.get(extractionId);
+        if (mine) appliedActions = mine;
+      }
+
       // Re-displaying a stored email IS an access event — the cheapest and most repeatable one there is,
       // which is exactly why it has to be in the audit trail rather than exempt from it.
       after(() => recordFeatureAudit(supabase, "email_to_case", "view", extractionId));
@@ -561,10 +579,11 @@ export async function POST(request: NextRequest) {
         cached: true,
         model: EMAIL_TO_CASE_MODEL,
         truncated: extraction.truncated,
-        // The ROW's state, not the model's: matchedCaseId here is the CONFIRMED link (/confirm writes it),
-        // which is a different claim from extraction.matchedCaseId (the model's suggestion).
+        // The ROW's state, not the model's: matchedCaseId here is the CONFIRMED link (/confirm writes it,
+        // or the 00021 trigger inherited/propagated it from a sibling), which is a different claim from
+        // extraction.matchedCaseId (the model's suggestion).
         matchedCaseId: priorRow.matched_case_id,
-        appliedActions: toActionKeys(priorRow.applied_actions),
+        appliedActions,
       });
     }
   } else {
@@ -710,10 +729,16 @@ ${fenceLabel}>>>`;
     candidatesError,
   });
 
-  // 11. Persist. On a NORMAL run matched_case_id is NULL on purpose — a link is a human's assertion, not a
-  //     model's, and /confirm is the only writer of that column. On a FORCED re-analysis the new row
-  //     INHERITS the superseded row's confirmed link and apply-once ledger (step 5), because superseding
-  //     an extraction must not resurrect an already-applied deadline or discard a human's link.
+  // 11. Persist. On a NORMAL run we send matched_case_id = NULL — a link is a human's assertion, not a
+  //     model's, and /confirm is the only place a person makes it. But NULL IN IS NOT NULL OUT: 00021's
+  //     BEFORE INSERT trigger fills the column from a LINKED SIBLING (the same email already confirmed onto
+  //     a case in the other language), because which case an email belongs to is a fact about the
+  //     correspondence, not about the locale it was read in. So the row can be BORN LINKED, and the route
+  //     must read back what the DB actually wrote rather than assume the null it sent.
+  //
+  //     The two mechanisms do not fight. On a FORCED re-analysis the route asserts the superseded row's
+  //     confirmed link (step 5) and the trigger stands down (it only fills a NULL); when the route has
+  //     nothing to assert, the trigger supplies the sibling's link. Neither can overwrite a link with NULL.
   //     tenant_id / created_by are set by the set_tenant_id trigger + the column DEFAULT auth.uid();
   //     a client-supplied tenant_id would be a forgery attempt.
   const { data: inserted, error: insertErr } = await supabase
@@ -727,7 +752,9 @@ ${fenceLabel}>>>`;
       matched_case_id: inheritedCaseId,
       applied_actions: inheritedApplied,
     })
-    .select("id")
+    // Select the ROW'S OWN state back, not just its id: matched_case_id may be a link the trigger inherited,
+    // and returning the null we sent would tell the page "not linked" about a row the database just linked.
+    .select("id, matched_case_id, applied_actions")
     .maybeSingle();
 
   if (insertErr || !inserted) {
@@ -748,7 +775,16 @@ ${fenceLabel}>>>`;
     });
   }
 
-  const extractionId = (inserted as { id: string }).id;
+  const insertedRow = inserted as {
+    id: string;
+    matched_case_id: string | null;
+    applied_actions: unknown;
+  };
+  const extractionId = insertedRow.id;
+  // The link as the DATABASE holds it: what we sent (a forced re-analysis' inherited link), or what the
+  // 00021 trigger inherited from a sibling language row, or null. Never an assumption.
+  const linkedCaseId = insertedRow.matched_case_id ?? null;
+  let appliedActions = toActionKeys(insertedRow.applied_actions);
 
   // 12. A forced re-analysis SUPERSEDES the prior extraction of the identical email+language rather than
   //     accumulating a second row (which would then also compete to be the cache hit). Safe only because
@@ -763,6 +799,28 @@ ${fenceLabel}>>>`;
       .eq("language", locale)
       .neq("id", extractionId);
     if (supErr) log.warn("supersede_prior_extraction_failed", { rid, code: supErr.code });
+  }
+
+  // 12b. A row that was BORN LINKED has an EMPTY ledger, and that is not the same as "nothing has been
+  //      applied". The sibling this row inherited its link from may have already turned some of these
+  //      deadlines into tasks on that case — the tasks are real, and they are just as real to a lawyer
+  //      reading /ar as to the one who created them on /en. Left unreconciled, this brand-new row would
+  //      offer "Create task" buttons whose only possible outcome is a duplicate:true bounce off 00019's
+  //      unique index. So derive the ledger from the tasks that ACTUALLY EXIST on the linked case, keyed by
+  //      the language-invariant source key, and persist it. Only THIS row needs it: the siblings' ledgers
+  //      were already reconciled when the link was confirmed.
+  //
+  //      Best-effort — the extraction is done and BILLED, and no bookkeeping read is worth throwing that
+  //      away. A failure returns the ledger the row actually holds.
+  if (linkedCaseId) {
+    const ledgers = await reconcileAppliedActions(supabase, {
+      groundingHash,
+      caseId: linkedCaseId,
+      rid,
+      rowIds: [extractionId],
+    });
+    const mine = ledgers.get(extractionId);
+    if (mine) appliedActions = mine;
   }
 
   // 13. After the response: the audit row, then a bounded corpus top-up. The corpus is what the NEXT
@@ -800,9 +858,12 @@ ${fenceLabel}>>>`;
     cached: false,
     model: EMAIL_TO_CASE_MODEL,
     truncated: extraction.truncated,
-    // Null / [] on a normal run; on a forced re-analysis these carry the superseded row's state forward,
-    // so the page knows the email is still linked and which deadlines were already applied.
-    matchedCaseId: inheritedCaseId,
-    appliedActions: inheritedApplied,
+    // The ROW's state as the database actually holds it — never the null we sent. It is non-null on a forced
+    // re-analysis (the superseded row's link, carried forward), AND on a first run of an email whose sibling
+    // language row is already linked (00021's inherit trigger). appliedActions is the ledger reconciled
+    // against the tasks that exist on that case, so the page arms exactly the buttons that can still do
+    // something.
+    matchedCaseId: linkedCaseId,
+    appliedActions,
   });
 }

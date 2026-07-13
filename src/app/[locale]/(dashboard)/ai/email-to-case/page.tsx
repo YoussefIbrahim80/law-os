@@ -172,7 +172,12 @@ function EmailToCaseView({ locale }: { locale: string }) {
 
   // history + stats + budget
   const [history, setHistory] = useState<HistoryRow[]>([]);
-  const [historyCases, setHistoryCases] = useState<Map<string, CaseListItem>>(new Map());
+  // Every case we know a file number for: the ones the history list links to, PLUS any case the OPEN
+  // extraction is linked to (resolved by id below — it need not appear in either).
+  const [knownCases, setKnownCases] = useState<Map<string, CaseListItem>>(new Map());
+  // Ids we have already probed by id, so a case that cannot be resolved (it was deleted) is not re-fetched
+  // on every background refresh.
+  const linkedLookupRef = useRef<Set<string>>(new Set());
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -261,7 +266,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
       .then(({ rows, cases }) => {
         if (!active) return;
         setHistory(rows);
-        setHistoryCases(cases);
+        setKnownCases((prev) => mergeCases(prev, cases));
         setHistoryError(false);
       })
       .catch((e) => {
@@ -296,7 +301,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
     loadHistory()
       .then(({ rows, cases }) => {
         setHistory(rows);
-        setHistoryCases(cases);
+        // MERGE, never replace: the case the OPEN extraction is linked to was resolved by id and may be in
+        // no history row of this locale (and in no candidate shortlist). A wholesale replace here would drop
+        // it on the next background refresh and blank the "Linked to <fileNumber>" banner mid-session.
+        setKnownCases((prev) => mergeCases(prev, cases));
         setHistoryError(false);
       })
       .catch((e) => console.error("email-to-case history refresh failed:", e));
@@ -315,15 +323,49 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // on it, for no reason.
   const candidates = useMemo<MatchCandidate[]>(() => extraction?.candidates ?? [], [extraction]);
 
-  /** A case's file number, wherever we know it from: the candidate shortlist of the open extraction, or
-   *  the history lookup. Never falls back to printing a UUID. */
+  /** A case's file number, wherever we know it from: the candidate shortlist of the open extraction, or the
+   *  by-id lookup (history rows + the effect below). Never falls back to printing a UUID. */
   const fileNumberFor = useCallback(
     (caseId: string): string =>
       candidates.find((c) => c.caseId === caseId)?.fileNumber ??
-      historyCases.get(caseId)?.file_number ??
+      knownCases.get(caseId)?.file_number ??
       "",
-    [candidates, historyCases]
+    [candidates, knownCases]
   );
+
+  /**
+   * THE LINKED CASE IS NOT NECESSARILY A CANDIDATE OF THIS RUN.
+   *
+   * The link is a property of the EMAIL, not of the language it was read in (00021: the DB now propagates
+   * matched_case_id across the sibling rows of one email, and a new row is BORN LINKED). So an /ar run of an
+   * email already linked on /en arrives linked to a case that THIS run's shortlist need never contain — a
+   * different run produces a different shortlist, and the link may also predate the case falling out of the
+   * newest-20 history window. Resolving the file number ONLY from `candidates` therefore rendered the linked
+   * banner as "Linked to " with nothing after it, which reads as a bug in the link itself.
+   *
+   * So resolve it the same way the history list already does: by id, with getCasesByIds. One probe per id.
+   */
+  useEffect(() => {
+    if (!linkedCaseId) return;
+    if (candidates.some((c) => c.caseId === linkedCaseId)) return; // on the shortlist: nothing to fetch
+    if (knownCases.has(linkedCaseId) || linkedLookupRef.current.has(linkedCaseId)) return;
+    linkedLookupRef.current.add(linkedCaseId);
+    const id = linkedCaseId;
+    let active = true;
+    getCasesByIds(supabase, [id])
+      .then((rows) => {
+        if (!active || rows.length === 0) return;
+        setKnownCases((prev) => mergeCases(prev, new Map(rows.map((c) => [c.id, c]))));
+      })
+      .catch((e) => {
+        // A transient failure must not poison the id forever — drop it so a later render can retry.
+        linkedLookupRef.current.delete(id);
+        console.error("linked case lookup failed:", e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [linkedCaseId, candidates, knownCases, supabase]);
 
   /** Reset everything the current extraction owns (used by New email, and before a fresh run). */
   const resetResult = useCallback(() => {
@@ -355,10 +397,21 @@ function EmailToCaseView({ locale }: { locale: string }) {
   };
 
   // Announce completion in the words the screen reader needs (deadline count + the match verdict).
+  //
+  // A CONFIRMED LINK OUTRANKS THE MODEL'S GUESS, here as much as on screen. An extraction that arrives
+  // already linked (the other language's row of this email was linked, and 00021 propagates the link) would
+  // otherwise be announced as "No confident case match" whenever this run's model happened not to be
+  // confident — telling a screen-reader user the email is unmatched while the page shows it filed on a case.
   const announceFor = useCallback(
-    (ex: EmailExtraction) => {
-      const matchPart =
-        ex.confident && ex.matchedCaseId
+    (ex: EmailExtraction, linkedId: string | null) => {
+      const matchPart = linkedId
+        ? t("announceLinked", {
+            fileNumber:
+              ex.candidates.find((c) => c.caseId === linkedId)?.fileNumber ??
+              knownCases.get(linkedId)?.file_number ??
+              "",
+          })
+        : ex.confident && ex.matchedCaseId
           ? t("announceMatched", {
               fileNumber: ex.candidates.find((c) => c.caseId === ex.matchedCaseId)?.fileNumber ?? "",
               pct: ex.match.confidence,
@@ -366,7 +419,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
           : t("announceNoMatch");
       return t("announceComplete", { deadlines: ex.deadlines.length, match: matchPart });
     },
-    [t]
+    [t, knownCases]
   );
 
   /** Adopt an extraction into the page state (shared by a fresh run and a history reopen). */
@@ -376,10 +429,13 @@ function EmailToCaseView({ locale }: { locale: string }) {
       setExtractionId(opts.id);
       setLinkedCaseId(opts.linkedCaseId);
       setAppliedKeys(new Set(opts.applied));
-      // Pre-select the suggested case ONLY when the model is genuinely confident. Below the bar we
-      // pre-select nothing rather than nudge a lawyer at a case that is probably wrong.
+      // A CONFIRMED LINK WINS. When the row is already linked the radio pre-selects THAT case (not the
+      // model's suggestion), so the Change-case button sits on a no-op and stays disabled: the question has
+      // been answered and the page must not re-ask it. Only when the row is unlinked do we pre-select the
+      // model's pick, and only when it is genuinely confident — below the bar we pre-select nothing rather
+      // than nudge a lawyer at a case that is probably wrong.
       setSelection(opts.linkedCaseId ?? (ex.confident && ex.matchedCaseId ? ex.matchedCaseId : ""));
-      setAnnounce(announceFor(ex));
+      setAnnounce(announceFor(ex, opts.linkedCaseId));
     },
     [announceFor]
   );
@@ -443,10 +499,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
           candidates: Array.isArray(raw.candidates) ? (raw.candidates as MatchCandidate[]) : [],
           truncated: data?.truncated === true || raw.truncated === true,
         });
-        // A CACHE HIT returns an email that may already be linked and whose deadlines may already be
-        // tasks. Adopting it as { unlinked, nothing applied } would show a live Create-task button over
-        // a task that exists (the click 409s) and would hide the link the lawyer already confirmed — so
-        // the persisted link and applied set come from the response on EVERY path, not just a reopen.
+        // A FRESH EXTRACTION CAN BE BORN LINKED. It is not only the cache hit and the forced re-analysis
+        // that come back carrying state: the case an email belongs to is a fact about the EMAIL, not about
+        // the language it was read in, so 00021 has a new row INHERIT the link its sibling (the other
+        // language's row of the same email) already holds, and the route returns it. Adopting a fresh run as
+        // { unlinked, nothing applied } would therefore re-ask a question the lawyer answered on /en the
+        // moment they open the same email on /ar — and would show a live Create-task button over a deadline
+        // that is already a task on the case (the click then lands as a duplicate). So the persisted link and
+        // the applied set come from the response on EVERY path: fresh, cached and reopened alike.
         // THE SUCCESS PATH IS THE ONLY PLACE THE OLD RESULT DIES. `adopt` overwrites the extraction, its id,
         // the link and the applied ledger; these four cover the rest of what an extraction owns, so no field
         // of the previous one can survive into this one (a stale "cached" badge over a fresh billed call, a
@@ -1063,7 +1123,32 @@ function EmailToCaseView({ locale }: { locale: string }) {
                 </div>
               )}
 
-              {extraction.confident && extraction.matchedCaseId ? (
+              {/* WHAT THIS BANNER SAYS DEPENDS ON WHETHER THE QUESTION HAS ALREADY BEEN ANSWERED.
+                  A CONFIRMED LINK OUTRANKS THE MODEL. Both of the other two banners are calls to action —
+                  "Suggested match" invites a confirm, and noConfidentMatch literally reads "Pick the right
+                  case below, or leave it unlinked". Showing either over an email that IS linked is the bug
+                  00021 exists to fix, one layer up: the lawyer linked this email on /en, opened it on /ar,
+                  and the page asked them to file it again — and if this run's model happened to be
+                  unconfident it asked in the words of a failure ("No confident match"), over a case the firm
+                  has already filed the correspondence in. So when the row is linked the panel STATES the
+                  link, and the only control offered is the relink (Change case), disabled until the choice
+                  actually changes. */}
+              {linkedCaseId ? (
+                <div className="mb-3 p-3 rounded-lg border border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950">
+                  <p className="text-xs font-semibold flex items-center gap-1.5 flex-wrap text-emerald-800 dark:text-emerald-200">
+                    <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
+                    <span>{t("linkedTo", { fileNumber: linkedFileNumber })}</span>
+                    <Link
+                      href={`/${locale}/cases/${linkedCaseId}`}
+                      className="inline-flex items-center gap-1 font-normal underline underline-offset-2"
+                    >
+                      {t("openCase")}
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </Link>
+                  </p>
+                  <p className="mt-2 text-xs text-emerald-900 dark:text-emerald-100">{t("linkedNotice")}</p>
+                </div>
+              ) : extraction.confident && extraction.matchedCaseId ? (
                 <div className="mb-3 p-3 rounded-lg border border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950">
                   <p className="text-xs font-semibold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-200">
                     <CheckCircle className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1180,23 +1265,15 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   ) : (
                     <Link2 className="w-4 h-4" aria-hidden="true" />
                   )}
+                  {/* The RELINK control. Enabled only when confirming would actually change the row (see
+                      canConfirm), so an already-linked email offers no confirm-shaped button to press. */}
                   {linking ? t("linking") : linkedCaseId ? t("relink") : t("confirmLink")}
                 </Button>
-                {linkedCaseId && (
-                  <span className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
-                    <span>{t("linkedTo", { fileNumber: linkedFileNumber })}</span>
-                    <Link
-                      href={`/${locale}/cases/${linkedCaseId}`}
-                      className="inline-flex items-center gap-1 underline underline-offset-2"
-                    >
-                      {t("openCase")}
-                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                    </Link>
-                  </span>
-                )}
               </div>
-              {linkedCaseId && <p className="text-xs text-muted-foreground mt-2">{t("linkedNotice")}</p>}
+              {/* The linked state (file number + open-the-case + linkedNotice) is stated ONCE, in the banner
+                  at the top of this section — it is the panel's headline, not a footnote under a button, and
+                  it has to be the first thing read whether the link arrived from a click here or with the
+                  extraction itself. */}
             </section>
 
             {/* DEADLINES -> real task rows on the linked case. */}
@@ -1348,7 +1425,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   typeof raw.subject === "string" ? raw.subject : "",
                   t("notStated")
                 );
-                const linked = row.matched_case_id ? historyCases.get(row.matched_case_id) : undefined;
+                const linked = row.matched_case_id ? knownCases.get(row.matched_case_id) : undefined;
                 const deleting = deletingId === row.id;
                 return (
                   <div key={row.id}>
@@ -1526,6 +1603,19 @@ function ConfirmDialog({
       </AlertDialogContent>
     </AlertDialog>
   );
+}
+
+/** Fold newly-resolved cases into the ones already known. Additive by design: see refreshLists — the case
+ *  the open extraction is LINKED to is resolved by id and belongs to no particular list, so it must survive
+ *  a history refresh that does not mention it. */
+function mergeCases(
+  prev: Map<string, CaseListItem>,
+  next: Map<string, CaseListItem>
+): Map<string, CaseListItem> {
+  if (next.size === 0) return prev;
+  const out = new Map(prev);
+  for (const [id, c] of next) out.set(id, c);
+  return out;
 }
 
 /** The applied-action keys of a row, from whichever shape carries them (the route's response or the
