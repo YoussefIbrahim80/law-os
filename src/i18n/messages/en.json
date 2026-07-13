@@ -743,8 +743,6 @@
     "pasteLabel": "Paste the email",
     "pastePlaceholder": "Paste the full email here, including the From/Subject headers and the body.",
     "pasteHint": "Headers help: the sender address and the subject line are strong matching signals.",
-    "pasteSampleEn": "Sample (English)",
-    "pasteSampleAr": "Sample (Arabic)",
     "processButton": "Extract and match",
     "processing": "Analysing...",
     "charCount": "{count} characters",

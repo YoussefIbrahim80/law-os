@@ -37,7 +37,6 @@ import {
   type SenderType,
 } from "@/lib/ai/email-to-case";
 import { contentDir, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
-import { SAMPLE_EMAIL_EN, SAMPLE_EMAIL_AR } from "@/lib/ai/email-samples";
 import { ConsentGate } from "@/components/ai/consent-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -385,15 +384,6 @@ function EmailToCaseView({ locale }: { locale: string }) {
     resetResult();
     setEmailText("");
     setAnnounce("");
-  };
-
-  /** Load a sample so the OFF-DIAGONAL is one click away: an English email read on /ar and an Arabic
-   *  email read on /en are exactly where the §8 bilingual bugs lived. */
-  const loadSample = (which: "en" | "ar") => {
-    resetResult();
-    // Imported, not translated: a sample email is content, and next-intl would parse its "Name <addr>"
-    // header as an ICU rich-text tag and render the key path instead. See lib/ai/email-samples.ts.
-    setEmailText(which === "en" ? SAMPLE_EMAIL_EN : SAMPLE_EMAIL_AR);
   };
 
   // Announce completion in the words the screen reader needs (deadline count + the match verdict).
@@ -862,20 +852,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
       {/* Input */}
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Mail className="w-5 h-5 text-muted-foreground" aria-hidden="true" />
-              {t("inputHeading")}
-            </CardTitle>
-            <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm" className="text-xs h-7" onClick={() => loadSample("en")}>
-                {t("pasteSampleEn")}
-              </Button>
-              <Button variant="outline" size="sm" className="text-xs h-7" onClick={() => loadSample("ar")}>
-                {t("pasteSampleAr")}
-              </Button>
-            </div>
-          </div>
+          <CardTitle className="text-base flex items-center gap-2">
+            <Mail className="w-5 h-5 text-muted-foreground" aria-hidden="true" />
+            {t("inputHeading")}
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <div>
