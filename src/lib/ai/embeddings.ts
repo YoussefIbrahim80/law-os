@@ -61,6 +61,14 @@ type EmbeddingRow = {
 
 type PendingEmbed = { id: string; tenant_id: string; text: string; hash: string };
 
+/** Called with the tokens billed by each embeddings.create() call, as soon as OpenAI reports them.
+ *
+ *  Metering has to be incremental, not a single total returned at the end: the engine can throw (a failed
+ *  upsert) or be killed (after() runs inside the route's maxDuration), and either would discard the count for
+ *  work OpenAI has already charged for — re-opening the very denial-of-wallet hole the metering was added to
+ *  close. Recording at billing time means we lose at most the call in flight. */
+export type EmbedMeter = (tokens: number) => Promise<void>;
+
 /** sha256 of the embedding/grounding text, so we only re-embed a case when its text actually changed.
  *  Also used by the classify route for classification idempotency (hashing the grounding context). */
 export function hashText(s: string): string {
@@ -117,21 +125,40 @@ async function newestNotesByCase(
  *  8191-token cap, which 400s the whole call and the SDK does NOT retry — fall back to embedding each
  *  input singly: the good cases still persist, and an input that still fails gets a null-vector POISON
  *  MARKER at the current signature + its content hash, so the warmer stops re-selecting/re-billing it
- *  (it re-embeds only if the case content changes -> new hash, or the signature bumps). */
+ *  (it re-embeds only if the case content changes -> new hash, or the signature bumps).
+ *
+ *  The `meter` fires the moment each embeddings.create() returns — BEFORE the upsert, not after it, and
+ *  not in the caller once this function returns. The receipt is BILLED-SPEND accounting: OpenAI has
+ *  already charged for those tokens, so it must not be conditional on OUR persistence succeeding. Metering
+ *  after the upsert meant a failed upsert (which throws) discarded the receipt for tokens we had paid for
+ *  — the same unmetered-but-billed hole the incremental metering was added to close, one layer in. */
 async function embedAndPersistSlice(
   supabase: SupabaseClient,
   openai: OpenAI,
   slice: PendingEmbed[],
-  now: string
+  now: string,
+  meter?: EmbedMeter
 ): Promise<number> {
   if (!slice.length) return 0;
   const rows: EmbeddingRow[] = [];
-  // Tokens OpenAI actually billed for this slice. Returned up the stack so the caller can meter it: an
-  // embedding is real spend, and a daily token cap that cannot see it is not a cap (the §8 lesson).
+  // Tokens OpenAI actually billed for this slice. Still returned up the stack for callers that report a
+  // total; the ledger write itself now happens here, at billing time.
   let tokens = 0;
+  /** Record billed tokens immediately. Never lets a ledger failure abort the embed: the tokens are spent
+   *  either way, and dropping the vectors we just paid for would only make us pay for them twice. */
+  const bill = async (n: number) => {
+    if (!n || !meter) return;
+    try {
+      await meter(n);
+    } catch (meterErr) {
+      console.error("embedding meter failed (tokens billed but unrecorded):", meterErr);
+    }
+  };
   try {
     const res = await openai.embeddings.create({ model: EMBEDDING_MODEL, input: slice.map((p) => p.text) });
-    tokens += res.usage?.total_tokens ?? 0;
+    const billed = res.usage?.total_tokens ?? 0;
+    tokens += billed;
+    await bill(billed);
     if (!Array.isArray(res.data) || res.data.length !== slice.length) {
       throw new Error(`embeddings: expected ${slice.length} vectors, got ${res.data?.length ?? 0}`);
     }
@@ -158,7 +185,11 @@ async function embedAndPersistSlice(
     for (const p of slice) {
       try {
         const one = await openai.embeddings.create({ model: EMBEDDING_MODEL, input: [p.text] });
-        tokens += one.usage?.total_tokens ?? 0;
+        const billed = one.usage?.total_tokens ?? 0;
+        tokens += billed;
+        // A retry that succeeded is billed even if the batch attempt above already was, and even if the
+        // upsert below never happens. Record it now.
+        await bill(billed);
         const embedding = one.data?.[0]?.embedding;
         if (!embedding) throw new Error("no vector returned");
         rows.push({
@@ -206,14 +237,6 @@ async function embedAndPersistSlice(
  *  content hash AND signature), chunk-embed the rest with per-chunk persistence, and mark empty-text
  *  cases with a null-vector marker so they aren't rescanned forever. Works with an RLS client (route)
  *  or a service-role client (worker) — tenant_id is always stamped explicitly from each case. */
-/** Called with the tokens billed by EACH slice, as soon as they are billed.
- *
- *  Metering has to be incremental, not a single total returned at the end: this function can throw (a failed
- *  upsert) or be killed (after() runs inside the route's maxDuration), and either would discard the count for
- *  work OpenAI has already charged for — re-opening the very denial-of-wallet hole the metering was added to
- *  close. Recording per slice means we lose at most the slice in flight. */
-export type EmbedMeter = (tokens: number) => Promise<void>;
-
 export async function embedCases(
   supabase: SupabaseClient,
   openai: OpenAI,
@@ -284,11 +307,9 @@ export async function embedCases(
       end - start < EMBED_BATCH_MAX_ITEMS &&
       chars + pending[end].text.length <= EMBED_BATCH_MAX_CHARS
     );
-    const spent = await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now);
-    tokens += spent;
-    // Record as we go. If the next slice throws, or the platform kills us mid-backfill, everything billed
-    // up to here is already in the ledger.
-    if (spent && meter) await meter(spent);
+    // The meter is handed DOWN rather than called on the returned total: the slice records its own spend at
+    // billing time, so a slice whose upsert throws has still paid its receipt into the ledger.
+    tokens += await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now, meter);
     start = end;
   }
   return tokens;
@@ -314,7 +335,7 @@ export async function backfillCorpus(
   }
   const ids = ((data ?? []) as { id: string }[]).map((r) => r.id).filter((id) => id !== excludeId);
   if (!ids.length) return 0;
-  // Metered per slice via `meter` (see EmbedMeter). This top-up can embed up to MAX_EMBED_PER_REQUEST cases,
+  // Metered at billing time via `meter` (see EmbedMeter). This top-up can embed up to MAX_EMBED_PER_REQUEST cases,
   // which is by far the largest spend a single request triggers — leaving it unmetered would let the daily
   // token cap under-count the very thing it exists to bound.
   return embedCases(supabase, openai, ids, meter);

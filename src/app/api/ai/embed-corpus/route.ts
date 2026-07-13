@@ -23,8 +23,9 @@
 import OpenAI from "openai";
 import type { NextRequest } from "next/server";
 import { createServiceClient } from "@/lib/supabase/service";
+import { log } from "@/lib/log";
 import { EMBEDDING_SIGNATURE } from "@/lib/ai/case-classification";
-import { embedCases, MAX_EMBED_PER_REQUEST } from "@/lib/ai/embeddings";
+import { embedCases, MAX_EMBED_PER_REQUEST, type EmbedMeter } from "@/lib/ai/embeddings";
 
 export const runtime = "nodejs";
 // A batch is several OpenAI round-trips; allow a longer ceiling than the interactive route. Tune to
@@ -73,19 +74,52 @@ async function handle(request: NextRequest): Promise<Response> {
     return Response.json({ ok: true, embedded: 0, remaining: false });
   }
 
+  // This worker is the single largest embedding spend in the system (it exists to embed the WHOLE corpus),
+  // so its tokens must at minimum be OBSERVABLE. They are logged, not written to the ai_usage ledger.
+  //
+  // WHY NOT THE LEDGER: record_ai_usage is SECURITY DEFINER and derives BOTH tenant_id (get_user_tenant_id())
+  // and user_id (auth.uid()) from the session. This worker holds the SERVICE-ROLE key and has no session, so
+  // both are NULL and the RPC returns having written nothing — passing recordUsage here would be a no-op that
+  // LOOKS like metering, which is worse than an honest gap. Writing real ledger rows would need a
+  // service-role-callable variant taking an explicit tenant_id, plus a per-tenant split of the batch (one
+  // batch deliberately spans tenants, oldest-first across the whole corpus).
+  //
+  // KNOWN LIMITATION, scoped: this is a hole in per-tenant COST VISIBILITY, not in BUDGET ENFORCEMENT.
+  // 00018 excludes embedding-model tokens from the daily cap anyway, so a ledger row here would not change
+  // any tenant's cap arithmetic — it would only attribute the spend. Recorded as a limitation rather than
+  // papered over.
+  let embeddingTokens = 0;
+  const meter: EmbedMeter = async (tokens) => {
+    embeddingTokens += tokens;
+    // Logged PER CALL, not only at the end: a batch killed mid-run (OpenAI outage, maxDuration) still leaves
+    // everything OpenAI billed visible in the log drain.
+    log.info("embed_corpus_tokens_billed", { tokens, cumulative: embeddingTokens });
+  };
+
   try {
     // embedCases skips already-current cases + stamps each vector's tenant_id from its case, so this is
     // safe cross-tenant and idempotent (upsert on case_id); a concurrent route after()-backfill at most
     // double-embeds a case transiently, never mis-files it.
-    await embedCases(supabase, openai, ids);
+    await embedCases(supabase, openai, ids, meter);
   } catch (e) {
-    console.error("embed-corpus: embed failed:", e instanceof Error ? e.message : e);
+    // Log the spend even on failure — the tokens billed before the throw are just as real.
+    log.error("embed_corpus_failed", {
+      attempted: ids.length,
+      embeddingTokens,
+      msg: e instanceof Error ? e.message : String(e),
+    });
     return Response.json({ error: "Embedding failed.", code: "embed_failed", attempted: ids.length }, { status: 502 });
   }
 
+  log.info("embed_corpus_done", { embedded: ids.length, embeddingTokens });
   // remaining=true hints the batch was full, so the corpus may not be fully warm — a scheduler can
   // keep calling until embedded=0 / remaining=false.
-  return Response.json({ ok: true, embedded: ids.length, remaining: ids.length >= limit });
+  return Response.json({
+    ok: true,
+    embedded: ids.length,
+    embeddingTokens,
+    remaining: ids.length >= limit,
+  });
 }
 
 // pg_net posts; Vercel Cron and most simple schedulers GET. Accept both.

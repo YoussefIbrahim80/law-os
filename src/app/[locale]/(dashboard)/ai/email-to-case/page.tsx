@@ -78,6 +78,7 @@ import {
   BarChart3,
   ExternalLink,
   ListChecks,
+  Trash2,
 } from "lucide-react";
 
 // ---------------------------------------------------------------------------------------------
@@ -174,6 +175,11 @@ function EmailToCaseView({ locale }: { locale: string }) {
   const [historyCases, setHistoryCases] = useState<Map<string, CaseListItem>>(new Map());
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  // A failed DELETE is reported inside the history card, not in the two banners above: the control that
+  // raised it sits at the bottom of the page, and an error rendered a full screen away from the button
+  // the lawyer just pressed is an error nobody reads (the §8 lesson, applied to this surface too).
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
   const [quotaPct, setQuotaPct] = useState<number | null>(null);
   const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
@@ -382,6 +388,19 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // Run the extraction
   // ---------------------------------------------------------------------------------------------
 
+  /**
+   * ONLY A SUCCESSFUL RUN MAY REPLACE WHAT IS ON SCREEN.
+   *
+   * This used to clear the result BEFORE the fetch, which meant every failure mode of Re-analyse — a 429,
+   * the firm's daily budget, a dropped connection — silently destroyed the extraction the lawyer was
+   * working on: the linked case, the deadlines, which of them had become tasks, all replaced by the empty
+   * input state. The AI call had not even been made, so nothing had CHANGED; the page just threw the work
+   * away. A failed run must cost the lawyer nothing but the error message.
+   *
+   * So the clear moved to the success path, where `adopt` overwrites the same fields anyway. The results
+   * card is already hidden while `processing` is true, so the old extraction is not visible under the
+   * spinner, and it is back (intact, with the error banner above it) the moment a run fails.
+   */
   const runExtraction = useCallback(
     async (force: boolean) => {
       if (processingRef.current) return; // re-entry guard: a double click must not bill twice
@@ -396,7 +415,9 @@ function EmailToCaseView({ locale }: { locale: string }) {
       }
       processingRef.current = true;
       setProcessing(true);
-      resetResult();
+      // Clearing the ERROR is safe (it is about the previous attempt, and this one is now in flight);
+      // clearing the RESULT is not, and does not happen until a response has succeeded.
+      setError(null);
       setAnnounce("");
 
       try {
@@ -426,6 +447,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
         // tasks. Adopting it as { unlinked, nothing applied } would show a live Create-task button over
         // a task that exists (the click 409s) and would hide the link the lawyer already confirmed — so
         // the persisted link and applied set come from the response on EVERY path, not just a reopen.
+        // THE SUCCESS PATH IS THE ONLY PLACE THE OLD RESULT DIES. `adopt` overwrites the extraction, its id,
+        // the link and the applied ledger; these four cover the rest of what an extraction owns, so no field
+        // of the previous one can survive into this one (a stale "cached" badge over a fresh billed call, a
+        // spinner stuck on a task button whose deadline no longer exists).
         adopt(ex, {
           id: typeof data?.extractionId === "string" ? data.extractionId : null,
           linkedCaseId: typeof data?.matchedCaseId === "string" ? data.matchedCaseId : null,
@@ -434,6 +459,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
         setCached(data?.cached === true);
         setTruncated(ex.truncated);
         setNotSaved(data?.saved === false);
+        setApplyingKey(null);
         refreshLists();
         refreshQuota();
       } catch (e) {
@@ -444,7 +470,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
         processingRef.current = false;
       }
     },
-    [emailText, locale, t, adopt, resetResult, refreshLists, refreshQuota]
+    [emailText, locale, t, adopt, refreshLists, refreshQuota]
   );
 
   const askReprocess = () =>
@@ -583,9 +609,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
       //                               deadline TITLE — commentary, so it differs by language BY DESIGN. The
       //                               two ledgers therefore could never have matched, and the same filing
       //                               deadline got created on the case twice, once in English and once in
-      //                               Arabic. The server now dedupes on deadlineSourceKey (due date +
-      //                               normalized verbatim quote — SOURCE fields, identical in both
-      //                               languages) against a partial unique index on `tasks`, and reports the
+      //                               Arabic. The server now dedupes on deadlineSourceKeys (due date +
+      //                               an ordinal among the deadlines sharing that date — no text the MODEL
+      //                               wrote, so it cannot drift between the two language runs) against a
+      //                               partial unique index on `tasks`, and reports the
       //                               collision as a SUCCESS rather than an error. It is one: the lawyer
       //                               wanted this deadline on this case, and it is on this case. An error
       //                               banner here would be the page telling them their task does not exist
@@ -615,6 +642,75 @@ function EmailToCaseView({ locale }: { locale: string }) {
       setApplyingKey(null);
     }
   };
+
+  // ---------------------------------------------------------------------------------------------
+  // Delete a processed email (the erasure path)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The page stores the RAW TEXT of privileged correspondence, so a lawyer who pastes the wrong email —
+   * the wrong client's, a colleague's, one that should never have left the firm — needs a way to take it
+   * back. Without this control the only remedy was a support ticket, which for a data-erasure request is
+   * not a remedy at all.
+   *
+   * The route deletes the extraction row and its stored text. It does NOT delete tasks already created on
+   * a case: those are the lawyer's own filed work, they live on the case, and silently deleting a filing
+   * deadline off a matter because someone tidied up an inbox list would be far worse than what it fixes.
+   * The confirm body says so in both languages.
+   */
+  const deleteEmail = useCallback(
+    async (id: string) => {
+      if (deletingId) return; // one erasure at a time; a second click must not race the first
+      setDeletingId(id);
+      setDeleteError(null);
+      try {
+        const res = await fetch("/api/ai/email-to-case/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ extractionId: id }),
+        });
+        const data = await res.json().catch(() => null);
+        const code = (data as { code?: string } | null)?.code;
+        // 404 is NOT a failure here. The row this list offered to delete is already gone (another tab, a
+        // re-analyse that superseded it), and the state the lawyer asked for is the state they now have —
+        // so it settles as success. Telling them "could not delete" over a row that does not exist would
+        // invite a retry that can only 404 again.
+        if (!res.ok && code !== "not_found") {
+          setDeleteError(messageForError(res, data, t));
+          return;
+        }
+        // Drop the row NOW rather than wait for the refetch: a list that still offers a row the server has
+        // already destroyed hands out clicks that can only fail.
+        setHistory((rows) => rows.filter((r) => r.id !== id));
+        // The results panel is A VIEW OF ONE ROW. If it is a view of THIS row, it has to go with it —
+        // otherwise the lawyer is left looking at an extraction that no longer exists, above a live Confirm
+        // and live Create-task buttons, every one of which would now 404 against the row we just erased.
+        if (id === extractionId) resetResult();
+        setAnnounce(t("deleted"));
+        // The KPI cards count these rows, so one fewer row is one fewer count. Refresh both, or the header
+        // contradicts the list directly beneath it.
+        refreshLists();
+      } catch (e) {
+        console.error("email delete failed:", e);
+        setDeleteError(t("errorDelete"));
+      } finally {
+        setDeletingId(null);
+      }
+    },
+    [deletingId, extractionId, resetResult, refreshLists, t]
+  );
+
+  /** Erasure is irreversible, so it goes behind the SAME confirm primitive the billable re-run does. */
+  const askDelete = (id: string) =>
+    setConfirmState({
+      title: t("deleteEmailTitle"),
+      body: t("deleteEmailBody"),
+      confirmLabel: t("deleteEmail"),
+      onConfirm: () => {
+        setConfirmState(null);
+        void deleteEmail(id);
+      },
+    });
 
   // ---------------------------------------------------------------------------------------------
   // Render
@@ -885,7 +981,15 @@ function EmailToCaseView({ locale }: { locale: string }) {
               </div>
               {/* A DB FACT (the sender's address matches this client record), carried on the extraction
                   itself — not a model claim, and not a sibling field the renderer has to guess the shape
-                  of. It is persisted in the row, so a reopened email still shows it. */}
+                  of. It is persisted in the row, so a reopened email still shows it.
+
+                  THREE STATES, NOT TWO. "No client record matches this address" is a CLAIM ABOUT THE FIRM'S
+                  CLIENT TABLE, and it may only be made when that table was actually read. The route reports
+                  a failed clients lookup as candidatesError (it counts the client probe, not just the case
+                  probes), and a null knownClient under that flag means WE DO NOT KNOW — not "nobody". Read
+                  as a finding, it is the worst kind of wrong: an opposing counsel's email announced as
+                  belonging to no client of the firm, and a lawyer who trusts it and treats the sender as a
+                  stranger. Same rule as the candidate list right below: a failed lookup is never a fact. */}
               <p className="mt-2 text-xs flex items-center gap-1.5">
                 {extraction.knownClient ? (
                   <>
@@ -896,6 +1000,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
                     <span className="text-emerald-700 dark:text-emerald-300">
                       {t("knownClient", { name: extraction.knownClient.name })}
                     </span>
+                  </>
+                ) : extraction.candidatesError ? (
+                  <>
+                    <AlertTriangle
+                      className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 flex-shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="text-amber-800 dark:text-amber-300">{t("clientLookupFailed")}</span>
                   </>
                 ) : (
                   <>
@@ -1201,6 +1313,13 @@ function EmailToCaseView({ locale }: { locale: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent>
+          {/* Reported HERE, beside the button that raised it — not in the two banners at the top of the
+              page, which on a long history list are nowhere near the row the lawyer just tried to erase. */}
+          {deleteError && (
+            <p role="alert" className="mb-3 text-sm text-red-600 dark:text-red-400">
+              {deleteError}
+            </p>
+          )}
           {historyLoading ? (
             <p role="status" className="text-sm text-muted-foreground flex items-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -1230,43 +1349,69 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   t("notStated")
                 );
                 const linked = row.matched_case_id ? historyCases.get(row.matched_case_id) : undefined;
+                const deleting = deletingId === row.id;
                 return (
                   <div key={row.id}>
                     {idx > 0 && <Separator className="mb-1.5" />}
-                    <button
-                      type="button"
-                      onClick={() => openStored(row)}
-                      className="w-full flex items-center gap-3 p-2.5 rounded-md text-start hover:bg-muted transition-colors"
-                    >
-                      <Mail className="w-4 h-4 text-muted-foreground flex-shrink-0" aria-hidden="true" />
-                      <span className="flex-1 min-w-0">
-                        <span
-                          dir={contentDir(subject)}
-                          className="block text-sm font-medium text-foreground truncate"
-                        >
-                          {subject || t("title")}
+                    {/* TWO CONTROLS, TWO BUTTONS, SIDE BY SIDE. The delete cannot be nested inside the
+                        open-row button (a button inside a button is invalid, and the inner click would
+                        bubble into "open this email" — the one thing a lawyer reaching for Delete does not
+                        want), so the row is a flex pair instead. */}
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openStored(row)}
+                        className="flex-1 min-w-0 flex items-center gap-3 p-2.5 rounded-md text-start hover:bg-muted transition-colors"
+                      >
+                        <Mail className="w-4 h-4 text-muted-foreground flex-shrink-0" aria-hidden="true" />
+                        <span className="flex-1 min-w-0">
+                          <span
+                            dir={contentDir(subject)}
+                            className="block text-sm font-medium text-foreground truncate"
+                          >
+                            {subject || t("title")}
+                          </span>
+                          <span
+                            dir={contentDir(sender)}
+                            className="block text-xs text-muted-foreground truncate"
+                          >
+                            {sender}
+                          </span>
+                          <span className="block text-xs text-muted-foreground mt-0.5">
+                            {t("processedOn", { date: formatTimestamp(row.created_at, locale) })}
+                          </span>
                         </span>
-                        <span
-                          dir={contentDir(sender)}
-                          className="block text-xs text-muted-foreground truncate"
-                        >
-                          {sender}
-                        </span>
-                        <span className="block text-xs text-muted-foreground mt-0.5">
-                          {t("processedOn", { date: formatTimestamp(row.created_at, locale) })}
-                        </span>
-                      </span>
-                      {linked ? (
-                        <Badge variant="outline" className="text-[10px] font-mono flex-shrink-0" dir="ltr">
-                          {linked.file_number}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[10px] flex-shrink-0 text-muted-foreground">
-                          {t("historyUnlinked")}
-                        </Badge>
-                      )}
-                      <Chevron className="w-4 h-4 text-muted-foreground flex-shrink-0" aria-hidden="true" />
-                    </button>
+                        {linked ? (
+                          <Badge variant="outline" className="text-[10px] font-mono flex-shrink-0" dir="ltr">
+                            {linked.file_number}
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-[10px] flex-shrink-0 text-muted-foreground">
+                            {t("historyUnlinked")}
+                          </Badge>
+                        )}
+                        <Chevron className="w-4 h-4 text-muted-foreground flex-shrink-0" aria-hidden="true" />
+                      </button>
+                      {/* Icon-only, so the meaning is carried by the ACCESSIBLE NAME, never by the colour or
+                          the glyph alone — and the name names the row it destroys, because a list of twenty
+                          identical "Delete" buttons tells a screen-reader user nothing about which email is
+                          about to go. */}
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="flex-shrink-0 text-muted-foreground hover:text-destructive"
+                        onClick={() => askDelete(row.id)}
+                        disabled={deleting}
+                        aria-label={`${t("deleteEmail")}: ${subject || t("title")}`}
+                        title={t("deleteEmail")}
+                      >
+                        {deleting ? (
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </Button>
+                    </div>
                   </div>
                 );
               })}
@@ -1455,7 +1600,21 @@ function messageForError(res: Response, data: unknown, t: ReturnType<typeof useT
     not_linked: "errorNotLinked",
     already_applied: "taskCreated",
     bad_action: "errorTask",
+    // The apply route's 503 when migration 00019 (the dedupe index the apply-once ledger is keyed on) is
+    // not yet applied. Without a mapping this arrived as "Could not analyse the email. Please try again." —
+    // a retry loop over a schema that will not change until an administrator runs the migration, and a
+    // message that points at the wrong half of the feature entirely.
+    migration_required: "errorMigrationRequired",
+    // The delete route's 502.
+    delete_failed: "errorDelete",
+    // Near-unreachable from this UI (the button gates on the same MIN_EMAIL_CHARS the route enforces) — but
+    // the client gate is a hint, not the trust boundary, and if the server ever disagrees the user should be
+    // told what is actually wrong rather than "could not analyse, try again".
+    text_too_short: "errorTooShort",
   };
+  // Deliberately UNMAPPED, and correct so: ai_failed / ai_empty / ai_malformed all mean "the model call did
+  // not produce usable output", which is exactly what the errorGenerate fallback below says. And
+  // rate_limited never reaches the map — it is a 429 and is answered above, with its retryAfter.
   const key = (typeof d.code === "string" && byCode[d.code]) || "errorGenerate";
   return t(key);
 }

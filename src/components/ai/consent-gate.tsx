@@ -15,6 +15,12 @@
  *     session, so it cannot be forged or back-dated. This is what the firm shows an auditor.
  *   - Neither is the load-bearing SECURITY boundary. That is the fail-closed, firm-level tenants.ai_enabled
  *     check inside each AI route. A banner is not a permission.
+ *
+ * They are independent in what they PROVE but not in what they may claim: the gate is only allowed to
+ * remember "acknowledged" once the record exists. So the flag is persisted after a successful POST, never
+ * before it — otherwise a failed write silently retires the banner forever on that browser and the firm ends
+ * up with an acknowledged user and no acceptance row. Within the session the click alone is enough (see
+ * sessionAcked): the user must never be blocked on, or re-nagged by, our bookkeeping.
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -99,19 +105,30 @@ export function ConsentGate({
   }, [acknowledged]);
 
   const acknowledge = () => {
+    // The user clicked, so they are acknowledged RIGHT NOW: banner unmounts, primary action unlocks, and they
+    // never wait on the network. sessionAcked (not localStorage) carries that, exactly as it already does in
+    // private mode where setItem throws.
     sessionAcked.add(storageKey);
-    try {
-      localStorage.setItem(storageKey, "1");
-    } catch {
-      /* private mode: sessionAcked keeps it acknowledged for this session anyway */
-    }
     emit(); // re-read the store -> banner unmounts, parent is notified through the effect above
-    // Best-effort, non-blocking: the localStorage flag remains the gate; this only adds the auditable record.
-    void fetch("/api/ai/consent", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ feature }),
-    }).catch(() => {});
+
+    // The localStorage flag is written ONLY once the server confirms the record. Writing it first is what let
+    // the UX gate and the compliance record diverge: if record_ai_consent failed, the banner still never came
+    // back on this browser, so the POST was never retried and the acceptance row an auditor would be shown
+    // simply did not exist. Failing to persist is the safe direction — the user is un-nagged for this session,
+    // and the next visit re-attempts the record.
+    void (async () => {
+      try {
+        const res = await fetch("/api/ai/consent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ feature }),
+        });
+        if (!res.ok) return; // 502 consent_failed / 401 / 400: leave it unpersisted so it retries next visit
+        localStorage.setItem(storageKey, "1");
+      } catch {
+        /* offline, or private mode rejecting setItem: session ack stands, persistence retries next visit */
+      }
+    })();
   };
 
   if (acknowledged) return null;

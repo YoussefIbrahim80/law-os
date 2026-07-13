@@ -10,13 +10,17 @@
 //   * { text }  — classify FREE TEXT the user pasted (no case row): no persistence, and "similar"
 //     cases are found by embedding the text and kNN-ing against the corpus.
 //
-// Flow (both): authenticate -> rate-limit -> build grounding -> gpt-4.1 Structured Outputs ->
-// record usage -> normalise -> (case mode) persist + refresh embeddings / (text mode) embed + similar.
+// Flow (both): authenticate -> rate-limit -> build grounding -> idempotency cache -> daily token cap ->
+// gpt-4.1 Structured Outputs -> record usage -> normalise -> (case mode) persist + refresh embeddings /
+// (text mode) embed + similar.
 //
 // SPEND: every OpenAI call this route makes — the gpt-4.1 completion AND every embedding — is recorded to
 // the ai_usage ledger, including the completion's failure paths (a refused / truncated / empty / malformed
 // completion is billed exactly like a good one). §7 shipped before the ledger existed and metered nothing,
 // which meant the app's most expensive call was invisible to the daily token cap that exists to bound it.
+// RECORDING IS NOT GATING, though, and for a while this route only did the first: it counted against the cap
+// without ever being stopped by it, so §7 could spend the firm's whole day and lock §8/§9 out while carrying
+// on itself. Step 3c is the gate.
 
 import OpenAI from "openai";
 import { after } from "next/server";
@@ -40,7 +44,7 @@ import {
   type ClassificationGroundingInput,
 } from "@/lib/ai/case-classification";
 import { embedCases, backfillCorpus, hashText, type EmbedMeter } from "@/lib/ai/embeddings";
-import { recordUsage } from "@/lib/ai/usage";
+import { isOverDailyTokenCap, recordUsage } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 // Cap how long a hung request can hold a serverless slot (defense against a degraded OpenAI). The
@@ -93,9 +97,10 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // 2b. Rate limit (denial-of-wallet guard). This RPC is the ONLY ceiling on OpenAI spend, so fail
-  //     CLOSED on an infra error — EXCEPT the narrow "not created yet" codes, so the route still boots
-  //     before 00005 is applied. (p_action is server-set, so the error path isn't attacker-inducible.)
+  // 2b. Rate limit (denial-of-wallet guard) — the REQUEST-COUNT ceiling; the token cap in step 3c is the
+  //     dollar one. Fail CLOSED on an infra error — EXCEPT the narrow "not created yet" codes, so the route
+  //     still boots before 00005 is applied. (p_action is server-set, so the error path isn't
+  //     attacker-inducible.)
   const { data: rlData, error: rlErr } = await supabase.rpc("check_ai_rate_limit", {
     p_action: "case_classification",
   });
@@ -244,10 +249,34 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  // 3c. DAILY TOKEN SPEND CAP (00016) — the dollar ceiling on top of the request-count limit.
+  //
+  // §7 records its spend but was never GATED by it, which is the worst possible combination: gpt-4.1 is the
+  // most expensive call in the app, so §7 could exhaust the firm's daily cap and lock §8/§9 out of it while
+  // continuing to spend freely itself — the one feature that overspends being the only one immune to the
+  // ceiling. A cap that the biggest spender can walk through is not a cap.
+  //
+  // POSITION IS THE POINT (same slot §8/§9 use it in): AFTER the rate limit and AFTER the idempotency cache,
+  // so it only gates a path that is genuinely about to spend. Gating a cache hit — which costs nothing —
+  // would deny work the firm has already paid for.
+  const { over: overCap } = await isOverDailyTokenCap(supabase);
+  if (overCap) {
+    return Response.json(
+      { error: "Your firm has reached its daily AI usage limit. It resets at midnight.", code: "token_cap_reached", retryAfter: 3600 },
+      { status: 429, headers: { "Retry-After": "3600" } }
+    );
+  }
+
   // 4. Call OpenAI with Structured Outputs (strict json_schema) — shared by both modes.
-  // Explicit timeout + single retry so a degraded OpenAI returns a fast clean error instead of the
-  // SDK default (10-min timeout x 2 retries) pinning a serverless slot and cascading across tenants.
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 30_000, maxRetries: 1 });
+  // Explicit timeout so a degraded OpenAI returns a fast clean error instead of the SDK default (10-min
+  // timeout x 2 retries) pinning a serverless slot and cascading across tenants.
+  //
+  // maxRetries:0, as §8/§9 do. An in-request retry is UNMETERABLE DOUBLE-SPEND: when the client's timeout
+  // fires, OpenAI has still generated and BILLED the completion, but nothing comes back — no usage object,
+  // so recordUsage never sees it, and the retry bills a second completion the same way. Tokens the cap can
+  // never count are tokens the cap cannot bound. A caller retrying explicitly is fine: that call is metered
+  // like any other.
+  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 30_000, maxRetries: 0 });
 
   // Every embedding this route triggers bills against the same ledger, under the same action. The action is
   // "embedding" — NOT "case_classification" — for two reasons: the ledger stays legible (embedding spend and

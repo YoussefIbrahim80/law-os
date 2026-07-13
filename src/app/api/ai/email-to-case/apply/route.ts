@@ -22,7 +22,7 @@
 // failure: it means the sibling-language row already created this task, so we report it as created.
 //
 // ERROR CODES: missing_input(400) unauthenticated(401) not_found(404) not_linked(409)
-//              already_applied(409) bad_action(400) db_unavailable(503)
+//              already_applied(409) bad_action(400) migration_required(503) db_unavailable(503)
 
 import { after } from "next/server";
 import type { NextRequest } from "next/server";
@@ -30,7 +30,7 @@ import { createClient } from "@/lib/supabase/server";
 import {
   normalizeExtraction,
   taskActionKey,
-  deadlineSourceKey,
+  deadlineSourceKeys,
   MAX_TASK_TITLE_CHARS,
   type MatchCandidate,
 } from "@/lib/ai/email-to-case";
@@ -48,6 +48,11 @@ const TASK_SOURCE_FEATURE = "email_to_case";
 
 /** Postgres unique_violation. The only "error" here that means the desired state already exists. */
 const PG_UNIQUE_VIOLATION = "23505";
+
+/** The two ways a NOT-YET-APPLIED 00019 shows up on the tasks INSERT: PostgREST rejects the write from its
+ *  cached schema (PGRST204, "column not found"), or Postgres itself does (42703, undefined_column). Either
+ *  way the source_* columns do not exist. This is an OPERATOR fault, not a user one — see the handler. */
+const PG_COLUMN_MISSING = ["PGRST204", "42703"];
 
 /** The task's notes field: where this task came from, in the words of the email it came from. A task that
  *  materializes on a case with no provenance is worse than no task — nobody knows whether to trust it. */
@@ -144,15 +149,20 @@ export async function POST(request: NextRequest) {
   }
 
   // The DEADLINE behind the action, not just the action. The action carries the display fields; the
-  // deadline carries the SOURCE fields (the due date and the verbatim quote) that deadlineSourceKey needs,
-  // and those are the only fields that are the same in the /en row and the /ar row. Both are derived from
-  // the same stored deadline list by the same function, so this always resolves for a valid actionKey —
-  // and if it somehow does not, it is the same "that action is not available" answer the lookup above gives
-  // rather than a task inserted with no provenance (which would sit OUTSIDE the unique index).
-  const deadline = extraction.deadlines.find((d) => taskActionKey(d) === actionKey);
-  if (!deadline) {
+  // deadline carries the SOURCE identity — the language-invariant key that the /en row and the /ar row both
+  // compute to the same value, which is what 00019's unique index compares.
+  //
+  // The key is a property of the deadline's PLACE IN THE WHOLE LIST, not of the deadline alone: two
+  // obligations quoted from one sentence share a due date and are told apart only by their ordinal within
+  // that date (deadlineSourceKeys). So the key cannot be computed from one row in isolation — derive the
+  // whole array and index into it. If the actionKey does not resolve, answer the same "not available" the
+  // lookup above gives rather than inserting a task with no provenance (which would sit OUTSIDE the index).
+  const sourceKeys = deadlineSourceKeys(extraction.deadlines);
+  const deadlineIndex = extraction.deadlines.findIndex((d) => taskActionKey(d) === actionKey);
+  if (deadlineIndex < 0) {
     return Response.json({ error: "That action is not available.", code: "bad_action" }, { status: 400 });
   }
+  const sourceKey = sourceKeys[deadlineIndex];
 
   // tenant_id is stamped by the set_tenant_id trigger; created_by and assignee_id DEFAULT auth.uid()
   // (00002 lines 86-87), so the task lands on the confirming lawyer. Sending any of them from here would
@@ -161,7 +171,8 @@ export async function POST(request: NextRequest) {
   // The three source_* columns are the task's PROVENANCE, and they are what 00019's partial unique index
   // (tenant_id, case_id, source_feature, source_hash, source_key) is built on: one case + one source email
   // + one real-world deadline = at most one task, enforced by the DATABASE. source_key is deliberately
-  // language-invariant (due date + normalized quote), so the /ar row's insert collides with the /en row's.
+  // language-invariant (due date + ordinal within that date — no model-written text), so the /ar row's
+  // insert collides with the /en row's.
   // NOTE: grounding_hash is written by the extraction route on every row, so it is never null in practice;
   // were it ever null, the index would not fire (NULLs are distinct in a unique index) and the sibling-row
   // guard in /confirm would be the only line of defence. It is not a case the app can produce.
@@ -176,10 +187,29 @@ export async function POST(request: NextRequest) {
       notes: provenanceNote(extraction),
       source_feature: TASK_SOURCE_FEATURE,
       source_hash: stored.grounding_hash,
-      source_key: deadlineSourceKey(deadline),
+      source_key: sourceKey,
     })
     .select("id")
     .maybeSingle();
+
+  // 00019 NOT APPLIED YET. Every other DB guard in this codebase bootstraps on a partially-migrated DB, and
+  // this one must too — but bootstrapping here CANNOT mean "insert without the source_* columns": that would
+  // drop the duplicate guard, which is the entire reason 00019 exists. There is no safe degraded write, so
+  // the only honest move is to refuse and say something TRUE. The generic db_unavailable below would tell the
+  // user "please try again shortly", and a retry can NEVER work — an unapplied migration does not heal — so
+  // the message would be a lie repeated forever. A distinct code lets the page say what is actually wrong
+  // (the feature needs a pending database update; contact an administrator), and log.error because this is an
+  // operator's problem to fix, not the user's.
+  if (taskErr && PG_COLUMN_MISSING.includes(taskErr.code)) {
+    log.error("apply_task_source_columns_missing", { rid, code: taskErr.code });
+    return Response.json(
+      {
+        error: "This feature needs a pending database update. Please contact your administrator.",
+        code: "migration_required",
+      },
+      { status: 503 }
+    );
+  }
 
   // THE DUPLICATE IS NOT AN ERROR. 23505 means the unique index refused a second task for this (case,
   // email, deadline) — i.e. the OTHER language's extraction row already created it. The user did nothing

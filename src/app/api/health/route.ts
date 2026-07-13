@@ -2,10 +2,15 @@
 //
 // Reports the PRESENCE (never the value) of the config the app needs, a cheap DB ping, AND whether the
 // later migrations (§8: 00015 chunk cache, 00016 usage ledger + audit; §9: 00018 email extractions +
-// generalized audit) are actually applied — so a partially-migrated deploy (where the daily token cap,
-// usage ledger, re-bill protection, and audit trail are silently inactive) is VISIBLE instead of a false
-// all-clear. Returns 200 only when every CRITICAL check passes; the feature migrations are surfaced
-// (migrationsComplete) but do not fail the probe, since the routes degrade gracefully until they are applied.
+// generalized audit, 00019 task source-dedupe) are actually applied — so a partially-migrated deploy (where
+// the daily token cap, usage ledger, re-bill protection, audit trail, or the duplicate-task guard are
+// silently inactive) is VISIBLE instead of a false all-clear. Returns 200 only when every CRITICAL check
+// passes; the feature migrations are surfaced (migrationsComplete) but do not fail the probe, since the
+// routes degrade gracefully until they are applied.
+//
+// EVERY migration a route depends on must be probed here, or the probe is worse than none: 00019 was missing
+// from this map while /apply hard-fails without it, so the one deploy where every Create-task click is broken
+// was also the deploy that reported migrationsComplete: true.
 //
 // The detailed check map is disclosure-sensitive (config posture), so anonymous callers get ONLY { ok };
 // the full body requires the x-health-secret header (= EMBED_CORPUS_SECRET). The DB/migration probe is
@@ -42,6 +47,7 @@ async function probe(): Promise<Body> {
     usage_00016: false,
     audit_00016: false,
     email_00018: false,
+    task_source_00019: false,
   };
   try {
     const service = createServiceClient();
@@ -50,18 +56,24 @@ async function probe(): Promise<Body> {
     // presence proves nothing. Selecting a column 00018 adds (grounding_hash) errors with 42703 until the
     // migration lands. The other half of 00018 — record_ai_audit() — can't be probed the same way, since
     // calling the RPC would write an audit row; the two ship in one migration, so the column stands in.
-    const [db, chunks, usage, audit, email] = await Promise.all([
+    // 00019 is a COLUMN probe for the same reason as 00018: `tasks` has existed since 00001, so its presence
+    // proves nothing — but source_key is a column only 00019 adds, so selecting it errors (42703) until the
+    // migration lands. The index it also creates (tasks_ai_source_unique) is not probeable through PostgREST
+    // (pg_catalog is not exposed) and ships in the same migration, so the column stands in for both.
+    const [db, chunks, usage, audit, email, taskSource] = await Promise.all([
       service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
       head("contract_review_chunks"),
       head("ai_usage"),
       head("contract_review_audit"),
       service.from("ai_email_extractions").select("grounding_hash", { head: true, count: "exact" }).limit(1),
+      service.from("tasks").select("source_key", { head: true, count: "exact" }).limit(1),
     ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
     migrations.usage_00016 = !usage.error;
     migrations.audit_00016 = !audit.error;
     migrations.email_00018 = !email.error;
+    migrations.task_source_00019 = !taskSource.error;
   } catch {
     checks.db = false;
   }

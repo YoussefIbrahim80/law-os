@@ -76,11 +76,21 @@ export async function recordAudit(
   documentId?: string | null
 ): Promise<void> {
   try {
-    await supabase.rpc("record_contract_review_audit", {
+    // supabase-js RETURNS the PostgREST error rather than throwing it, so discarding the result made this
+    // write completely silent: §8's whole generate/view/export/download/delete trail could be failing on a
+    // live DB and the logs would say nothing. An audit trail you advertise but never write is worse than
+    // none — so a genuine failure is loud (log.error is alertable + forwarded to ERROR_WEBHOOK_URL), while
+    // a not-yet-migrated DB stays quiet. Still never throws: an audit write must not fail a user's request.
+    const { error } = await supabase.rpc("record_contract_review_audit", {
       p_action: action,
       p_review_id: reviewId ?? null,
       p_document_id: documentId ?? null,
     });
+    if (error) {
+      const preMigration = error.code === "42883" || error.code === "42P01" || error.code === "PGRST202";
+      if (preMigration) log.warn("record_audit_unavailable_pre_migration", { action, code: error.code });
+      else log.error("record_audit_failed_trail_missing", { action, code: error.code, msg: error.message });
+    }
   } catch (e) {
     log.warn("record_audit_failed", { action, err: e instanceof Error ? e.message : String(e) });
   }

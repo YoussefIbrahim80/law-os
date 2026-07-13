@@ -29,7 +29,7 @@ import { createClient } from "@/lib/supabase/server";
 import {
   normalizeExtraction,
   taskActionKey,
-  deadlineSourceKey,
+  deadlineSourceKeys,
   type MatchCandidate,
 } from "@/lib/ai/email-to-case";
 import { log, newRequestId } from "@/lib/log";
@@ -164,9 +164,11 @@ export async function POST(request: NextRequest) {
   //   2. this lookup then RE-POPULATES it from the tasks that genuinely exist ON THE NEW CASE.
   // Clearing first and re-deriving second means the ledger always describes THIS case, never a previous one.
   //
-  // Cross-language identity is deadlineSourceKey (due date + normalized quote — SOURCE fields, identical in
-  // both languages); the ledger's own key is taskActionKey (includes the title, so it is per-row). This
-  // route is the only place both are needed at once: read by one key, write by the other.
+  // Cross-language identity is the SOURCE key (due date + ordinal within that date — no model-written text,
+  // so it is identical in both languages); the ledger's own key is taskActionKey (it includes the title, so
+  // it is per-row). This route is the only place both are needed at once: read by one key, write by the
+  // other. The source key is a function of the WHOLE deadline list (the ordinal disambiguates obligations
+  // that share a date), so it is computed once for the array and read positionally — never per deadline.
   //
   // BEST-EFFORT BY DESIGN. A failure here must not fail the link — the link is the user's actual request,
   // and the guarantee against duplicates is 00019's unique index plus /apply's 23505 handler, not this.
@@ -196,10 +198,14 @@ export async function POST(request: NextRequest) {
             ((storedResult ?? {}) as { candidates?: MatchCandidate[] }).candidates ?? [];
           const extraction = normalizeExtraction(storedResult, { candidates: storedCandidates });
 
+          // sourceKeys[i] is the language-invariant key of deadlines[i]; taskActionKey(deadlines[i]) is the
+          // button THIS row offers for it. Walking them together is the whole translation: "a task with this
+          // source key already exists on the case" -> "mark this row's button applied".
+          const sourceKeys = deadlineSourceKeys(extraction.deadlines);
           const merged = new Set(appliedActions);
-          for (const d of extraction.deadlines) {
-            if (existingKeys.has(deadlineSourceKey(d))) merged.add(taskActionKey(d));
-          }
+          extraction.deadlines.forEach((d, i) => {
+            if (existingKeys.has(sourceKeys[i])) merged.add(taskActionKey(d));
+          });
 
           if (merged.size !== appliedActions.length) {
             const next = [...merged];

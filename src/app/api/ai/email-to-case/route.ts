@@ -133,14 +133,32 @@ function toActionKeys(v: unknown): string[] {
  * Feeding it the whole thread made the claim FALSE: a client CC'd three quoted replies down would be
  * announced as the sender, and their unrelated cases would be pushed onto the shortlist wearing a
  * fact badge. No From: line means no sender signal — the file number and the vector search still run.
+ *
+ * SEVERAL CLIENTS ON ONE ADDRESS = NO KNOWN CLIENT. clients.email is not unique (a family, a company's two
+ * subsidiaries and a shared office inbox all really do share an address), so the lookup can return more than
+ * one row. Taking rows[0] made the page's "Matches your client record for X" a COIN FLIP decided by whatever
+ * order Postgres happened to return — and this claim is the one thing on the page presented as certain. A
+ * fact the product asserts must not be chosen arbitrarily, so an ambiguous sender yields NO assertion.
+ *
+ * The CASES still go on the shortlist, because that half is still true whichever record is the right one:
+ * the sender is a party on all of them. So `clientIds` carries every match even when `knownClient` is null —
+ * the two return values answer different questions ("who is this?" vs "which cases is this address on?"),
+ * and only the first one can be ambiguous.
+ *
+ * `unresolved` (was `failed`) is why this reports THREE outcomes, not two. A null knownClient on its own is
+ * rendered by the page as the positive finding "no client record matches this sender" — so both an errored
+ * lookup and an ambiguous one would come out as a confident NO, which is the same class of lie in the other
+ * direction. The flag is what lets the page say "we could not establish this" instead, and it is set for
+ * BOTH cases because they are the same claim: we do not know who sent this. Only a clean single match, or a
+ * clean zero-row answer, is a fact.
  */
 async function lookupKnownClient(
   supabase: SupabaseClient,
   address: string | null,
   locale: string,
   rid: string
-): Promise<{ knownClient: KnownClient; clientIds: string[]; failed: boolean }> {
-  const none = { knownClient: null, clientIds: [], failed: false };
+): Promise<{ knownClient: KnownClient; clientIds: string[]; unresolved: boolean }> {
+  const none = { knownClient: null, clientIds: [], unresolved: false };
   if (!address) return none;
 
   // clients.email is not normalized on write, so a stored "Sara@Firm.ae" never equals the lowercased
@@ -150,20 +168,36 @@ async function lookupKnownClient(
   const safe = address.replace(/[%,()]/g, " ").trim();
   if (!safe) return none;
 
-  const { data, error } = await supabase.from("clients").select("id, name_en, name_ar, email").ilike("email", safe);
+  const { data, error } = await supabase
+    .from("clients")
+    .select("id, name_en, name_ar, email")
+    .ilike("email", safe)
+    // PostgREST guarantees no order without this. Even now that a multi-row hit asserts nothing, the rows
+    // feed the case shortlist (and its MAX_CASES_PER_CLIENT slicing), so an unordered read would make the
+    // same email produce different candidates on two consecutive runs.
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
   if (error) {
-    // Non-fatal: without it we lose one signal, not the feature. `failed` is reported so a caller can
+    // Non-fatal: without it we lose one signal, not the feature. `unresolved` is reported so a caller can
     // tell "this sender is nobody's client" (a fact) apart from "we could not look it up" (not a fact).
     log.warn("email_client_lookup_failed", { rid, code: error.code });
-    return { knownClient: null, clientIds: [], failed: true };
+    return { knownClient: null, clientIds: [], unresolved: true };
   }
   const rows = ((data ?? []) as { id: string; name_en: string | null; name_ar: string | null; email: string | null }[])
     .filter((r) => (r.email ?? "").trim().toLowerCase() === address);
   if (!rows.length) return none;
+  // AMBIGUOUS SENDER: more than one client record holds this address, so WHICH of them wrote the email is
+  // not knowable from the address alone. Naming one of them would be a guess wearing a fact's clothes.
+  // Withhold the identity, flag it as unresolved (so the page hedges instead of announcing "nobody"), and
+  // still return every id — the cases are on the shortlist either way (see the docblock).
+  if (rows.length > 1) {
+    log.warn("email_client_lookup_ambiguous", { rid, matches: rows.length });
+    return { knownClient: null, clientIds: rows.map((r) => r.id), unresolved: true };
+  }
   return {
     knownClient: { id: rows[0].id, name: localizedName(rows[0], locale) },
-    clientIds: rows.map((r) => r.id),
-    failed: false,
+    clientIds: [rows[0].id],
+    unresolved: false,
   };
 }
 
@@ -191,11 +225,12 @@ async function lookupKnownClient(
  *      this function ALWAYS returns whatever it found, with the flag set alongside. The page renders the
  *      "this list may be incomplete" banner ABOVE the candidates rather than instead of them. (The single
  *      exception is a failed hydrate, where there is genuinely nothing to render.)
- *   2. It covers the CLIENT lookup too, not just the case lookups (see `client.failed` below). When the
- *      clients query errors, knownClient is null — and null is exactly what "this sender is nobody's
+ *   2. It covers the CLIENT lookup too, not just the case lookups (see `client.unresolved` below). When the
+ *      clients query errors — or the sender's address is shared by several client records, so WHICH one sent
+ *      the email is unknowable — knownClient is null, and null is exactly what "this sender is nobody's
  *      client" looks like, so the page would assert a finding it never actually established. The flag is
- *      what lets the page WITHHOLD that claim. This is the §8 rule in general form: a failed lookup must
- *      never render as a fact, and "we could not check" is not "no".
+ *      what lets the page WITHHOLD that claim. This is the §8 rule in general form: a lookup that did not
+ *      resolve must never render as a fact, and "we could not check" is not "no".
  */
 async function buildCandidates(
   supabase: SupabaseClient,
@@ -240,10 +275,11 @@ async function buildCandidates(
   // --- 2. The SENDER's client record -> that client's cases. The From: address only; see lookupKnownClient.
   const senderAddress = extractSenderAddress(emailText);
   const client = await lookupKnownClient(supabase, senderAddress, locale, rid);
-  // A failed CLIENT lookup is a failed lookup. It costs us the sender signal (fewer candidates), but the
-  // damage it does if unreported is worse than that: knownClient=null then renders as the positive finding
-  // "no client record matches this address". Reporting it here is what lets the page withhold the claim.
-  if (client.failed) candidatesError = true;
+  // An UNRESOLVED client lookup (it errored, or the address is shared by several client records) travels on
+  // the same flag as a failed case probe. The damage if it went unreported is not the missing signal, it is
+  // the claim: knownClient=null renders as the positive finding "no client record matches this address".
+  // Reporting it here is what lets the page withhold that claim and say "we could not establish this".
+  if (client.unresolved) candidatesError = true;
   if (client.clientIds.length) {
     const { data, error } = await supabase
       .from("case_parties")
@@ -497,7 +533,7 @@ export async function POST(request: NextRequest) {
     } | null;
     if (priorRow?.result) {
       // Recomputed, not cached: a zero-token DB fact, and fresher than the stored one (the client may have
-      // been renamed since). A FAILED lookup is NOT allowed to overwrite the stored fact with null — it
+      // been renamed since). An UNRESOLVED lookup is NOT allowed to overwrite the stored fact with null — it
       // would turn an outage into "this sender is nobody's client", so it falls back to the row instead.
       const client = await lookupKnownClient(supabase, extractSenderAddress(capped), locale, rid);
 
@@ -510,7 +546,7 @@ export async function POST(request: NextRequest) {
       const extraction = normalizeExtraction(priorRow.result, {
         candidates: storedCandidates,
         truncated: (priorRow.result as { truncated?: unknown }).truncated === true,
-        ...(client.failed ? {} : { knownClient: client.knownClient }),
+        ...(client.unresolved ? {} : { knownClient: client.knownClient }),
       });
 
       const extractionId = priorRow.id;

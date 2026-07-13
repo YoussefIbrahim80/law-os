@@ -381,7 +381,17 @@ export function buildEmailContext(emailText: string, candidates: MatchCandidate[
 
 /** File numbers are formatted YYYY/NNN and are UNIQUE per tenant, so a quoted one is a fact, not a guess.
  *  Cheapest and highest-precision signal there is; it costs nothing and it runs first. */
-const RE_FILE_NUMBER = /\b(20\d{2})\s*\/\s*(\d{1,6})\b/g;
+/**
+ * ⚠️ The lookarounds are the whole point: without them this also matches the first two components of a
+ * slash-formatted DATE. "2026/08/12" would yield "2026/08", and if the firm happens to have a case numbered
+ * 2026/08 it is hydrated into the file_number tier — the tier the UI badges "File number quoted in the
+ * email" and presents as a FACT, and the tier that outranks every similarity score. A date silently
+ * promoted to a fact-badged case match is exactly the kind of confident wrongness this feature must not do.
+ *
+ * So: not preceded by "digit/" and not followed by "/digit" — a file number stands alone, a date component
+ * does not.
+ */
+const RE_FILE_NUMBER = /(?<!\d\s*\/\s*)\b(20\d{2})\s*\/\s*(\d{1,6})\b(?!\s*\/\s*\d)/g;
 
 export function extractFileNumbers(text: string): string[] {
   const out = new Set<string>();
@@ -485,28 +495,64 @@ export function taskActionKey(d: ExtractedDeadline): string {
 }
 
 /**
- * The LANGUAGE-INVARIANT identity of a deadline within one email. Two different things need two different
- * keys, and conflating them shipped a duplicate-task bug:
+ * The LANGUAGE-INVARIANT identity of every deadline in one email — the key 00019's UNIQUE index enforces.
  *
- *   taskActionKey     — identifies an action WITHIN ONE extraction row. It includes the title, which is
- *                       COMMENTARY, so it necessarily differs between the /en and /ar rows of the same email.
- *   deadlineSourceKey — identifies the REAL-WORLD OBLIGATION the email describes. It must therefore be built
- *                       only from SOURCE fields, which are the same whatever locale the reader used.
+ * Two different questions need two different keys, and conflating them shipped a duplicate-task bug:
  *
- * We persist one extraction row per (email, language) so EN and AR results coexist — which means the same
- * email produces two rows, each with its own apply-once ledger. Applying the same deadline from each row
- * created the SAME deadline on the case twice, once titled in English and once in Arabic. In a legal system
- * a duplicated deadline is a real hazard, so this key (plus a UNIQUE index in 00019 that enforces it in the
- * database, where the application cannot get it wrong) makes the second one impossible.
+ *   taskActionKey      — WHICH BUTTON in this extraction row? It includes the title, which is COMMENTARY, so
+ *                        it necessarily differs between the /en and /ar rows of the same email. That is fine:
+ *                        it only ever indexes actions within one row.
+ *   deadlineSourceKeys — WHICH REAL-WORLD OBLIGATION? This must be the same whatever locale the reader used,
+ *                        because the obligation is a fact about the email, not about who is reading it.
  *
- * Verified against live data before choosing the fields: across every EN/AR pair, dueDate was byte-identical
- * and the quote was identical once normalized (the model varied only its capitalisation). The title, as
- * expected, was never the same.
+ * ⚠️ THE MISTAKE THIS REPLACES, because it is the interesting one. The first version keyed on
+ * (dueDate + a hash of the model's verbatim quote). A code review showed that to be wrong in BOTH directions
+ * at once — which is what happens when you use a MODEL-EMITTED STRING as a database key:
+ *
+ *   TOO COARSE: an email saying "the memorandum must be filed and the fee paid by 12 August" yields two
+ *     distinct obligations that share a due date AND a quote. They collapsed onto one key, so the unique
+ *     index refused the second task while the route answered "Task created". A deadline that silently never
+ *     exists is worse than the duplicate the index was added to prevent.
+ *   TOO FRAGILE: normalizeExtraction blanks a quote it cannot verify verbatim against the source. If that
+ *     happened on one locale and not the other, the two keys diverged, the index did not fire, and the
+ *     cross-language duplicate came straight back.
+ *
+ * So the key no longer contains any text the model wrote. It is (dueDate, ordinal-within-that-date), where
+ * the ordinal is assigned by sorting the deadlines that share a date by their normalized quote:
+ *
+ *   - dueDate is model-INDEPENDENT in practice — verified against the live rows, it was byte-identical in
+ *     every EN/AR pair of the same email.
+ *   - Two obligations on the same date get ordinals 0 and 1, so both can be created. (Fixes TOO COARSE.)
+ *   - A date with only ONE deadline gets ordinal 0 whatever its quote says — including when the quote was
+ *     blanked on one locale and not the other. The quote can no longer break the match; it only orders
+ *     deadlines that share a date. (Fixes TOO FRAGILE.)
+ *
+ * Returns keys positionally aligned with `deadlines`.
  */
-export function deadlineSourceKey(d: ExtractedDeadline): string {
-  const date = d.dueDate === NOT_STATED ? "nodate" : d.dueDate;
-  const quote = normForMatch(d.quote);
-  return `${date}#${quote ? stableKey(quote) : "-"}`;
+export function deadlineSourceKeys(deadlines: ExtractedDeadline[]): string[] {
+  const byDate = new Map<string, number[]>();
+  deadlines.forEach((d, i) => {
+    const date = d.dueDate === NOT_STATED ? "nodate" : d.dueDate;
+    const bucket = byDate.get(date);
+    if (bucket) bucket.push(i);
+    else byDate.set(date, [i]);
+  });
+
+  const keys: string[] = new Array(deadlines.length).fill("");
+  for (const [date, idxs] of byDate) {
+    // Order the deadlines that share a date by their normalized quote — a SOURCE field, so the ordering is
+    // the same in both language runs. The index (a - b) is only a last-resort tiebreak for two deadlines that
+    // are identical in every source field, which normalizeExtraction has already deduped anyway.
+    const ordered = [...idxs].sort((a, b) => {
+      const qa = normForMatch(deadlines[a].quote);
+      const qb = normForMatch(deadlines[b].quote);
+      return qa < qb ? -1 : qa > qb ? 1 : a - b;
+    });
+    ordered.forEach((idx, ordinal) => {
+      keys[idx] = `${date}#${ordinal}`;
+    });
+  }
+  return keys;
 }
 
 /** Read a knownClient back off a stored row without trusting its shape. */

@@ -838,6 +838,13 @@
     "errorTask": "Could not create the task. Please try again.",
     "errorNotLinked": "Link the email to a case before creating a task.",
     "errorCaseNotFound": "That case no longer exists.",
-    "rateLimited": "You have made too many requests. Please wait {seconds} seconds and try again."
+    "rateLimited": "You have made too many requests. Please wait {seconds} seconds and try again.",
+    "deleteEmail": "Delete",
+    "deleteEmailTitle": "Delete this processed email?",
+    "deleteEmailBody": "This permanently removes the stored email text and its extraction. Tasks already created on a case are NOT deleted.",
+    "deleted": "Deleted",
+    "errorDelete": "Could not delete the email. Please try again.",
+    "errorMigrationRequired": "This feature needs a pending database update. Please contact your administrator.",
+    "clientLookupFailed": "Could not check your client records for this sender."
   }
 }
