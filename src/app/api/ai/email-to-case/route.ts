@@ -461,7 +461,11 @@ export async function POST(request: NextRequest) {
   //    EVIDENCE that a lawyer saw the cross-border notice, NOT a permission this route checks — deliberately,
   //    so a failed consent-record write never blocks a firm that has enabled AI. An operator must treat that
   //    row as an acceptance log, not as proof that every processed email had a matching per-user acknowledgment.
-  const { data: tenantRow, error: tenantErr } = await supabase.from("tenants").select("ai_enabled").maybeSingle();
+  const { data: tenantRow, error: tenantErr } = await supabase.from("tenants").select("id, ai_enabled").maybeSingle();
+  // ONE request-context line so every rid in this request's logs (including error lines that carry only the
+  // rid) is joinable to its tenant + user — without which a multi-tenant on-call cannot filter a firm's
+  // failures. tenant/user are ids only (no PII). See log.ts's stated purpose.
+  log.info("email_to_case_request", { rid, tenant: (tenantRow as { id?: string } | null)?.id, user: user.id });
   if (tenantErr) {
     const columnMissing = tenantErr.code === "42703" || tenantErr.code === "PGRST204" || tenantErr.code === "PGRST202";
     if (!columnMissing) {
