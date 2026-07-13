@@ -1442,11 +1442,18 @@ function EmailToCaseView({ locale }: { locale: string }) {
                       <div key={md.sourceKey} className="p-3 rounded-lg border bg-background">
                         <div className="flex items-start justify-between gap-3 flex-wrap">
                           <div className="flex-1 min-w-0">
-                            {/* COMMENTARY: the title is written for the lawyer (it becomes the task subject),
-                                so it follows the page — no contentDir. A BORROWED title is the OTHER language's
-                                (this run did not extract it); it is flagged below, never left to pass as the
-                                reader's own language. */}
-                            <p className="text-sm font-medium text-foreground">{md.title}</p>
+                            {/* A NATIVE title is commentary in the reader's language → inherit the page, no
+                                contentDir. A BORROWED title is, by definition, the OTHER language's (this run
+                                did not extract it), so it is known-foreign content and must lay out by its own
+                                script — otherwise an Arabic borrowed title on /en (or an English one on /ar)
+                                renders against the grain, trailing punctuation on the wrong end. It is flagged
+                                below either way, never left to pass as the reader's own language. */}
+                            <p
+                              className="text-sm font-medium text-foreground"
+                              dir={md.borrowed ? contentDir(md.title) : undefined}
+                            >
+                              {md.title}
+                            </p>
                             {md.borrowed && (
                               // Icon + text, never colour alone. title/aria-label carry the AI-translated note.
                               <p
