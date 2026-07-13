@@ -37,6 +37,7 @@ import {
   type SenderType,
 } from "@/lib/ai/email-to-case";
 import { contentDir, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
+import { SAMPLE_EMAIL_EN, SAMPLE_EMAIL_AR } from "@/lib/ai/email-samples";
 import { ConsentGate } from "@/components/ai/consent-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -342,7 +343,9 @@ function EmailToCaseView({ locale }: { locale: string }) {
    *  email read on /en are exactly where the §8 bilingual bugs lived. */
   const loadSample = (which: "en" | "ar") => {
     resetResult();
-    setEmailText(which === "en" ? t("sampleEnglish") : t("sampleArabic"));
+    // Imported, not translated: a sample email is content, and next-intl would parse its "Name <addr>"
+    // header as an ICU rich-text tag and render the key path instead. See lib/ai/email-samples.ts.
+    setEmailText(which === "en" ? SAMPLE_EMAIL_EN : SAMPLE_EMAIL_AR);
   };
 
   // Announce completion in the words the screen reader needs (deadline count + the match verdict).
