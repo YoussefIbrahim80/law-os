@@ -294,6 +294,14 @@ async function buildCandidates(
   //        But if the embedding CALL landed, it BILLED, so it is metered before anything else can go
   //        wrong — an unmetered paid call is exactly the denial-of-wallet hole §8 closed (the daily token
   //        cap is only a cap if every call feeds it).
+  //
+  //        GATE: skip the billed embedding probe AND the O(tenant-case-count) vector scan entirely when the
+  //        deterministic facts (quoted file numbers, the sender's own cases) have ALREADY filled the shortlist.
+  //        A similarity hit is a strictly LOWER tier than either, so it could never displace them, and its only
+  //        other role (ordering within a tier) is moot when the tier is full of exact facts — which order
+  //        deterministically without a score. This spares a paid call + a full-corpus scan on the common
+  //        "email quotes its own file number / is from a known client" path, on the synchronous request path.
+  if (picked.size < EMAIL_MATCH_COUNT)
   try {
     const emb = await openai.embeddings.create(
       {
@@ -447,6 +455,12 @@ export async function POST(request: NextRequest) {
   //    firm's confirmed consent, so this fails CLOSED: only the narrow pre-migration "column/function does
   //    not exist" codes bootstrap open. Any OTHER read error means we cannot CONFIRM consent, and
   //    "we could not check" is not "yes".
+  //
+  //    THE CONSENT MODEL, stated so it is not over-relied upon: firm-level tenants.ai_enabled is the SOLE hard
+  //    gate on spending. The per-USER user_ai_consent row (written best-effort by the consent-gate banner) is
+  //    EVIDENCE that a lawyer saw the cross-border notice, NOT a permission this route checks — deliberately,
+  //    so a failed consent-record write never blocks a firm that has enabled AI. An operator must treat that
+  //    row as an acceptance log, not as proof that every processed email had a matching per-user acknowledgment.
   const { data: tenantRow, error: tenantErr } = await supabase.from("tenants").select("ai_enabled").maybeSingle();
   if (tenantErr) {
     const columnMissing = tenantErr.code === "42703" || tenantErr.code === "PGRST204" || tenantErr.code === "PGRST202";
@@ -515,6 +529,19 @@ export async function POST(request: NextRequest) {
       .maybeSingle();
     if (priorErr) {
       // NEVER fall through into a paid call on a DB blip: that turns a transient read error into money.
+      // But distinguish a MISSING 00018 (no grounding_hash column: 42703/PGRST204/PGRST202) from a transient
+      // fault. The column gap is permanent and operator-only — answering "try again shortly" invites a retry
+      // that can never heal, the exact lie /apply's migration_required path exists to avoid. The page maps
+      // migration_required to a non-retry "needs a pending update" message.
+      const columnMissing =
+        priorErr.code === "42703" || priorErr.code === "PGRST204" || priorErr.code === "PGRST202";
+      if (columnMissing) {
+        log.error("idempotency_lookup_columns_missing", { rid, code: priorErr.code });
+        return Response.json(
+          { error: "This feature needs a pending database update. Please contact your administrator.", code: "migration_required" },
+          { status: 503 }
+        );
+      }
       log.error("idempotency_lookup_failed", { rid, code: priorErr.code });
       return Response.json(
         { error: "The database is temporarily unavailable. Please try again shortly.", code: "db_unavailable", retryAfter: 15 },
@@ -607,6 +634,16 @@ export async function POST(request: NextRequest) {
       .eq("language", locale)
       .order("created_at", { ascending: false });
     if (priorsErr) {
+      // Same as the non-force read: a missing 00018 column is a permanent operator fault, not a transient blip.
+      const columnMissing =
+        priorsErr.code === "42703" || priorsErr.code === "PGRST204" || priorsErr.code === "PGRST202";
+      if (columnMissing) {
+        log.error("supersede_state_lookup_columns_missing", { rid, code: priorsErr.code });
+        return Response.json(
+          { error: "This feature needs a pending database update. Please contact your administrator.", code: "migration_required" },
+          { status: 503 }
+        );
+      }
       log.error("supersede_state_lookup_failed", { rid, code: priorsErr.code });
       return Response.json(
         { error: "The database is temporarily unavailable. Please try again shortly.", code: "db_unavailable", retryAfter: 15 },

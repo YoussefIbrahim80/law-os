@@ -571,7 +571,10 @@ function EmailToCaseView({ locale }: { locale: string }) {
         const { data, error: err } = await supabase
           .from("ai_email_extractions")
           .select("id, result")
-          .eq("grounding_hash", hash);
+          .eq("grounding_hash", hash)
+          // Normally 2 rows (en/ar); bound it defensively so an accumulation of duplicate (hash, language)
+          // rows from a concurrent-insert race can't make this fan-out read (and its per-row normalize) grow.
+          .limit(24);
         if (!active) return;
         if (err || !data) throw err ?? new Error("siblings load returned no data");
         const sources = (data as SiblingRow[])

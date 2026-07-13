@@ -93,7 +93,10 @@ export async function reconcileAppliedActions(
   let query = supabase
     .from("ai_email_extractions")
     .select("id, result, applied_actions")
-    .eq("grounding_hash", groundingHash);
+    .eq("grounding_hash", groundingHash)
+    // Normally 2 sibling rows (en/ar); bound it defensively against an accumulation of duplicate
+    // (hash, language) rows from a concurrent-insert race.
+    .limit(24);
   if (rowIds) query = query.in("id", rowIds);
   const { data, error: rowsErr } = await query;
   if (rowsErr) {
