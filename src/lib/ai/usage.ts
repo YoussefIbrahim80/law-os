@@ -46,13 +46,23 @@ export async function recordUsage(
   reviewId?: string | null
 ): Promise<void> {
   try {
-    await supabase.rpc("record_ai_usage", {
+    // supabase-js RETURNS the PostgREST error rather than throwing it, so ignoring it here made a failing
+    // ledger completely silent: every write would no-op, ai_tokens_used_today would keep reading 0, and
+    // the daily token cap — the only dollar ceiling on this app — would quietly become a no-op that nobody
+    // noticed until the invoice. Same gate-open logging as isOverDailyTokenCap, and still never throws: a
+    // ledger write must not be able to fail a user's request.
+    const { error } = await supabase.rpc("record_ai_usage", {
       p_action: action,
       p_model: model,
       p_prompt_tokens: usage?.prompt_tokens ?? 0,
       p_completion_tokens: usage?.completion_tokens ?? 0,
       p_review_id: reviewId ?? null,
     });
+    if (error) {
+      const preMigration = error.code === "42883" || error.code === "42P01" || error.code === "PGRST202";
+      if (preMigration) log.warn("record_usage_unavailable_pre_migration", { action, code: error.code });
+      else log.error("record_usage_failed_cap_blind", { action, code: error.code, msg: error.message });
+    }
   } catch (e) {
     log.warn("record_usage_failed", { action, err: e instanceof Error ? e.message : String(e) });
   }
@@ -73,5 +83,53 @@ export async function recordAudit(
     });
   } catch (e) {
     log.warn("record_audit_failed", { action, err: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/** Feature-tagged audit (00018 generalized the §8 table with a `feature` column). Use this for any AI
+ *  feature other than contract review — the rows are otherwise indistinguishable in the audit view.
+ *  Best-effort, like recordAudit: an audit write must never fail a user's request. */
+export async function recordFeatureAudit(
+  supabase: SupabaseClient,
+  feature: string,
+  action: string,
+  entityId?: string | null,
+  documentId?: string | null
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("record_ai_audit", {
+      p_feature: feature,
+      p_action: action,
+      p_entity_id: entityId ?? null,
+      p_document_id: documentId ?? null,
+    });
+    if (error) {
+      const preMigration =
+        error.code === "42883" || error.code === "42P01" || error.code === "PGRST202";
+      if (preMigration) {
+        // 00018 is not applied yet. §8 used to write its trail through 00016's record_contract_review_audit,
+        // which IS applied — so routing §8 through this function would otherwise SILENTLY stop recording the
+        // audit trail §8 was specifically hardened to guarantee. Fall back to the old writer rather than
+        // degrade a shipped compliance feature on a partially-migrated deploy.
+        log.warn("audit_pre_migration_fallback", { feature, action, code: error.code });
+        if (feature === "contract_review") {
+          await recordAudit(
+            supabase,
+            action as "generate" | "view" | "export" | "download" | "delete",
+            entityId,
+            documentId
+          );
+        }
+      } else {
+        // An audit trail you advertise but never write is worse than none — make the failure loud.
+        log.error("record_feature_audit_failed", { feature, action, code: error.code });
+      }
+    }
+  } catch (e) {
+    log.warn("record_feature_audit_threw", {
+      feature,
+      action,
+      err: e instanceof Error ? e.message : String(e),
+    });
   }
 }
