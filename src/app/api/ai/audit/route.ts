@@ -11,13 +11,13 @@
 
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { recordFeatureAudit } from "@/lib/ai/usage";
+import { AI_COMPLIANCE_FEATURES, recordFeatureAudit } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 export const maxDuration = 15;
 
-/** Both allow-listed: a compliance ledger must not accept arbitrary strings from the browser. */
-const ALLOWED_FEATURES = new Set(["contract_review", "email_to_case"]);
+/** Both allow-listed: a compliance ledger must not accept arbitrary strings from the browser. The feature
+ *  allow-list is shared with /api/ai/consent (AI_COMPLIANCE_FEATURES) so the two cannot drift apart. */
 const ALLOWED_ACTIONS = new Set(["view", "export"]);
 
 export async function POST(request: NextRequest) {
@@ -26,7 +26,7 @@ export async function POST(request: NextRequest) {
     | null;
 
   const feature =
-    typeof body?.feature === "string" && ALLOWED_FEATURES.has(body.feature) ? body.feature : null;
+    typeof body?.feature === "string" && AI_COMPLIANCE_FEATURES.has(body.feature) ? body.feature : null;
   const action =
     typeof body?.action === "string" && ALLOWED_ACTIONS.has(body.action) ? body.action : null;
   const entityId = typeof body?.entityId === "string" && body.entityId ? body.entityId : null;

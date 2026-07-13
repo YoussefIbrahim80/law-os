@@ -511,7 +511,16 @@ function EmailToCaseView({ locale }: { locale: string }) {
       // (b) APPLIED — which of those obligations already have a task on the linked case.
       const applied = await fetchAppliedSourceKeys(linked, hash);
       if (!active) return;
-      setAppliedLoad(linked && applied ? { caseId: linked, hash, keys: applied } : null);
+      // applied === null means the tasks READ FAILED (an empty Set means "no case / nothing applied"). On a
+      // read failure KEEP the last-known appliedLoad rather than nulling it — otherwise a transient blip on a
+      // background reload re-arms every "Task created" button as "Create task". The tagged memo already ignores
+      // a last-known set that does not match the current (case, email), so leaving it in place is safe.
+      if (linked && applied) {
+        setAppliedLoad({ caseId: linked, hash, keys: applied });
+      } else if (!linked) {
+        setAppliedLoad(null); // genuinely no linked case -> nothing is applied
+      }
+      // else: linked but applied === null (a read error) -> leave the last-known set in place.
     })();
 
     return () => {
@@ -1832,7 +1841,7 @@ function messageForError(res: Response, data: unknown, t: ReturnType<typeof useT
     ai_disabled: "errorAiDisabled",
     rate_limit_unavailable: "errorRateLimitUnavailable",
     consent_unavailable: "errorRateLimitUnavailable",
-    token_cap_reached: "errorTokenCap",
+    // token_cap_reached is handled ABOVE — it is a 429 decided by code before this map is ever consulted.
     db_unavailable: "errorDbUnavailable",
     missing_input: "errorMissingInput",
     not_found: "errorLoad",

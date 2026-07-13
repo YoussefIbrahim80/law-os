@@ -15,6 +15,7 @@
 
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { AI_COMPLIANCE_FEATURES } from "@/lib/ai/usage";
 import { log } from "@/lib/log";
 
 export const runtime = "nodejs";
@@ -22,14 +23,14 @@ export const maxDuration = 15;
 
 const NOTICE_VERSION = "v1";
 
-/** Allow-list rather than free text: `feature` lands in a compliance record, so a typo (or an injected
- *  value) must not silently create a phantom feature that nobody audits. */
-const ALLOWED_FEATURES = new Set(["contract_review", "email_to_case"]);
+// Allow-list rather than free text: `feature` lands in a compliance record, so a typo (or an injected value)
+// must not silently create a phantom feature that nobody audits. AI_COMPLIANCE_FEATURES is shared with
+// /api/ai/audit (see usage.ts) so the consent surface and the audit surface cannot drift apart.
 
 export async function POST(request: NextRequest) {
   const body = (await request.json().catch(() => null)) as { feature?: unknown } | null;
   const feature =
-    typeof body?.feature === "string" && ALLOWED_FEATURES.has(body.feature) ? body.feature : null;
+    typeof body?.feature === "string" && AI_COMPLIANCE_FEATURES.has(body.feature) ? body.feature : null;
   if (!feature) {
     return Response.json({ error: "Unknown feature.", code: "bad_feature" }, { status: 400 });
   }

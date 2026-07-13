@@ -16,6 +16,12 @@ export const DAILY_TOKEN_CAP =
     ? Number(process.env.AI_TENANT_DAILY_TOKEN_CAP)
     : 2_000_000;
 
+/** The AI features that carry a per-user CONSENT record and an ACCESS AUDIT trail (§8 contract_review, §9
+ *  email_to_case). ONE allow-list, shared by /api/ai/consent and /api/ai/audit, so a new AI feature is opted
+ *  into the compliance surface in a SINGLE place: a feature present in one route's list but not the other's
+ *  would silently accept consent it never audits, or record audit events it never took consent for. */
+export const AI_COMPLIANCE_FEATURES = new Set(["contract_review", "email_to_case"]);
+
 type Usage = { prompt_tokens?: number; completion_tokens?: number } | null | undefined;
 
 /** True if the tenant has ALREADY exceeded its daily token budget. Best-effort: on an RPC error, or

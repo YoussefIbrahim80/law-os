@@ -8,9 +8,13 @@
 // passes; the feature migrations are surfaced (migrationsComplete) but do not fail the probe, since the
 // routes degrade gracefully until they are applied.
 //
-// EVERY migration a route depends on must be probed here, or the probe is worse than none: 00019 was missing
-// from this map while /apply hard-fails without it, so the one deploy where every Create-task click is broken
-// was also the deploy that reported migrationsComplete: true.
+// EVERY migration that adds a PROBEABLE schema object (a table or a column) a route depends on must be probed
+// here, or the probe is worse than none: 00019 was missing from this map while /apply hard-fails without it, so
+// the one deploy where every Create-task click is broken was also the deploy that reported migrationsComplete:
+// true. NOTE the limit of the technique, though: §9's later migrations 00020 (prune fn), 00021 (link triggers)
+// and 00022 (grant lockdown) add FUNCTIONS, TRIGGERS and GRANTS — behavioural, not shape. PostgREST cannot
+// introspect them (pg_catalog is not exposed) and they have no table/column to head-count, so they are verified
+// from the migration checklist at deploy. migrationsComplete does NOT — and cannot — speak for them.
 //
 // The detailed check map is disclosure-sensitive (config posture), so anonymous callers get ONLY { ok };
 // the full body requires the x-health-secret header (= EMBED_CORPUS_SECRET). The DB/migration probe is

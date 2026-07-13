@@ -22,7 +22,7 @@
 // failure: it means the sibling-language row already created this task, so we report it as created.
 //
 // ERROR CODES: missing_input(400) unauthenticated(401) not_found(404) not_linked(409)
-//              already_applied(409) bad_action(400) migration_required(503) db_unavailable(503)
+//              bad_action(400) migration_required(503) db_unavailable(503)
 
 import { after } from "next/server";
 import type { NextRequest } from "next/server";
@@ -34,6 +34,7 @@ import {
   MAX_TASK_TITLE_CHARS,
   type MatchCandidate,
 } from "@/lib/ai/email-to-case";
+import { TASK_SOURCE_FEATURE, toActionKeys } from "@/lib/ai/email-to-case-ledger";
 import { truncate } from "@/lib/ai/grounding";
 import { isNotStated } from "@/lib/ai/bidi";
 import { log, newRequestId } from "@/lib/log";
@@ -41,10 +42,6 @@ import { recordFeatureAudit } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 export const maxDuration = 15;
-
-/** tasks.source_feature for everything this feature creates. Must match the value /confirm looks tasks up
- *  by, and the value 00019's partial unique index is predicated on (source_feature IS NOT NULL). */
-const TASK_SOURCE_FEATURE = "email_to_case";
 
 /** Postgres unique_violation. The only "error" here that means the desired state already exists. */
 const PG_UNIQUE_VIOLATION = "23505";
@@ -126,18 +123,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // applied_actions is the idempotency marker. Without it a page reload (or a double click, or a retried
-  // request) creates the SAME deadline as a second task on the case, and duplicate deadlines are how a
-  // firm ends up doing the work twice or trusting the wrong date.
-  const applied: string[] = Array.isArray(stored.applied_actions)
-    ? (stored.applied_actions as unknown[]).filter((v): v is string => typeof v === "string")
-    : [];
-  if (applied.includes(actionKey)) {
-    return Response.json(
-      { error: "That task has already been created.", code: "already_applied", appliedActions: applied },
-      { status: 409 }
-    );
-  }
+  // applied_actions is only ADVISORY now — the real duplicate guard is 00019's unique index (below). We
+  // deliberately do NOT pre-check it to 409 "already applied": the ledger is per-row and can be STALE after a
+  // relink (a sibling row keeps the OLD case's markers until /confirm's best-effort reconcile catches up), so
+  // a pre-check would refuse a task the lawyer legitimately needs on the corrected case — over a marker that
+  // no longer describes any task on the linked case. Instead we always attempt the insert; if the obligation
+  // is truly already a task, the index turns it into a benign 23505 that we report as created. We still read
+  // the ledger to keep marking it — the UI reads the tasks table (not this) for applied-state, but a coherent
+  // ledger keeps /confirm's reconcile baseline honest.
+  const applied = toActionKeys(stored.applied_actions);
 
   // RE-DERIVE the action from the STORED row. The request body carries only WHICH action, never WHAT it
   // does — so a caller cannot smuggle a title, a due date or a different case through this endpoint.
@@ -149,14 +143,14 @@ export async function POST(request: NextRequest) {
   }
 
   // The DEADLINE behind the action, not just the action. The action carries the display fields; the
-  // deadline carries the SOURCE identity — the language-invariant key that the /en row and the /ar row both
-  // compute to the same value, which is what 00019's unique index compares.
+  // deadline carries the SOURCE identity — the (due date, quote) key that the /en row and the /ar row both
+  // compute to the same value for the same obligation, which is what 00019's unique index compares.
   //
-  // The key is a property of the deadline's PLACE IN THE WHOLE LIST, not of the deadline alone: two
-  // obligations quoted from one sentence share a due date and are told apart only by their ordinal within
-  // that date (deadlineSourceKeys). So the key cannot be computed from one row in isolation — derive the
-  // whole array and index into it. If the actionKey does not resolve, answer the same "not available" the
-  // lookup above gives rather than inserting a task with no provenance (which would sit OUTSIDE the index).
+  // The key can depend on the WHOLE LIST, not the deadline alone: two obligations quoted from one sentence
+  // share a due date AND a quote, and are told apart only by an ordinal tiebreak within that (date, quote)
+  // group (deadlineSourceKeys). So derive the whole array and index into it. If the actionKey does not
+  // resolve, answer the same "not available" the lookup above gives rather than inserting a task with no
+  // provenance (which would sit OUTSIDE the index).
   const sourceKeys = deadlineSourceKeys(extraction.deadlines);
   const deadlineIndex = extraction.deadlines.findIndex((d) => taskActionKey(d) === actionKey);
   if (deadlineIndex < 0) {
@@ -170,9 +164,10 @@ export async function POST(request: NextRequest) {
   //
   // The three source_* columns are the task's PROVENANCE, and they are what 00019's partial unique index
   // (tenant_id, case_id, source_feature, source_hash, source_key) is built on: one case + one source email
-  // + one real-world deadline = at most one task, enforced by the DATABASE. source_key is deliberately
-  // language-invariant (due date + ordinal within that date — no model-written text), so the /ar row's
-  // insert collides with the /en row's.
+  // + one real-world deadline = at most one task, enforced by the DATABASE. source_key is the deadline's
+  // (due date, quote) identity — the quote is a SOURCE field the model copies verbatim from the one-language
+  // email, so the /en and /ar runs of the same obligation compute the same key and collide. A drifted quote
+  // fails SAFE (a distinct key -> a duplicate task the lawyer deletes), never a wrong collision that hides one.
   // NOTE: grounding_hash is written by the extraction route on every row, so it is never null in practice;
   // were it ever null, the index would not fire (NULLs are distinct in a unique index) and the sibling-row
   // guard in /confirm would be the only line of defence. It is not a case the app can produce.
@@ -232,11 +227,11 @@ export async function POST(request: NextRequest) {
     log.info("apply_task_duplicate_of_sibling_language", { rid, code: PG_UNIQUE_VIOLATION });
   }
 
-  // Mark the action applied. Read-modify-write is acceptable here: the 409 above already blocks the
-  // double-apply this could otherwise race with, and both writers would be the same user on the same row.
-  // (And the ledger is no longer the thing that PREVENTS a duplicate — the unique index is. The ledger's
-  // job is only to keep the UI honest about what already exists.)
-  const appliedActions = [...applied, actionKey];
+  // Mark the action applied. Read-modify-write is fine: a concurrent double-apply is made harmless by the
+  // unique index (one inserts, the other 23505s), and both writers are the same user on the same row. The
+  // ledger no longer PREVENTS a duplicate — the index does — its only job is to keep /confirm's reconcile
+  // baseline honest. Append idempotently so a repeat apply cannot grow the array with the same key twice.
+  const appliedActions = applied.includes(actionKey) ? applied : [...applied, actionKey];
   const { error: markErr } = await supabase
     .from("ai_email_extractions")
     .update({ applied_actions: appliedActions })

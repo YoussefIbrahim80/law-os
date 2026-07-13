@@ -495,6 +495,24 @@ export function taskActionKey(d: ExtractedDeadline): string {
 }
 
 /**
+ * A compact, deterministic token for a deadline's QUOTE — the per-OBLIGATION half of its source key.
+ * FNV-1a over the normalized quote: identical in Node and the browser (no crypto import), and short enough to
+ * sit comfortably in tasks.source_key. Collisions only ever have to be avoided within a single (date) bucket,
+ * which holds one or two deadlines, so a 32-bit hash is ample. A blank/unverifiable quote (normalizeExtraction
+ * blanks a quote it cannot find verbatim in the source) hashes to a stable constant, so those deadlines fall
+ * back to (date, ordinal) behaviour rather than one blanked quote throwing off another obligation's token.
+ */
+function quoteToken(quote: string): string {
+  const norm = normForMatch(quote);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < norm.length; i++) {
+    h ^= norm.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+/**
  * The LANGUAGE-INVARIANT identity of every deadline in one email — the key 00019's UNIQUE index enforces.
  *
  * Two different questions need two different keys, and conflating them shipped a duplicate-task bug:
@@ -505,53 +523,48 @@ export function taskActionKey(d: ExtractedDeadline): string {
  *   deadlineSourceKeys — WHICH REAL-WORLD OBLIGATION? This must be the same whatever locale the reader used,
  *                        because the obligation is a fact about the email, not about who is reading it.
  *
- * ⚠️ THE MISTAKE THIS REPLACES, because it is the interesting one. The first version keyed on
- * (dueDate + a hash of the model's verbatim quote). A code review showed that to be wrong in BOTH directions
- * at once — which is what happens when you use a MODEL-EMITTED STRING as a database key:
+ * ⚠️ THIS KEY HAS BEEN WRONG TWICE; the whole arc is here because the reasoning is the lesson.
  *
- *   TOO COARSE: an email saying "the memorandum must be filed and the fee paid by 12 August" yields two
- *     distinct obligations that share a due date AND a quote. They collapsed onto one key, so the unique
- *     index refused the second task while the route answered "Task created". A deadline that silently never
- *     exists is worse than the duplicate the index was added to prevent.
- *   TOO FRAGILE: normalizeExtraction blanks a quote it cannot verify verbatim against the source. If that
- *     happened on one locale and not the other, the two keys diverged, the index did not fire, and the
- *     cross-language duplicate came straight back.
+ * v1 keyed on (dueDate + a hash of the model's verbatim quote). Wrong in BOTH directions: TOO COARSE (two
+ * obligations quoted from one sentence share a date AND a quote, collapse onto one key, and the second task
+ * is silently refused) and TOO FRAGILE (normalizeExtraction blanks a quote it cannot verify; blanked on one
+ * locale only, the two keys diverge and the cross-language duplicate returns).
  *
- * So the key no longer contains any text the model wrote. It is (dueDate, ordinal-within-that-date), where
- * the ordinal is assigned by sorting the deadlines that share a date by their normalized quote:
+ * v2 removed the quote entirely: (dueDate, DENSE-ordinal-within-that-date), the ordinal assigned by sorting
+ * the same-date deadlines by quote. That fixed the two v1 modes but introduced a WORSE one — because a dense
+ * rank is a property of the GROUP, not of the deadline. When the two language runs extract a different NUMBER
+ * of same-date deadlines (the exact model inconsistency mergeDeadlines exists to absorb), the ordinals shift
+ * under each other: the /en run's second obligation and the /ar run's first both land on `date#0`, so on /ar
+ * a genuinely distinct filing date is DROPPED from the view and its twin is shown twice — while at the task
+ * layer the same collision either refuses a real second task or lets a true duplicate through. A dropped legal
+ * deadline is the one outcome this whole subsystem exists to prevent, so v2 was the most dangerous of the three.
  *
- *   - dueDate is model-INDEPENDENT in practice — verified against the live rows, it was byte-identical in
- *     every EN/AR pair of the same email.
- *   - Two obligations on the same date get ordinals 0 and 1, so both can be created. (Fixes TOO COARSE.)
- *   - A date with only ONE deadline gets ordinal 0 whatever its quote says — including when the quote was
- *     blanked on one locale and not the other. The quote can no longer break the match; it only orders
- *     deadlines that share a date. (Fixes TOO FRAGILE.)
+ * v3 (this version) keys on the quote again — but as what it actually is: a SOURCE field. The model quotes
+ * verbatim from a ONE-language email, so the SAME obligation carries the SAME quote in the /en and the /ar
+ * run; the quote is a per-OBLIGATION fact, not a per-reader one — exactly the invariant a cross-language key
+ * needs. So the key is (dueDate, quoteToken), and an ordinal survives ONLY as a tiebreak among deadlines that
+ * share BOTH a date and a quote (v1's "two obligations, one quoted sentence" case). This is not invariant in
+ * the absolute — a drifted or one-sided-blanked quote still diverges — but it now fails in the SAFE direction:
+ * distinct obligations always get distinct keys (never dropped, never wrongly refused), and the residual
+ * failure is a benign DUPLICATE task a lawyer deletes, never a hidden obligation. For a deadline product,
+ * "occasionally one task too many" beats "occasionally one filing date too few".
  *
  * Returns keys positionally aligned with `deadlines`.
  */
 export function deadlineSourceKeys(deadlines: ExtractedDeadline[]): string[] {
-  const byDate = new Map<string, number[]>();
+  const keys: string[] = new Array(deadlines.length).fill("");
+  // The ordinal is a TIEBREAK WITHIN a (date, quoteToken) group, never a rank over the whole date. Two
+  // deadlines with the same date and the same quote (v1's "two obligations, one quoted sentence") still get
+  // distinct keys so both can become tasks; a deadline with a distinct quote is unaffected by how many
+  // others share its date — which is what makes the key stable when the two language runs find different counts.
+  const groupSeen = new Map<string, number>();
   deadlines.forEach((d, i) => {
     const date = d.dueDate === NOT_STATED ? "nodate" : d.dueDate;
-    const bucket = byDate.get(date);
-    if (bucket) bucket.push(i);
-    else byDate.set(date, [i]);
+    const group = `${date}#${quoteToken(d.quote)}`;
+    const n = groupSeen.get(group) ?? 0;
+    groupSeen.set(group, n + 1);
+    keys[i] = n === 0 ? group : `${group}#${n}`;
   });
-
-  const keys: string[] = new Array(deadlines.length).fill("");
-  for (const [date, idxs] of byDate) {
-    // Order the deadlines that share a date by their normalized quote — a SOURCE field, so the ordering is
-    // the same in both language runs. The index (a - b) is only a last-resort tiebreak for two deadlines that
-    // are identical in every source field, which normalizeExtraction has already deduped anyway.
-    const ordered = [...idxs].sort((a, b) => {
-      const qa = normForMatch(deadlines[a].quote);
-      const qb = normForMatch(deadlines[b].quote);
-      return qa < qb ? -1 : qa > qb ? 1 : a - b;
-    });
-    ordered.forEach((idx, ordinal) => {
-      keys[idx] = `${date}#${ordinal}`;
-    });
-  }
   return keys;
 }
 
@@ -791,11 +804,19 @@ export function normalizeExtraction(
     ? "client"
     : coerceEnum(r.senderType, SENDER_TYPES, "other");
 
+  // Coerce a "not stated" answer to the canonical NOT_STATED sentinel, the same as senderEmail above — these
+  // are SOURCE fields, but a MISSING one is commentary the UI localizes (displayNotStated). Without this, the
+  // model's literal (an English "not stated", or an Arabic variant) leaks verbatim onto the other locale's page.
+  const senderNameRaw = str(r.senderName);
+  const senderName = isNotStated(senderNameRaw) ? NOT_STATED : senderNameRaw;
+  const subjectRaw = str(r.subject);
+  const subject = isNotStated(subjectRaw) ? NOT_STATED : subjectRaw;
+
   return {
-    senderName: str(r.senderName),
+    senderName,
     senderEmail,
     senderType,
-    subject: str(r.subject),
+    subject,
     summary: str(r.summary),
     intent: coerceEnum(r.intent, EMAIL_INTENTS, "general"),
     deadlines,
