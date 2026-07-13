@@ -29,11 +29,13 @@ import { createClient } from "@/lib/supabase/client";
 import { getCasesByIds, type CaseListItem } from "@/lib/supabase/queries";
 import {
   MIN_EMAIL_CHARS,
+  mergeDeadlines,
   normalizeExtraction,
-  taskActionKey,
+  type DeadlineSource,
   type EmailExtraction,
   type MatchCandidate,
   type MatchSource,
+  type MergedDeadline,
   type SenderType,
 } from "@/lib/ai/email-to-case";
 import { contentDir, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
@@ -72,6 +74,7 @@ import {
   Hash,
   AtSign,
   GitCompare,
+  Languages,
   ChevronRight,
   ChevronLeft,
   BarChart3,
@@ -110,6 +113,9 @@ const VIA_CLASS: Record<MatchSource, string> = {
 /** Radio value for the explicit "leave this email unlinked" choice (distinct from "nothing selected"). */
 const NO_LINK_VALUE = "__no_link__";
 
+/** A stable empty set for the derived applied-keys, so an un-loaded/stale state keeps a constant identity. */
+const EMPTY_KEYS: Set<string> = new Set();
+
 // ---------------------------------------------------------------------------------------------
 // Row types (what we actually select from the DB)
 // ---------------------------------------------------------------------------------------------
@@ -120,6 +126,16 @@ interface HistoryRow {
   matched_case_id: string | null;
   created_at: string;
   applied_actions: string[] | null;
+  // The email's identity ACROSS its language rows. Carried so a reopened row can union its deadlines with
+  // its siblings (they share (tenant_id, grounding_hash)) and read the tasks table by source_hash.
+  grounding_hash: string | null;
+}
+
+/** A language row of one email, as read for the deadline UNION: this row plus every sibling sharing its
+ *  (tenant_id, grounding_hash). Only the fields the merge needs. */
+interface SiblingRow {
+  id: string;
+  result: Record<string, unknown> | null;
 }
 
 interface Stats {
@@ -159,8 +175,22 @@ function EmailToCaseView({ locale }: { locale: string }) {
   const [selection, setSelection] = useState<string>(""); // caseId | NO_LINK_VALUE | "" (nothing chosen)
   const [linkedCaseId, setLinkedCaseId] = useState<string | null>(null);
   const [linking, setLinking] = useState(false);
-  const [appliedKeys, setAppliedKeys] = useState<Set<string>>(new Set());
-  const [applyingKey, setApplyingKey] = useState<string | null>(null);
+  // DEADLINES ARE UNIONED ACROSS THE EMAIL'S LANGUAGE ROWS, and applied-state is read from the tasks table
+  // (language-invariant), NOT this row's per-language ledger. A deadline is a fact about the EMAIL, not about
+  // who is reading it, so one only the OTHER language's run caught is still shown (borrowed). See the
+  // deadlines effect below.
+  const [groundingHash, setGroundingHash] = useState<string | null>(null);
+  // The two ASYNC-LOADED halves of the deadlines section, each TAGGED with the (email, case) it belongs to.
+  // The derivations below ignore a load whose tag does not match the current context, so a stale response is
+  // dropped WITHOUT a synchronous setState in the effect (which cascades renders and the linter forbids).
+  const [siblingLoad, setSiblingLoad] = useState<{ hash: string; sources: DeadlineSource[] } | null>(null);
+  const [appliedLoad, setAppliedLoad] = useState<
+    { caseId: string; hash: string; keys: Set<string> } | null
+  >(null);
+  // Optimistic: sourceKeys the lawyer just applied this session, so the button settles before the re-read.
+  const [optimisticApplied, setOptimisticApplied] = useState<Set<string>>(new Set());
+  // Re-entry guard, PER sourceKey (not a scalar): two different deadlines can be in flight at once.
+  const [applyingSourceKeys, setApplyingSourceKeys] = useState<Set<string>>(new Set());
 
   // page-level
   const [error, setError] = useState<string | null>(null);
@@ -204,7 +234,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
   }> => {
     const { data, error: err } = await supabase
       .from("ai_email_extractions")
-      .select("id, result, matched_case_id, created_at, applied_actions")
+      .select("id, result, matched_case_id, created_at, applied_actions, grounding_hash")
       .eq("language", locale)
       .order("created_at", { ascending: false })
       .limit(20);
@@ -366,6 +396,129 @@ function EmailToCaseView({ locale }: { locale: string }) {
     };
   }, [linkedCaseId, candidates, knownCases, supabase]);
 
+  /**
+   * The AUTHORITATIVE applied-state of every deadline: does a task already exist on `caseId` for it?
+   *
+   * Answered by the TASKS TABLE, not this row's per-language applied_actions ledger. A task this feature
+   * created carries (source_feature='email_to_case', source_hash=<email grounding_hash>, source_key=<the
+   * deadline's language-invariant key>), so a task made from the /en row and one that would be made from the
+   * /ar row of the SAME email collide on the same (source_hash, source_key). Reading by those columns is
+   * therefore LANGUAGE-INVARIANT — a deadline applied on /en reads as done on /ar — which the per-row ledger
+   * (whose keys contain the localized title) could never be. RLS scopes the read to this tenant.
+   *
+   * Returns null on a read failure (the caller keeps its last-known set) vs an empty Set for "nothing/no case".
+   */
+  const fetchAppliedSourceKeys = useCallback(
+    async (caseId: string | null, hash: string | null): Promise<Set<string> | null> => {
+      if (!caseId || !hash) return new Set();
+      const { data, error: err } = await supabase
+        .from("tasks")
+        .select("source_key")
+        .eq("case_id", caseId)
+        .eq("source_feature", "email_to_case")
+        .eq("source_hash", hash);
+      if (err || !data) return null;
+      return new Set(
+        (data as { source_key: string | null }[])
+          .map((r) => r.source_key)
+          .filter((v): v is string => typeof v === "string")
+      );
+    },
+    [supabase]
+  );
+
+  /**
+   * THE DEADLINE SET the page renders: this row's own deadlines UNIONed with any a SIBLING language row
+   * caught.
+   *
+   * Each language runs its OWN extraction, and the model is not perfectly consistent, so the /en run can find
+   * a deadline the /ar run misses. Rendered per-row that silently hides an obligation from whoever reads the
+   * "wrong" language — unacceptable for a legal product, where a missed filing date is the whole risk. So the
+   * deadline SET is the union of what any language row found; mergeDeadlines lets the VIEWED row (primary) win
+   * in the reader's language and flags a sibling-only obligation as `borrowed`.
+   *
+   * Derived, not stored: the async sibling read lands in `siblingLoad`, tagged by hash, and only counts when
+   * its tag matches the current email — so a stale load from a previously-open email is ignored here rather
+   * than cleared with a synchronous setState in the effect.
+   */
+  const mergedDeadlines = useMemo<MergedDeadline[]>(() => {
+    if (!extraction) return [];
+    const primary: DeadlineSource = { extractionId: extractionId ?? "", deadlines: extraction.deadlines };
+    const siblings =
+      siblingLoad && groundingHash && siblingLoad.hash === groundingHash ? siblingLoad.sources : [];
+    return mergeDeadlines(primary, siblings);
+  }, [extraction, extractionId, groundingHash, siblingLoad]);
+
+  /** The AUTHORITATIVE applied-state, keyed by the language-invariant sourceKey: which obligations already
+   *  have a task on the LINKED case. Tagged by (case, email) so it only speaks for the current pair — a load
+   *  left over from a different case or email reads as empty rather than marking the wrong buttons done. */
+  const appliedSourceKeys = useMemo<Set<string>>(() => {
+    if (
+      appliedLoad &&
+      linkedCaseId &&
+      groundingHash &&
+      appliedLoad.caseId === linkedCaseId &&
+      appliedLoad.hash === groundingHash
+    ) {
+      return appliedLoad.keys;
+    }
+    return EMPTY_KEYS;
+  }, [appliedLoad, linkedCaseId, groundingHash]);
+
+  /**
+   * Load the two async halves of the deadlines section: the sibling language rows (for the union) and the
+   * tasks that already exist on the linked case (for the applied-state). Both reads are RLS-scoped
+   * (tenant-safe) and guarded against a stale response with the `active` flag. Only ever setState AFTER an
+   * await, so there is no cascading synchronous update — the empty/stale cases are handled by the tagged
+   * derivations above, which is why this effect can simply return early when there is nothing to load.
+   */
+  useEffect(() => {
+    if (!extraction || !extractionId || !groundingHash) return;
+    const primaryId = extractionId;
+    const hash = groundingHash;
+    const linked = linkedCaseId;
+    let active = true;
+    (async () => {
+      // (a) SIBLINGS — every OTHER language row of this email (they share (tenant_id, grounding_hash)).
+      try {
+        const { data, error: err } = await supabase
+          .from("ai_email_extractions")
+          .select("id, result")
+          .eq("grounding_hash", hash);
+        if (!active) return;
+        if (err || !data) throw err ?? new Error("siblings load returned no data");
+        const sources = (data as SiblingRow[])
+          .filter((row) => row.id !== primaryId)
+          .map((row): DeadlineSource => {
+            const res = (row.result ?? {}) as Record<string, unknown>;
+            // normalizeExtraction coerces an old/hand-edited row safely; it needs no candidates for deadlines.
+            return {
+              extractionId: row.id,
+              deadlines: normalizeExtraction(res, {
+                candidates: Array.isArray(res.candidates) ? (res.candidates as MatchCandidate[]) : [],
+              }).deadlines,
+            };
+          });
+        setSiblingLoad({ hash, sources });
+      } catch (e) {
+        if (!active) return;
+        console.error("email-to-case sibling deadlines load failed:", e);
+        // Never hide a deadline because a secondary read failed — degrade to this row's own deadlines (the
+        // derivation unions primary with an empty sibling list).
+        setSiblingLoad({ hash, sources: [] });
+      }
+
+      // (b) APPLIED — which of those obligations already have a task on the linked case.
+      const applied = await fetchAppliedSourceKeys(linked, hash);
+      if (!active) return;
+      setAppliedLoad(linked && applied ? { caseId: linked, hash, keys: applied } : null);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [extraction, extractionId, groundingHash, linkedCaseId, supabase, fetchAppliedSourceKeys]);
+
   /** Reset everything the current extraction owns (used by New email, and before a fresh run). */
   const resetResult = useCallback(() => {
     setExtraction(null);
@@ -375,8 +528,11 @@ function EmailToCaseView({ locale }: { locale: string }) {
     setNotSaved(false);
     setSelection("");
     setLinkedCaseId(null);
-    setAppliedKeys(new Set());
-    setApplyingKey(null);
+    setGroundingHash(null);
+    setSiblingLoad(null);
+    setAppliedLoad(null);
+    setOptimisticApplied(new Set());
+    setApplyingSourceKeys(new Set());
     setError(null);
   }, []);
 
@@ -414,11 +570,22 @@ function EmailToCaseView({ locale }: { locale: string }) {
 
   /** Adopt an extraction into the page state (shared by a fresh run and a history reopen). */
   const adopt = useCallback(
-    (ex: EmailExtraction, opts: { id: string | null; linkedCaseId: string | null; applied: string[] }) => {
+    (
+      ex: EmailExtraction,
+      opts: { id: string | null; linkedCaseId: string | null; groundingHash: string | null }
+    ) => {
       setExtraction(ex);
       setExtractionId(opts.id);
       setLinkedCaseId(opts.linkedCaseId);
-      setAppliedKeys(new Set(opts.applied));
+      // The deadline UNION and the per-obligation apply-state are DERIVED (see mergedDeadlines /
+      // appliedSourceKeys) from the grounding hash + the linked case, and refined by the deadlines effect.
+      // The first paint is already correct: with a fresh hash the tagged sibling/applied loads do not match
+      // yet, so the derivations fall back to THIS row's own deadlines with nothing marked applied. Just set
+      // the hash and clear the optimistic/in-flight apply sets so nothing leaks from the previously-open email
+      // (the tagged loads are ignored on mismatch, so they need no explicit reset here).
+      setGroundingHash(opts.groundingHash);
+      setOptimisticApplied(new Set());
+      setApplyingSourceKeys(new Set());
       // A CONFIRMED LINK WINS. When the row is already linked the radio pre-selects THAT case (not the
       // model's suggestion), so the Change-case button sits on a no-op and stays disabled: the question has
       // been answered and the page must not re-ask it. Only when the row is unlinked do we pre-select the
@@ -504,12 +671,11 @@ function EmailToCaseView({ locale }: { locale: string }) {
         adopt(ex, {
           id: typeof data?.extractionId === "string" ? data.extractionId : null,
           linkedCaseId: typeof data?.matchedCaseId === "string" ? data.matchedCaseId : null,
-          applied: appliedFrom(data?.appliedActions),
+          groundingHash: typeof data?.groundingHash === "string" ? data.groundingHash : null,
         });
         setCached(data?.cached === true);
         setTruncated(ex.truncated);
         setNotSaved(data?.saved === false);
-        setApplyingKey(null);
         refreshLists();
         refreshQuota();
       } catch (e) {
@@ -548,16 +714,14 @@ function EmailToCaseView({ locale }: { locale: string }) {
         candidates: Array.isArray(raw.candidates) ? (raw.candidates as MatchCandidate[]) : [],
         truncated: raw.truncated === true,
       });
-      // The ledger comes from the ROW (RLS-scoped) — still the server's, never a locally-guessed one. It is
-      // this row's ledger, though, so a reopened row will not yet know about a task the OTHER language's row
-      // of the same email created after this row was last linked: its Create-task button renders live. That
-      // is safe, and deliberately not worked around with a speculative client-side check — the click lands on
-      // /apply, which dedupes on the deadline's SOURCE key against a unique index, creates nothing, and comes
-      // back { duplicate: true }, which applyAction settles as "Task created". Optimistic here, correct there.
+      // The applied-state of each deadline is NOT taken from this row — the deadlines effect reads it from the
+      // tasks table by (source_hash, source_key), which is language-invariant, so a reopened row correctly
+      // shows a task the OTHER language's row of the same email already created. The grounding hash rides in
+      // so both that read and the deadline union can find this email's siblings.
       adopt(ex, {
         id: row.id,
         linkedCaseId: row.matched_case_id,
-        applied: appliedFrom(row.applied_actions),
+        groundingHash: row.grounding_hash,
       });
       setCached(false);
       setTruncated(ex.truncated);
@@ -603,20 +767,12 @@ function EmailToCaseView({ locale }: { locale: string }) {
         return;
       }
       setLinkedCaseId(selectedCaseId);
-      // THE SERVER OWNS THE APPLY-ONCE LEDGER, so the page adopts what /confirm returns instead of keeping
-      // its own copy. The rules are not guessable from here, and there are now three of them:
-      //   1. Relinking to a DIFFERENT case CLEARS the ledger server-side (those tasks were created on the
-      //      OLD case, so they say nothing about the new one). Ignoring the response left every Create-task
-      //      button stuck on "Task created" after a relink A -> B, so the deadline could not be created on B
-      //      at all without a full page reload — the correction path led straight into a dead end.
-      //   2. An unlink, and a re-confirm of the same case, leave it INTACT (the tasks really exist —
-      //      re-arming their buttons would invite a duplicate).
-      //   3. The ledger comes back RE-POPULATED from the tasks that actually exist on the case being linked,
-      //      matched on the deadline's SOURCE key — which includes tasks created from the OTHER language's
-      //      row of this same email. So a deadline can arrive ALREADY APPLIED on a case this row has itself
-      //      applied nothing to. A page holding its own copy would show a live Create-task button over a
-      //      deadline that is already on the case, from the moment it linked.
-      setAppliedKeys(new Set(appliedFrom(data?.appliedActions)));
+      // A relink/unlink is a context change, so drop any optimistic marker (those tasks were about the OLD
+      // case). The tagged appliedLoad is ignored on mismatch and the deadlines effect re-reads the tasks table
+      // for the NEW case, so a relink A -> B automatically re-derives which obligations already have a task on
+      // B, an unlink/re-confirm leaves the real tasks untouched, and because that read is language-invariant it
+      // also reflects tasks created from the OTHER language's row of this same email. Nothing else to sync.
+      setOptimisticApplied(new Set());
       setAnnounce(
         selectedCaseId
           ? t("announceLinked", { fileNumber: fileNumberFor(selectedCaseId) })
@@ -635,61 +791,63 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // Apply an action (a deadline -> a real task row on the linked case)
   // ---------------------------------------------------------------------------------------------
 
-  const applyAction = async (key: string) => {
-    if (!extractionId || applyingKey || appliedKeys.has(key)) return;
+  /**
+   * Apply one merged deadline as a real task, THROUGH THE ROW THAT OWNS IT.
+   *
+   * A NATIVE deadline is owned by this extraction row; a BORROWED one by the sibling (the other language's
+   * row of the same email), which the merge recorded in md.applyExtractionId / md.applyActionKey. Either way
+   * the route re-derives the task server-side and it lands with the same (source_hash, source_key), so 00019's
+   * unique index dedupes and a duplicate:true reply is still "Task created" — no second task for the same
+   * obligation, whichever language applied it.
+   *
+   * The re-entry guard, the applied check and the optimistic settle are all keyed by the language-invariant
+   * sourceKey (never a per-row action key), which is what makes a borrowed apply settle its native twin too.
+   */
+  const applyDeadline = async (md: MergedDeadline) => {
+    const sk = md.sourceKey;
+    if (!md.applyExtractionId) return; // no owning row (an unsaved primary) — nothing to apply through
     if (!linkedCaseId) return; // the button is disabled in this state; this is the second lock
-    setApplyingKey(key);
+    if (applyingSourceKeys.has(sk) || appliedSourceKeys.has(sk) || optimisticApplied.has(sk)) return;
+    setApplyingSourceKeys((prev) => new Set(prev).add(sk));
     setError(null);
     try {
       const res = await fetch("/api/ai/email-to-case/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extractionId, actionKey: key }),
+        // Target the OWNING row, not necessarily this one — a borrowed deadline is applied through the sibling.
+        body: JSON.stringify({ extractionId: md.applyExtractionId, actionKey: md.applyActionKey }),
       });
       const data = await res.json().catch(() => null);
-      const d = (data ?? {}) as { code?: string; duplicate?: boolean; appliedActions?: unknown };
+      const d = (data ?? {}) as { code?: string; duplicate?: boolean };
 
-      // THREE DIFFERENT ANSWERS, ONE MEANING: the task now exists on the linked case.
-      //
-      //   200 { taskId }            — we just created it.
-      //   200 { duplicate: true }   — the SAME REAL-WORLD DEADLINE already became a task, from the OTHER
-      //                               language's extraction row of this same email. One email processed on
-      //                               /en and on /ar is TWO rows (one per language), each with its OWN
-      //                               apply-once ledger, and the ledger key (taskActionKey) contains the
-      //                               deadline TITLE — commentary, so it differs by language BY DESIGN. The
-      //                               two ledgers therefore could never have matched, and the same filing
-      //                               deadline got created on the case twice, once in English and once in
-      //                               Arabic. The server now dedupes on deadlineSourceKeys (due date +
-      //                               an ordinal among the deadlines sharing that date — no text the MODEL
-      //                               wrote, so it cannot drift between the two language runs) against a
-      //                               partial unique index on `tasks`, and reports the
-      //                               collision as a SUCCESS rather than an error. It is one: the lawyer
-      //                               wanted this deadline on this case, and it is on this case. An error
-      //                               banner here would be the page telling them their task does not exist
-      //                               while it sits on the case, and would push them to click again.
-      //   409 already_applied       — THIS row's own ledger already holds the key.
-      //
-      // Everything else (unauthenticated, not_linked, bad_action, db_unavailable) is a real failure.
+      // 200 { taskId }, 200 { duplicate: true } and 409 already_applied all mean the SAME thing: a task for
+      // this obligation now exists on the linked case. duplicate:true is the cross-language collision (the
+      // other locale already made it) and already_applied is the same-row repeat — both are successes, so only
+      // a genuinely different code (unauthenticated, not_linked, bad_action, db_unavailable, ...) is an error.
       if (!res.ok && d.code !== "already_applied") {
         setError(messageForError(res, data, t));
         return;
       }
-      // THE SERVER OWNS THE LEDGER — adopt what it returns instead of keeping a local copy (all three paths
-      // above carry appliedActions as the server now holds it, and the duplicate path can carry keys this
-      // page never applied). `key` is unioned in because each of those three answers is a statement that the
-      // task exists for it: that is not a guess, it is the reply we were just handed, and it keeps the button
-      // settled even if the route's best-effort marker write failed — re-arming a button over an existing
-      // task is precisely the duplicate this whole ledger exists to prevent.
-      setAppliedKeys(new Set([...appliedFrom(d.appliedActions), key]));
-      // "Task created" is the honest label on the duplicate path too: it was created, from this email, for
-      // this deadline — just from the other language's row. (No new i18n key: en/ar parity is locked.)
+      // Settle instantly (optimistic, keyed by the language-invariant sourceKey), then re-read the authoritative
+      // set off the tasks table so a BORROWED apply also settles its native twin, and refresh the stat/history
+      // counts. If the re-read fails we keep the optimistic marker rather than re-arming a button over a task
+      // that now exists.
+      setOptimisticApplied((prev) => new Set(prev).add(sk));
       setAnnounce(t("taskCreated"));
+      const applied = await fetchAppliedSourceKeys(linkedCaseId, groundingHash);
+      if (applied && linkedCaseId && groundingHash) {
+        setAppliedLoad({ caseId: linkedCaseId, hash: groundingHash, keys: applied });
+      }
       refreshLists();
     } catch (e) {
       console.error("email action apply failed:", e);
       setError(t("errorTask"));
     } finally {
-      setApplyingKey(null);
+      setApplyingSourceKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(sk);
+        return next;
+      });
     }
   };
 
@@ -771,9 +929,6 @@ function EmailToCaseView({ locale }: { locale: string }) {
   // Enabled exactly when confirming would CHANGE the row: a different case, or (when linked) the
   // explicit no-link choice, which unlinks.
   const canConfirm = !!extractionId && !!selection && selectedCaseId !== linkedCaseId && !linking;
-  // Task actions align 1:1 with deadlines by construction (normalizeExtraction composes them from the
-  // same array), so the key comes from the action itself — no magic string to drift.
-  const taskActions = (extraction?.actions ?? []).filter((a) => a.type === "create_task");
   // The model writes the ENGLISH "(not stated)" literal even on /ar (storage stays language-invariant),
   // so any SOURCE field that can hold the sentinel must be localized at RENDER — exactly as the deadline
   // due date already is. Without this an Arabic page prints a raw English placeholder.
@@ -1256,10 +1411,15 @@ function EmailToCaseView({ locale }: { locale: string }) {
                   extraction itself. */}
             </section>
 
-            {/* DEADLINES -> real task rows on the linked case. */}
+            {/* DEADLINES -> real task rows on the linked case. Rendered as the UNION across this email's
+                language rows: a deadline only the OTHER language's run caught is still shown (borrowed),
+                because a deadline is a fact about the EMAIL, not about who is reading it — and a
+                silently-missed filing date is the whole risk. Applied-state is read from the tasks table by
+                (source_hash, source_key), which is language-invariant, so a task created on /en reads as done
+                on /ar. */}
             <section className="p-4 rounded-lg bg-muted/40 border">
               <SectionLabel icon={Calendar} text={t("deadlinesHeading")} />
-              {extraction.deadlines.length === 0 ? (
+              {mergedDeadlines.length === 0 ? (
                 <p className="text-sm text-muted-foreground">{t("noDeadlines")}</p>
               ) : (
                 <div className="space-y-2">
@@ -1269,45 +1429,54 @@ function EmailToCaseView({ locale }: { locale: string }) {
                       {t("taskNeedsCase")}
                     </p>
                   )}
-                  {extraction.deadlines.map((d, i) => {
-                    // THE PAGE NEVER MINTS A KEY. The ledger the server writes is keyed by CONTENT
-                    // (taskActionKey), so a positional fallback like `create_task#${i}` would silently
-                    // desync the two: the button would query a key no ledger has ever held, always read as
-                    // un-applied, and re-applying a deadline that already has a task is exactly the
-                    // duplicate the ledger exists to prevent. The key comes from the action, and the
-                    // fallback is the SAME derivation the contract uses — not a string this file invented.
-                    const key = taskActions[i]?.key ?? taskActionKey(d);
-                    const applied = appliedKeys.has(key);
-                    const busy = applyingKey === key;
-                    const dueShown = displayNotStated(d.dueDate, t("notStated"));
+                  {mergedDeadlines.map((md) => {
+                    // Applied-state is keyed by the language-invariant sourceKey (a task on the linked case),
+                    // NOT a per-row action key — that is what makes a task created on /en read as done on /ar.
+                    // The optimistic set settles the button instantly on click.
+                    const applied = appliedSourceKeys.has(md.sourceKey) || optimisticApplied.has(md.sourceKey);
+                    const busy = applyingSourceKeys.has(md.sourceKey);
+                    const dueShown = displayNotStated(md.dueDate, t("notStated"));
                     const dueText =
-                      d.dueDate === NOT_STATED ? dueShown : formatIsoDay(d.dueDate, locale) || dueShown;
+                      md.dueDate === NOT_STATED ? dueShown : formatIsoDay(md.dueDate, locale) || dueShown;
                     return (
-                      <div key={key} className="p-3 rounded-lg border bg-background">
+                      <div key={md.sourceKey} className="p-3 rounded-lg border bg-background">
                         <div className="flex items-start justify-between gap-3 flex-wrap">
                           <div className="flex-1 min-w-0">
-                            {/* COMMENTARY: the title is written for the lawyer (it becomes the task
-                                subject), so it follows the page — no contentDir. */}
-                            <p className="text-sm font-medium text-foreground">{d.title}</p>
+                            {/* COMMENTARY: the title is written for the lawyer (it becomes the task subject),
+                                so it follows the page — no contentDir. A BORROWED title is the OTHER language's
+                                (this run did not extract it); it is flagged below, never left to pass as the
+                                reader's own language. */}
+                            <p className="text-sm font-medium text-foreground">{md.title}</p>
+                            {md.borrowed && (
+                              // Icon + text, never colour alone. title/aria-label carry the AI-translated note.
+                              <p
+                                className="mt-1 text-xs flex items-center gap-1.5 text-muted-foreground"
+                                title={t("deadlineFromOtherLangHint")}
+                              >
+                                <Languages className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
+                                <span aria-label={t("deadlineFromOtherLangHint")}>
+                                  {t("deadlineFromOtherLang")}
+                                </span>
+                              </p>
+                            )}
                             <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
                               <Clock className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
                               {t("dueDate")}: {dueText}
                             </p>
-                            {/* isNotStated, not a bare truthiness test: the quote is a SOURCE field, so the
-                                model can fill it with the "(not stated)" sentinel (or its Arabic spelling),
-                                and the route's verbatim check only runs on a fresh call — a REOPENED row is
-                                re-normalized without the email body, so nothing strips it there. Rendering
-                                it raw would print `From the email: (not stated)`, which is both an English
-                                literal leaking into /ar and a quote attributed to an email that made none.
-                                A deadline with no verifiable quote simply shows no quote block. */}
-                            {!isNotStated(d.quote) && (
-                              // The LABEL is commentary (page language) and the QUOTE is source (the
-                              // email's language). One directed block cannot serve both: putting the
-                              // label inside dir={contentDir(quote)} flips "From the email:" and its
-                              // colon to RTL whenever an Arabic email is read on /en. Two elements.
+                            {/* SOURCE: the quote is always the email's real words — for a borrowed deadline it
+                                is the ONLY part guaranteed in the email's language, so it is rendered exactly as
+                                for a native one. isNotStated, not a bare truthiness test: the quote can hold the
+                                "(not stated)" sentinel (or its Arabic spelling), and a REOPENED row is
+                                re-normalized without the email body so nothing strips it; rendering it raw would
+                                print `From the email: (not stated)`. No verifiable quote -> no quote block. */}
+                            {!isNotStated(md.quote) && (
+                              // The LABEL is commentary (page language) and the QUOTE is source (the email's
+                              // language). One directed block cannot serve both: putting the label inside
+                              // dir={contentDir(quote)} flips "From the email:" and its colon to RTL whenever an
+                              // Arabic email is read on /en. Two elements.
                               <div className="mt-2 text-xs text-muted-foreground border-s-2 ps-2 py-0.5">
                                 <p className="font-medium">{t("quotedFrom")}:</p>
-                                <p dir={contentDir(d.quote)}>{d.quote}</p>
+                                <p dir={contentDir(md.quote)}>{md.quote}</p>
                               </div>
                             )}
                           </div>
@@ -1315,8 +1484,8 @@ function EmailToCaseView({ locale }: { locale: string }) {
                             size="sm"
                             variant={applied ? "outline" : "default"}
                             className="gap-1.5 flex-shrink-0"
-                            onClick={() => applyAction(key)}
-                            disabled={!linkedCaseId || applied || busy || !extractionId}
+                            onClick={() => applyDeadline(md)}
+                            disabled={!linkedCaseId || applied || busy || !md.applyExtractionId}
                             title={!linkedCaseId ? t("taskNeedsCase") : undefined}
                           >
                             {busy ? (
@@ -1596,12 +1765,6 @@ function mergeCases(
   const out = new Map(prev);
   for (const [id, c] of next) out.set(id, c);
   return out;
-}
-
-/** The applied-action keys of a row, from whichever shape carries them (the route's response or the
- *  history row). A malformed array must not crash the page, so non-strings are dropped. */
-function appliedFrom(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
 /** A stored timestamp, in a month-NAME format. NOT d/m/y, and NOT forced to dir="ltr": §8 shipped a bug

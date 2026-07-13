@@ -555,6 +555,84 @@ export function deadlineSourceKeys(deadlines: ExtractedDeadline[]): string[] {
   return keys;
 }
 
+/** One language row's contribution to the union: the row it belongs to, plus the deadlines its run found. */
+export interface DeadlineSource {
+  extractionId: string;
+  deadlines: ExtractedDeadline[];
+}
+
+/** A deadline as shown after unioning across a whole email's language rows. */
+export interface MergedDeadline {
+  title: string;
+  dueDate: string;
+  quote: string;
+  /** The language-invariant obligation identity — the tasks table's source_key. Drives "already a task?". */
+  sourceKey: string;
+  /** True when the CURRENT page's own run did not extract this deadline; it was found by the other language.
+   *  Its title is therefore in the other language (rendered with a note), but its quote is always the email's
+   *  own words. */
+  borrowed: boolean;
+  /** Apply it through the row that actually holds it, so /apply can still re-derive it server-side. For a
+   *  borrowed deadline that is the SIBLING row; the task lands with the same (source_hash, source_key) either
+   *  way, so no duplicate. */
+  applyExtractionId: string;
+  applyActionKey: string;
+}
+
+/**
+ * Union the deadlines across every language row of one email.
+ *
+ * WHY THIS EXISTS. A deadline is SOURCE — a fact about the email, not about who is reading it. But each
+ * language runs its OWN extraction call, and the model is not perfectly consistent, so the /en run can find
+ * a deadline the /ar run misses (seen live: an English email surfaced a fee-estimate deadline on /en that
+ * the /ar pass dropped). Rendered per-row, that silently hides an obligation from whoever reads the "wrong"
+ * language — unacceptable for a legal product, where a missed filing date is the whole risk.
+ *
+ * So the deadline SET is the union of what any language found, keyed by the language-invariant sourceKey.
+ * The row being viewed (`primary`) wins for any obligation it found — its title is in the reader's language.
+ * An obligation only a sibling found is `borrowed`: shown with the sibling's title (flagged), its own quote
+ * (always the email's real words), and applied THROUGH the sibling so the /apply route can re-derive it and
+ * the task still lands under the shared (source_hash, source_key).
+ *
+ * Sorted by due date (undated last) so the merged list reads chronologically regardless of which run
+ * contributed which entry.
+ */
+export function mergeDeadlines(primary: DeadlineSource, siblings: DeadlineSource[]): MergedDeadline[] {
+  const seen = new Set<string>();
+  const out: MergedDeadline[] = [];
+
+  const addFrom = (src: DeadlineSource, borrowed: boolean) => {
+    const keys = deadlineSourceKeys(src.deadlines);
+    src.deadlines.forEach((d, i) => {
+      const sourceKey = keys[i];
+      if (seen.has(sourceKey)) return; // the primary already contributed this obligation
+      seen.add(sourceKey);
+      out.push({
+        title: d.title,
+        dueDate: d.dueDate,
+        quote: d.quote,
+        sourceKey,
+        borrowed,
+        applyExtractionId: src.extractionId,
+        applyActionKey: taskActionKey(d),
+      });
+    });
+  };
+
+  addFrom(primary, false);
+  for (const sib of siblings) addFrom(sib, true);
+
+  // Chronological, undated last. A stable sort keeps same-date entries in insertion order.
+  return out
+    .map((d, i) => ({ d, i }))
+    .sort((a, b) => {
+      const da = a.d.dueDate === NOT_STATED ? "9999-99-99" : a.d.dueDate;
+      const db = b.d.dueDate === NOT_STATED ? "9999-99-99" : b.d.dueDate;
+      return da < db ? -1 : da > db ? 1 : a.i - b.i;
+    })
+    .map((x) => x.d);
+}
+
 /** Read a knownClient back off a stored row without trusting its shape. */
 function coerceKnownClient(v: unknown): KnownClient {
   if (!v || typeof v !== "object") return null;

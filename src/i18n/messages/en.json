@@ -843,6 +843,8 @@
     "deleted": "Deleted",
     "errorDelete": "Could not delete the email. Please try again.",
     "errorMigrationRequired": "This feature needs a pending database update. Please contact your administrator.",
-    "clientLookupFailed": "Could not check your client records for this sender."
+    "clientLookupFailed": "Could not check your client records for this sender.",
+    "deadlineFromOtherLang": "Found in the other language",
+    "deadlineFromOtherLangHint": "This deadline was detected when the email was analysed in the other language. Its title is AI-translated; the quote is the email's own words."
   }
 }

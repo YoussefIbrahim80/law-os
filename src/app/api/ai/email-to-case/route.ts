@@ -575,6 +575,11 @@ export async function POST(request: NextRequest) {
       return Response.json({
         extraction,
         extractionId,
+        // The email's grounding_hash (a hash of the capped text, not a secret): the page unions deadlines
+        // across this email's SIBLING language rows — they share (tenant_id, grounding_hash) — and finds the
+        // tasks already created for it (a task carries source_hash = this hash), so a deadline only the other
+        // language caught still shows, with its own applied state.
+        groundingHash,
         saved: true,
         cached: true,
         model: EMAIL_TO_CASE_MODEL,
@@ -764,6 +769,9 @@ ${fenceLabel}>>>`;
     return Response.json({
       extraction,
       extractionId: null,
+      // Same grounding_hash as the other two returns even though nothing persisted: the page still uses it to
+      // union across this email's sibling language rows. Not a secret (a hash of the text the caller sent).
+      groundingHash,
       saved: false,
       cached: false,
       model: EMAIL_TO_CASE_MODEL,
@@ -854,6 +862,9 @@ ${fenceLabel}>>>`;
   return Response.json({
     extraction,
     extractionId,
+    // The email's grounding_hash (a hash of the capped text, not a secret): the page unions deadlines across
+    // this email's sibling language rows and finds the tasks already created for it (source_hash = this hash).
+    groundingHash,
     saved: true,
     cached: false,
     model: EMAIL_TO_CASE_MODEL,
