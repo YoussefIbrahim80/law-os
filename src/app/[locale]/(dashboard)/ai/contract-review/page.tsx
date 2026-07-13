@@ -14,6 +14,7 @@ import {
   type ClauseCategory,
   type ClauseStatus,
 } from "@/lib/ai/contract-review";
+import { ConsentGate } from "@/components/ai/consent-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -199,7 +200,9 @@ function ContractReviewView({ locale }: { locale: string }) {
   const [announce, setAnnounce] = useState("");
 
   // trust / compliance / admin
-  const [consentAck, setConsentAck] = useState(true); // assume acked until localStorage says otherwise (avoids a flash)
+  // Assume acked so the Review button doesn't flash disabled; <ConsentGate> owns the localStorage flag and
+  // reports the real value through onChange on mount (and again on acceptance).
+  const [consentAck, setConsentAck] = useState(true);
   const [confirmState, setConfirmState] = useState<
     { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => void } | null
   >(null);
@@ -287,7 +290,7 @@ function ContractReviewView({ locale }: { locale: string }) {
   }, [loadLists]);
 
   const refreshQuota = useCallback(() => {
-    fetch("/api/ai/contract-review/usage")
+    fetch("/api/ai/usage")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && typeof d.capTokens === "number" && d.capTokens > 0 && typeof d.usedTokens === "number") {
@@ -297,18 +300,11 @@ function ContractReviewView({ locale }: { locale: string }) {
       .catch(() => {});
   }, []);
 
-  // ----- consent ack (localStorage), daily-budget usage, firm AI status + admin role -----
+  // ----- daily-budget usage, firm AI status + admin role (consent ack lives in <ConsentGate>) -----
   useEffect(() => {
     let active = true;
     refreshQuota();
     (async () => {
-      let acked = false;
-      try {
-        acked = localStorage.getItem(CONSENT_KEY) === "1";
-      } catch {
-        acked = false;
-      }
-      if (active) setConsentAck(acked);
       const {
         data: { user },
       } = await supabase.auth.getUser();
@@ -326,18 +322,6 @@ function ContractReviewView({ locale }: { locale: string }) {
       active = false;
     };
   }, [supabase, refreshQuota]);
-
-  const acknowledgeConsent = () => {
-    try {
-      localStorage.setItem(CONSENT_KEY, "1");
-    } catch {
-      /* private mode: keep it acked for this session anyway */
-    }
-    setConsentAck(true);
-    // Persist a tamper-proof, per-user acceptance record for the firm's PDPL evidence. Best-effort — the
-    // localStorage flag remains the UX gate; this only adds an auditable record server-side.
-    void fetch("/api/ai/contract-review/consent", { method: "POST" }).catch(() => {});
-  };
 
   // ----- file extraction -----
   const extractToken = useRef(0);
@@ -488,10 +472,15 @@ function ContractReviewView({ locale }: { locale: string }) {
       setReviewId(row.id);
       setReviewDocName(row.document_name ?? "");
       // Record the access (reopening privileged material) for the audit trail. Best-effort, non-blocking.
-      void fetch("/api/ai/contract-review/audit", {
+      void fetch("/api/ai/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "view", reviewId: row.id, documentId: row.document_id }),
+        body: JSON.stringify({
+          feature: "contract_review",
+          action: "view",
+          entityId: row.id,
+          documentId: row.document_id,
+        }),
       }).catch(() => {});
       setTruncated((row.result as { truncated?: unknown })?.truncated === true);
       setNotSaved(false);
@@ -751,10 +740,10 @@ function ContractReviewView({ locale }: { locale: string }) {
       // Complete the access/export audit trail — the PDF is generated client-side, so the server would
       // otherwise have no record of who exported privileged material. Best-effort, never blocks the export.
       if (reviewId) {
-        void fetch("/api/ai/contract-review/audit", {
+        void fetch("/api/ai/audit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "export", reviewId }),
+          body: JSON.stringify({ feature: "contract_review", action: "export", entityId: reviewId }),
         }).catch(() => {});
       }
     } catch (e) {
@@ -908,20 +897,14 @@ function ContractReviewView({ locale }: { locale: string }) {
           )}
 
           {/* Data-processing consent — a first-use gate (contract text is sent to OpenAI/US). */}
-          {!consentAck && (
-            <div className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3">
-              <div className="flex items-start gap-2">
-                <Info className="w-4 h-4 text-amber-700 mt-0.5 flex-shrink-0" aria-hidden="true" />
-                <div className="flex-1">
-                  <p className="text-sm font-semibold text-amber-900">{t("consentTitle")}</p>
-                  <p className="text-xs text-amber-800 mt-1">{t("consentNotice")}</p>
-                  <Button size="sm" className="mt-2 bg-amber-600 hover:bg-amber-700 text-white" onClick={acknowledgeConsent}>
-                    {t("consentAck")}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
+          <ConsentGate
+            feature="contract_review"
+            storageKey={CONSENT_KEY}
+            title={t("consentTitle")}
+            notice={t("consentNotice")}
+            ackLabel={t("consentAck")}
+            onChange={setConsentAck}
+          />
 
           <Card>
             <CardHeader className="pb-3">

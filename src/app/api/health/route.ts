@@ -1,11 +1,20 @@
 // GET /api/health — readiness probe for the host + post-deploy smoke test.
 //
 // Reports the PRESENCE (never the value) of the config the app needs, a cheap DB ping, AND whether the
-// later §8 migrations (00015 chunk cache, 00016 usage ledger + audit) are actually applied — so a
-// partially-migrated deploy (where the daily token cap, usage ledger, re-bill protection, and audit
-// trail are silently inactive) is VISIBLE instead of a false all-clear. Returns 200 only when every
-// CRITICAL check passes; the §8 migrations are surfaced (migrationsComplete) but do not fail the probe,
-// since the routes degrade gracefully until they are applied.
+// later migrations (§8: 00015 chunk cache, 00016 usage ledger + audit; §9: 00018 email extractions +
+// generalized audit, 00019 task source-dedupe) are actually applied — so a partially-migrated deploy (where
+// the daily token cap, usage ledger, re-bill protection, audit trail, or the duplicate-task guard are
+// silently inactive) is VISIBLE instead of a false all-clear. Returns 200 only when every CRITICAL check
+// passes; the feature migrations are surfaced (migrationsComplete) but do not fail the probe, since the
+// routes degrade gracefully until they are applied.
+//
+// EVERY migration a route depends on must be reflected in migrationsComplete, or the probe is worse than none:
+// 00019 was once missing from this map while /apply hard-fails without it, so the one deploy where every
+// Create-task click was broken also reported migrationsComplete: true. Two probe techniques are used: a
+// table/column HEAD-count for schema migrations (00015/00016/00018/00019), and — because §9's later migrations
+// 00020 (prune fn), 00021 (link triggers) and 00022/00023 (grant lockdown) add FUNCTIONS/TRIGGERS/GRANTS that
+// PostgREST cannot head-count — an RPC (00024's email_to_case_migrations_ok) that POSITIVELY verifies those
+// behavioural objects exist AND the cross-tenant lockdown held. So migrationsComplete now speaks for all of them.
 //
 // The detailed check map is disclosure-sensitive (config posture), so anonymous callers get ONLY { ok };
 // the full body requires the x-health-secret header (= EMBED_CORPUS_SECRET). The DB/migration probe is
@@ -33,24 +42,56 @@ async function probe(): Promise<Body> {
     supabase_anon: !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
     supabase_secret: !!(process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY),
     embed_worker_secret: !!process.env.EMBED_CORPUS_SECRET, // optional
+    // OPERATOR acknowledgment that OpenAI's DPA + Zero-Data-Retention are in place (the substantive protection
+    // behind the consent notice — what keeps pasted client/opposing-party PII from being retained or trained
+    // on). Not a hard gate (it is paperwork the operator attests), but SURFACED so a firm is not onboarded and
+    // sending real correspondence to OpenAI (US) with this silently unset. Set OPENAI_DPA_ACK=1 once signed.
+    openai_dpa_ack: !!process.env.OPENAI_DPA_ACK,
     db: false,
   };
-  // Whether each later-§8 migration's objects exist (service-role bypasses RLS, so a head count on a
+  // Whether each later feature migration's objects exist (service-role bypasses RLS, so a head count on a
   // present table succeeds and a missing table errors — a reliable "is this migration applied?" signal).
-  const migrations: Record<string, boolean> = { chunks_00015: false, usage_00016: false, audit_00016: false };
+  const migrations: Record<string, boolean> = {
+    chunks_00015: false,
+    usage_00016: false,
+    audit_00016: false,
+    email_00018: false,
+    task_source_00019: false,
+    // 00020-00023 add functions/triggers/grants that PostgREST cannot head-count. 00024's
+    // email_to_case_migrations_ok() positively verifies them (fns + triggers exist AND the cross-tenant
+    // fns are NOT reachable from a user session), so migrationsComplete no longer goes green without them.
+    email_link_00021_00023: false,
+  };
   try {
     const service = createServiceClient();
     const head = (table: string) => service.from(table).select("tenant_id", { head: true, count: "exact" }).limit(1);
-    const [db, chunks, usage, audit] = await Promise.all([
+    // 00018 is a COLUMN probe, not a table probe: ai_email_extractions has existed since 00002, so its
+    // presence proves nothing. Selecting a column 00018 adds (grounding_hash) errors with 42703 until the
+    // migration lands. The other half of 00018 — record_ai_audit() — can't be probed the same way, since
+    // calling the RPC would write an audit row; the two ship in one migration, so the column stands in.
+    // 00019 is a COLUMN probe for the same reason as 00018: `tasks` has existed since 00001, so its presence
+    // proves nothing — but source_key is a column only 00019 adds, so selecting it errors (42703) until the
+    // migration lands. The index it also creates (tasks_ai_source_unique) is not probeable through PostgREST
+    // (pg_catalog is not exposed) and ships in the same migration, so the column stands in for both.
+    // email_link_00021_00023 is an RPC probe (00024's email_to_case_migrations_ok), not a table/column head —
+    // it returns true only when 00020-00023's fns + triggers exist AND the lockdown held. Missing 00024 (or
+    // any of 00020-00023) => error or data!==true => false, which is the correct "not fully migrated" answer.
+    const [db, chunks, usage, audit, email, taskSource, behavioural] = await Promise.all([
       service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
       head("contract_review_chunks"),
       head("ai_usage"),
       head("contract_review_audit"),
+      service.from("ai_email_extractions").select("grounding_hash", { head: true, count: "exact" }).limit(1),
+      service.from("tasks").select("source_key", { head: true, count: "exact" }).limit(1),
+      service.rpc("email_to_case_migrations_ok"),
     ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
     migrations.usage_00016 = !usage.error;
     migrations.audit_00016 = !audit.error;
+    migrations.email_00018 = !email.error;
+    migrations.task_source_00019 = !taskSource.error;
+    migrations.email_link_00021_00023 = !behavioural.error && behavioural.data === true;
   } catch {
     checks.db = false;
   }

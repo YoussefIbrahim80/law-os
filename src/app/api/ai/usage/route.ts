@@ -1,6 +1,9 @@
-// GET /api/ai/contract-review/usage — the caller firm's AI token usage today vs the daily cap.
+// GET /api/ai/usage — the caller firm's AI token usage today vs the daily cap.
 //
-// Surfaces remaining budget so a firm managing spend isn't flying blind until a 429. RLS-scoped: the
+// Feature-neutral replacement for §8's /api/ai/contract-review/usage (§9). The budget was never per-feature:
+// ai_tokens_used_today() sums the whole tenant's ledger for the day, so every AI page reads the same number.
+//
+// Surfaces remaining budget so a firm managing spend is not flying blind until a 429. RLS-scoped: the
 // SECURITY DEFINER ai_tokens_used_today() derives the tenant from the session.
 
 import { createClient } from "@/lib/supabase/server";
@@ -20,7 +23,7 @@ export async function GET() {
   const used = typeof data === "string" ? Number(data) : typeof data === "number" ? data : 0;
   const cap = DAILY_TOKEN_CAP > 0 ? DAILY_TOKEN_CAP : null;
   return Response.json({
-    usedTokens: used,
+    usedTokens: Number.isFinite(used) ? used : 0,
     capTokens: cap,
     remainingTokens: cap ? Math.max(0, cap - used) : null,
   });

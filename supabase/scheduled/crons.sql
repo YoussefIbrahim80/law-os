@@ -51,6 +51,22 @@ SELECT cron.schedule('prune-ai-rate-limits', '17 3 * * *',
 -- 5. (OPTIONAL) Trim the AI usage ledger. Daily.
 SELECT cron.schedule('prune-ai-usage', '23 3 * * *', $$ SELECT public.prune_ai_usage('180 days'); $$);
 
+-- 6. Sweep §9 email-derived tasks orphaned by a case deletion (00024). Daily, safe maintenance: an orphaned
+--    AI task has no case, no UI surface, and cannot be erased through the product; a 30-day grace is built in.
+SELECT cron.schedule('prune-orphaned-email-tasks', '30 3 * * *',
+  $$ SELECT public.prune_orphaned_email_tasks('30 days'); $$);
+
+-- 7. (OPTIONAL) Trim the generalised AI audit table (00024). Long default window — audit warrants retention,
+--    but the reopen-audits-on-every-view path makes it the highest-write-rate table, so give it a lever.
+SELECT cron.schedule('prune-ai-audit', '35 3 * * *', $$ SELECT public.prune_ai_audit('730 days'); $$);
+
+-- NOTE: §9 email retention (prune_old_email_extractions, 00020) is intentionally NOT scheduled — like §8
+-- contract retention, ai_email_extractions.raw_email is verbatim client/opposing-party correspondence, kept
+-- by default. §9 is PASTE-ONLY (no Storage objects), so unlike §8 it needs no Storage sweep first — enable it
+-- per a firm's retention policy when required:
+--   SELECT cron.schedule('prune-email-extractions', '30 3 * * *',
+--     $$ SELECT public.prune_old_email_extractions(365); $$);
+
 -- NOTE: contract retention (prune_old_contract_reviews) is intentionally NOT scheduled here — legal
 -- records are retained by default. It now also deletes the now-unreferenced documents ROWS, but Postgres
 -- STILL cannot delete Storage OBJECTS, so the source contract files would orphan in the bucket. ⚠️ A

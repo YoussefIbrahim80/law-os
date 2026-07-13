@@ -18,6 +18,7 @@
 //   maps 1:1 onto the page's existing approved|needs-revision|critical enum.
 
 import { truncate } from "./grounding";
+import { NOT_STATED, isNotStated, displayNotStated } from "./bidi";
 
 // ----------------------------------------------------------------------------------
 // Model + budget constants
@@ -383,73 +384,18 @@ function hardSplit(s: string, max: number): string[] {
 // Merge (stitch) + normalize
 // ----------------------------------------------------------------------------------
 
-/** Canonical "the contract does not state this" sentinel. Stored/merged values are ALWAYS this English
- *  literal so cross-chunk merge stays language-invariant; the UI + PDF localize it at render via
- *  displayOverviewValue (never store a localized placeholder — that would break the merge and dedup). */
-export const NOT_STATED = "(not stated)";
 const MAX_CLAUSES = 80;
 const MAX_REDLINES = 60;
 const MAX_KEY_ACTIONS = 12;
 
-/** Values that mean "the contract does not state this". The model is asked to return the English literal
- *  even on /ar, but the Arabic language rule can make it translate the placeholder, so we also recognize
- *  common Arabic spellings. Without this an Arabic placeholder would be treated as a REAL value — it
- *  would block a later chunk's actual value in the merge, and render as a fake overview value on /ar. */
-const NOT_STATED_VARIANTS = new Set<string>([
-  "(not stated)",
-  "not stated",
-  "غير مذكور",
-  "غير محدد",
-  "غير متوفر",
-  "غير متاح",
-  "لم يذكر",
-  "لم يُذكر",
-]);
+/** The bilingual primitives (contentDir, the not-stated sentinel, isNotStated) moved to lib/ai/bidi.ts in
+ *  §9 — they are not contract-specific, and an email feature should not import a contract module to lay out
+ *  Arabic. Re-exported here so every §8 call site keeps working unchanged. */
+export { contentDir, NOT_STATED } from "./bidi";
 
-/** True if a value is empty or a "not stated" placeholder in either language (surrounding brackets/
- *  quotes and Arabic tatweel are stripped before matching). */
-function isNotStated(v: string): boolean {
-  const s = v
-    .trim()
-    .replace(/^[("'«»“”]+|[)"'«»“”]+$/g, "")
-    .replace(/ـ/g, "")
-    .trim();
-  return s.length === 0 || NOT_STATED_VARIANTS.has(s);
-}
-
-/** Localize the not-stated sentinel for DISPLAY. The stored value is always the English literal, so an
- *  Arabic UI/PDF must map it to a localized label here rather than leak "(not stated)" into Arabic. */
+/** §8's historical name for displayNotStated. Kept so the page and the redline PDF need no edit. */
 export function displayOverviewValue(value: string, notStatedLabel: string): string {
-  return value === NOT_STATED ? notStatedLabel : value;
-}
-
-const RE_LETTER = /\p{L}/u;
-const RE_ARABIC = /\p{Script=Arabic}/u;
-const RE_LATIN = /\p{Script=Latin}/u;
-
-/** Text direction for a block whose language may differ from the page locale — a review opened on /en can
- *  hold Arabic clause text (kept verbatim, plus an Arabic suggested edit) and vice versa, so such a block
- *  must lay out by its own script or it renders against the grain. Use this ONLY for content whose language
- *  is not pinned to the page (contract wording, stored clauses from other reviews, verbatim overview values);
- *  text that always follows the page locale (annotations, risk notes, titles, key actions) should just
- *  inherit the page direction, since a bare script-majority can flip page-language commentary that quotes a
- *  long foreign passage.
- *
- *  Counts LETTERS ONLY, by Unicode script, in a single pass: Arabic-Indic digits, Arabic punctuation, and a
- *  stray BOM are NOT letters and never tip the count (so a digits/punctuation-only value returns undefined
- *  and inherits the page direction). Returns "rtl" when Arabic letters outnumber Latin, "ltr" when Latin is
- *  at least equal, undefined when there are no letters at all. */
-export function contentDir(text: string | null | undefined): "rtl" | "ltr" | undefined {
-  if (!text) return undefined;
-  let arabic = 0;
-  let latin = 0;
-  for (const ch of text) {
-    if (!RE_LETTER.test(ch)) continue;
-    if (RE_ARABIC.test(ch)) arabic++;
-    else if (RE_LATIN.test(ch)) latin++;
-  }
-  if (arabic === 0 && latin === 0) return undefined;
-  return arabic > latin ? "rtl" : "ltr";
+  return displayNotStated(value, notStatedLabel);
 }
 
 function str(v: unknown): string {

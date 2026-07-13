@@ -10,8 +10,17 @@
 //   * { text }  — classify FREE TEXT the user pasted (no case row): no persistence, and "similar"
 //     cases are found by embedding the text and kNN-ing against the corpus.
 //
-// Flow (both): authenticate -> rate-limit -> build grounding -> gpt-4.1 Structured Outputs ->
-// normalise -> (case mode) persist + refresh embeddings / (text mode) embed + similar.
+// Flow (both): authenticate -> rate-limit -> build grounding -> idempotency cache -> daily token cap ->
+// gpt-4.1 Structured Outputs -> record usage -> normalise -> (case mode) persist + refresh embeddings /
+// (text mode) embed + similar.
+//
+// SPEND: every OpenAI call this route makes — the gpt-4.1 completion AND every embedding — is recorded to
+// the ai_usage ledger, including the completion's failure paths (a refused / truncated / empty / malformed
+// completion is billed exactly like a good one). §7 shipped before the ledger existed and metered nothing,
+// which meant the app's most expensive call was invisible to the daily token cap that exists to bound it.
+// RECORDING IS NOT GATING, though, and for a while this route only did the first: it counted against the cap
+// without ever being stopped by it, so §7 could spend the firm's whole day and lock §8/§9 out while carrying
+// on itself. Step 3c is the gate.
 
 import OpenAI from "openai";
 import { after } from "next/server";
@@ -34,7 +43,8 @@ import {
   normalizeClassification,
   type ClassificationGroundingInput,
 } from "@/lib/ai/case-classification";
-import { embedCases, backfillCorpus, hashText } from "@/lib/ai/embeddings";
+import { embedCases, backfillCorpus, hashText, type EmbedMeter } from "@/lib/ai/embeddings";
+import { isOverDailyTokenCap, recordUsage } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 // Cap how long a hung request can hold a serverless slot (defense against a degraded OpenAI). The
@@ -87,9 +97,10 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // 2b. Rate limit (denial-of-wallet guard). This RPC is the ONLY ceiling on OpenAI spend, so fail
-  //     CLOSED on an infra error — EXCEPT the narrow "not created yet" codes, so the route still boots
-  //     before 00005 is applied. (p_action is server-set, so the error path isn't attacker-inducible.)
+  // 2b. Rate limit (denial-of-wallet guard) — the REQUEST-COUNT ceiling; the token cap in step 3c is the
+  //     dollar one. Fail CLOSED on an infra error — EXCEPT the narrow "not created yet" codes, so the route
+  //     still boots before 00005 is applied. (p_action is server-set, so the error path isn't
+  //     attacker-inducible.)
   const { data: rlData, error: rlErr } = await supabase.rpc("check_ai_rate_limit", {
     p_action: "case_classification",
   });
@@ -238,10 +249,47 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  // 3c. DAILY TOKEN SPEND CAP (00016) — the dollar ceiling on top of the request-count limit.
+  //
+  // §7 records its spend but was never GATED by it, which is the worst possible combination: gpt-4.1 is the
+  // most expensive call in the app, so §7 could exhaust the firm's daily cap and lock §8/§9 out of it while
+  // continuing to spend freely itself — the one feature that overspends being the only one immune to the
+  // ceiling. A cap that the biggest spender can walk through is not a cap.
+  //
+  // POSITION IS THE POINT (same slot §8/§9 use it in): AFTER the rate limit and AFTER the idempotency cache,
+  // so it only gates a path that is genuinely about to spend. Gating a cache hit — which costs nothing —
+  // would deny work the firm has already paid for.
+  const { over: overCap } = await isOverDailyTokenCap(supabase);
+  if (overCap) {
+    return Response.json(
+      { error: "Your firm has reached its daily AI usage limit. It resets at midnight.", code: "token_cap_reached", retryAfter: 3600 },
+      { status: 429, headers: { "Retry-After": "3600" } }
+    );
+  }
+
   // 4. Call OpenAI with Structured Outputs (strict json_schema) — shared by both modes.
-  // Explicit timeout + single retry so a degraded OpenAI returns a fast clean error instead of the
-  // SDK default (10-min timeout x 2 retries) pinning a serverless slot and cascading across tenants.
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 30_000, maxRetries: 1 });
+  // Explicit timeout so a degraded OpenAI returns a fast clean error instead of the SDK default (10-min
+  // timeout x 2 retries) pinning a serverless slot and cascading across tenants.
+  //
+  // maxRetries:0, as §8/§9 do. An in-request retry is UNMETERABLE DOUBLE-SPEND: when the client's timeout
+  // fires, OpenAI has still generated and BILLED the completion, but nothing comes back — no usage object,
+  // so recordUsage never sees it, and the retry bills a second completion the same way. Tokens the cap can
+  // never count are tokens the cap cannot bound. A caller retrying explicitly is fine: that call is metered
+  // like any other.
+  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 30_000, maxRetries: 0 });
+
+  // Every embedding this route triggers bills against the same ledger, under the same action. The action is
+  // "embedding" — NOT "case_classification" — for two reasons: the ledger stays legible (embedding spend and
+  // completion spend are different orders of magnitude and different decisions), and 00018's daily-cap
+  // exclusion keys off the MODEL, so a mis-tagged action does not corrupt the cap but does corrupt the
+  // report a human reads when deciding what this feature costs.
+  //
+  // It is a per-SLICE meter, not a total recorded at the end: the engine bills each slice as it goes, so a
+  // throw (a failed upsert) or a platform kill (after() runs inside maxDuration) would otherwise discard the
+  // count for tokens OpenAI has already charged for. Passing it to embedCases/backfillCorpus means the
+  // functions' return value is now redundant — do NOT record it as well, that double-counts.
+  const embedMeter: EmbedMeter = (tokens) =>
+    recordUsage(supabase, "embedding", EMBEDDING_MODEL, { prompt_tokens: tokens }, null);
 
   // Case mode: start embedding the SELECTED case NOW, concurrently with the classification below.
   // The embed re-derives the case's own text and does not depend on the classification result, so
@@ -249,7 +297,7 @@ export async function POST(request: NextRequest) {
   // match_similar_cases call WITHOUT stacking the embed's latency on top of the classify on the hot
   // path. (.catch makes it non-fatal; on a classification error we return early and never await it.)
   const selectedEmbedPromise = caseId
-    ? embedCases(supabase, openai, [caseId]).catch((e) => {
+    ? embedCases(supabase, openai, [caseId], embedMeter).catch((e) => {
         console.error("selected-case embed failed (non-fatal):", e);
       })
     : null;
@@ -275,25 +323,41 @@ export async function POST(request: NextRequest) {
       response_format: caseClassificationResponseFormat,
     });
   } catch (e) {
+    // The SDK threw: no completion came back, so there is no usage object and nothing to meter.
     console.error("OpenAI request failed:", e);
     return Response.json({ error: "The AI request failed. Please try again.", code: "ai_failed" }, { status: 502 });
   }
 
   const choice = completion.choices[0];
   const message = choice?.message;
+  const usage = completion.usage ?? null;
 
+  // METER THE COMPLETION — ON EVERY PATH THAT WAS BILLED, INCLUDING THE FAILURES.
+  //
+  // §7 shipped before the usage ledger existed, so gpt-4.1 — the most expensive call in this app — has
+  // never counted against the daily token cap at all. The cap can only bound what it can see, so the
+  // feature with the highest per-call cost was the one call the budget was blind to.
+  //
+  // The failure branches meter FIRST, exactly as §9 does, because OpenAI bills a refused / truncated /
+  // empty / malformed completion the same as a good one (a length-truncated call burns the FULL output
+  // budget). A cap that only counts successes is not a cap, it is a suggestion — and inducing a failure
+  // becomes a way to spend the firm's money without it ever being counted. Awaited inline, not in after():
+  // the cap is only real if the row lands before the next request reads the ledger.
   const refusal = (message as { refusal?: string | null } | undefined)?.refusal;
   if (refusal) {
+    await recordUsage(supabase, "case_classification", CASE_CLASSIFICATION_MODEL, usage, null);
     console.error("OpenAI refused to classify:", refusal);
     return Response.json({ error: refusal, code: "refused" }, { status: 422 });
   }
   if (choice?.finish_reason === "length") {
+    await recordUsage(supabase, "case_classification", CASE_CLASSIFICATION_MODEL, usage, null);
     return Response.json(
       { error: "The classification was too long and got cut off. Please try again.", code: "ai_truncated" },
       { status: 502 }
     );
   }
   if (!message?.content) {
+    await recordUsage(supabase, "case_classification", CASE_CLASSIFICATION_MODEL, usage, null);
     return Response.json({ error: "The AI returned an empty response.", code: "ai_empty" }, { status: 502 });
   }
 
@@ -301,11 +365,15 @@ export async function POST(request: NextRequest) {
   try {
     parsed = JSON.parse(message.content);
   } catch {
+    await recordUsage(supabase, "case_classification", CASE_CLASSIFICATION_MODEL, usage, null);
     return Response.json(
       { error: "The AI returned malformed output. Please try again.", code: "ai_malformed" },
       { status: 502 }
     );
   }
+
+  // The success path. Same await, same reason.
+  await recordUsage(supabase, "case_classification", CASE_CLASSIFICATION_MODEL, usage, null);
 
   const classification = normalizeClassification(parsed);
 
@@ -327,10 +395,13 @@ export async function POST(request: NextRequest) {
     // this response, and that RPC needs the selected case's OWN vector to exist.
     await selectedEmbedPromise;
     // Backfill the REST of the corpus AFTER the response is sent, so "Similar Cases" has neighbours
-    // to match against without the user waiting for up to 100 other embeddings.
+    // to match against without the user waiting for up to 100 other embeddings. Metered per slice through
+    // embedMeter: up to 100 embeddings is the largest single spend this route triggers, and it runs in the
+    // path most likely to be cut short, so it is exactly the spend that must be recorded as it is billed
+    // rather than totalled at the end.
     after(async () => {
       try {
-        await backfillCorpus(supabase, openai, caseId);
+        await backfillCorpus(supabase, openai, caseId, embedMeter);
       } catch (e) {
         console.error("corpus backfill failed (non-fatal):", e);
       }
@@ -348,6 +419,11 @@ export async function POST(request: NextRequest) {
       model: EMBEDDING_MODEL,
       input: [buildEmbeddingText({ notes: text })],
     });
+    // The call landed, so it BILLED — meter it before anything downstream can throw and lose the receipt.
+    // Tagged "embedding", not "case_classification": embedding spend is a different decision from completion
+    // spend, and filing it under the feature's own action makes the ledger unreadable at exactly the moment
+    // someone is trying to work out why the bill is what it is.
+    await recordUsage(supabase, "embedding", EMBEDDING_MODEL, emb.usage, null);
     const queryVec = emb.data?.[0]?.embedding;
     if (!queryVec) throw new Error("paste-mode: no embedding returned");
     const vec = `[${queryVec.join(",")}]`;
@@ -366,10 +442,11 @@ export async function POST(request: NextRequest) {
   }
 
   // Text mode never embeds a case row, so without this the corpus would only ever fill from case
-  // mode (a paste-only tenant would always see an empty "Similar Cases"). Top it up post-response.
+  // mode (a paste-only tenant would always see an empty "Similar Cases"). Top it up post-response, metered
+  // per slice — see the case-mode backfill above.
   after(async () => {
     try {
-      await backfillCorpus(supabase, openai);
+      await backfillCorpus(supabase, openai, undefined, embedMeter);
     } catch (e) {
       console.error("corpus backfill failed (non-fatal):", e);
     }
