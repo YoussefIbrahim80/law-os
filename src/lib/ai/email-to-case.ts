@@ -211,7 +211,18 @@ export function buildEmailSchema(refs: string[]) {
         type: "string",
         description: `The sender's email address, verbatim. Use "${NOT_STATED}" if absent.`,
       },
-      senderType: { type: "string", enum: [...SENDER_TYPES] },
+      senderType: {
+        type: "string",
+        enum: [...SENDER_TYPES],
+        description:
+          "Who sent it, RELATIVE TO THE LAW FIRM RECEIVING IT: " +
+          "'court' = a court, registry, tribunal or clerk's office; " +
+          "'opposing' = the counterparty or the counterparty's lawyer (someone writing on behalf of the OTHER side, " +
+          "e.g. another law firm making or answering a claim, an offer or a demand); " +
+          "'client' = the firm's OWN client; " +
+          "'other' = anyone else (a witness, an expert, a vendor, an internal message). " +
+          "Use 'other' only when none of the first three genuinely fits.",
+      },
       subject: { type: "string", description: "The email's subject line, verbatim." },
       summary: { type: "string", description: "2-3 sentences for the lawyer, in the output language." },
       intent: { type: "string", enum: [...EMAIL_INTENTS] },
@@ -327,6 +338,19 @@ EMAIL WORDING vs COMMENTARY — two different languages (critical):
 
 OUTPUT LANGUAGE (commentary only):
 ${languageRule}
+
+WHO SENT IT (senderType):
+- You are reading this from the point of view of the LAW FIRM that RECEIVED the email. The firm is the
+  recipient, never the sender. senderType describes the sender's relationship TO THAT FIRM:
+    court    - a court, registry, tribunal or clerk's office (a hearing notice, a directive, a summons).
+    opposing - the counterparty, or a lawyer writing on the counterparty's behalf. Another law firm making,
+               answering or negotiating a claim, an offer or a demand IS opposing counsel — a sender who
+               refers to "my client" is acting for the OTHER side, because the firm reading this has its own.
+    client   - the firm's own client.
+    other    - anyone else: a witness, an expert, a vendor, an internal message.
+- Choose 'other' only when none of the first three genuinely fits. Deciding between court and opposing is
+  usually obvious from the sender's address and their role in the text; do not retreat to 'other' because you
+  are unsure which SIDE a lawyer acts for — a lawyer writing to this firm about a matter is opposing counsel.
 
 ENUMS: senderType and intent MUST be the exact lowercase codes from the schema, regardless of the output
 language.
@@ -609,10 +633,19 @@ export function normalizeExtraction(
     });
   }
 
+  // The DB outranks the model. If the sender's address matches one of the firm's client records, the sender
+  // IS the firm's client — that is a fact, not a judgement, and the model is in no position to second-guess
+  // it (live testing showed it answering "other" for three senders out of four, because "client" and
+  // "opposing" are defined RELATIVE to a firm whose identity the model cannot see). Same rule as §7's matched
+  // lawyers: the model reasons, the app supplies the facts.
+  const senderType: SenderType = knownClient
+    ? "client"
+    : coerceEnum(r.senderType, SENDER_TYPES, "other");
+
   return {
     senderName: str(r.senderName),
     senderEmail,
-    senderType: coerceEnum(r.senderType, SENDER_TYPES, "other"),
+    senderType,
     subject: str(r.subject),
     summary: str(r.summary),
     intent: coerceEnum(r.intent, EMAIL_INTENTS, "general"),
