@@ -280,15 +280,20 @@ SUPABASE_SECRET_KEY=your_secret_key        # server-only; required for §8 Stora
 
 # OpenAI (all AI features)
 OPENAI_API_KEY=your_openai_key
+# OPENAI_DPA_ACK=1                          # attest OpenAI DPA + Zero-Data-Retention are in place (surfaced in /api/health)
 
 # Durable embedding workers (schedule /api/ai/embed-contracts + /embed-corpus)
+# EMBED_CORPUS_SECRET also gates the detailed GET /api/health body (send as the x-health-secret header)
 EMBED_CORPUS_SECRET=your_random_secret
 
 # Optional: per-tenant daily token spend cap (default 2000000; 0 disables)
 # AI_TENANT_DAILY_TOKEN_CAP=2000000
+# Optional: error-level structured logs POST here (Sentry webhook / log drain) — codes + ids only, no PII
+# ERROR_WEBHOOK_URL=https://your-collector/hook
 ```
 
-Verify config + DB reachability after deploy with `GET /api/health`.
+Verify config + DB reachability after deploy with `GET /api/health` (pass `x-health-secret` for the detailed
+body incl. `migrationsComplete`).
 
 ---
 
