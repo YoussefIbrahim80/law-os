@@ -123,11 +123,15 @@ async function embedAndPersistSlice(
   openai: OpenAI,
   slice: PendingEmbed[],
   now: string
-) {
-  if (!slice.length) return;
+): Promise<number> {
+  if (!slice.length) return 0;
   const rows: EmbeddingRow[] = [];
+  // Tokens OpenAI actually billed for this slice. Returned up the stack so the caller can meter it: an
+  // embedding is real spend, and a daily token cap that cannot see it is not a cap (the §8 lesson).
+  let tokens = 0;
   try {
     const res = await openai.embeddings.create({ model: EMBEDDING_MODEL, input: slice.map((p) => p.text) });
+    tokens += res.usage?.total_tokens ?? 0;
     if (!Array.isArray(res.data) || res.data.length !== slice.length) {
       throw new Error(`embeddings: expected ${slice.length} vectors, got ${res.data?.length ?? 0}`);
     }
@@ -154,6 +158,7 @@ async function embedAndPersistSlice(
     for (const p of slice) {
       try {
         const one = await openai.embeddings.create({ model: EMBEDDING_MODEL, input: [p.text] });
+        tokens += one.usage?.total_tokens ?? 0;
         const embedding = one.data?.[0]?.embedding;
         if (!embedding) throw new Error("no vector returned");
         rows.push({
@@ -194,14 +199,28 @@ async function embedAndPersistSlice(
     const { error: upsertErr } = await supabase.from("case_embeddings").upsert(rows, { onConflict: "case_id" });
     if (upsertErr) throw upsertErr;
   }
+  return tokens;
 }
 
 /** Embed the GIVEN cases: fetch their fields + tenant + newest notes, skip any already current (same
  *  content hash AND signature), chunk-embed the rest with per-chunk persistence, and mark empty-text
  *  cases with a null-vector marker so they aren't rescanned forever. Works with an RLS client (route)
  *  or a service-role client (worker) — tenant_id is always stamped explicitly from each case. */
-export async function embedCases(supabase: SupabaseClient, openai: OpenAI, ids: string[]) {
-  if (!ids.length) return;
+/** Called with the tokens billed by EACH slice, as soon as they are billed.
+ *
+ *  Metering has to be incremental, not a single total returned at the end: this function can throw (a failed
+ *  upsert) or be killed (after() runs inside the route's maxDuration), and either would discard the count for
+ *  work OpenAI has already charged for — re-opening the very denial-of-wallet hole the metering was added to
+ *  close. Recording per slice means we lose at most the slice in flight. */
+export type EmbedMeter = (tokens: number) => Promise<void>;
+
+export async function embedCases(
+  supabase: SupabaseClient,
+  openai: OpenAI,
+  ids: string[],
+  meter?: EmbedMeter
+): Promise<number> {
+  if (!ids.length) return 0;
 
   const [caseRes, metaRes, notesByCase] = await Promise.all([
     supabase.from("cases").select("id, tenant_id, subject, notes, case_type:case_type_id(name_en)").in("id", ids),
@@ -235,7 +254,7 @@ export async function embedCases(supabase: SupabaseClient, openai: OpenAI, ids: 
     if (m && m.hash === hash && m.model === EMBEDDING_SIGNATURE) continue;
     pending.push({ id, tenant_id: tenantId, text, hash });
   }
-  if (!pending.length && !markers.length) return;
+  if (!pending.length && !markers.length) return 0;
 
   const now = new Date().toISOString();
 
@@ -253,6 +272,7 @@ export async function embedCases(supabase: SupabaseClient, openai: OpenAI, ids: 
   }
 
   let start = 0;
+  let tokens = 0;
   while (start < pending.length) {
     let end = start;
     let chars = 0;
@@ -264,25 +284,38 @@ export async function embedCases(supabase: SupabaseClient, openai: OpenAI, ids: 
       end - start < EMBED_BATCH_MAX_ITEMS &&
       chars + pending[end].text.length <= EMBED_BATCH_MAX_CHARS
     );
-    await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now);
+    const spent = await embedAndPersistSlice(supabase, openai, pending.slice(start, end), now);
+    tokens += spent;
+    // Record as we go. If the next slice throws, or the platform kills us mid-backfill, everything billed
+    // up to here is already in the ledger.
+    if (spent && meter) await meter(spent);
     start = end;
   }
+  return tokens;
 }
 
 /** Best-effort corpus top-up for the classify route (RLS client): embed the oldest cases still
  *  lacking a current-signature embedding, tenant-scoped via the select_unembedded_case_ids RPC (walks
  *  the WHOLE corpus over successive runs, no 2000-row cap; an empty result = corpus warm). `excludeId`
  *  skips the case embedded inline this request. The DURABLE, guaranteed warmer is /api/ai/embed-corpus. */
-export async function backfillCorpus(supabase: SupabaseClient, openai: OpenAI, excludeId?: string) {
+export async function backfillCorpus(
+  supabase: SupabaseClient,
+  openai: OpenAI,
+  excludeId?: string,
+  meter?: EmbedMeter
+): Promise<number> {
   const { data, error } = await supabase.rpc("select_unembedded_case_ids", {
     p_signature: EMBEDDING_SIGNATURE,
     p_limit: MAX_EMBED_PER_REQUEST,
   });
   if (error) {
     console.error("backfill worklist failed (non-fatal):", error.message);
-    return;
+    return 0;
   }
   const ids = ((data ?? []) as { id: string }[]).map((r) => r.id).filter((id) => id !== excludeId);
-  if (!ids.length) return;
-  await embedCases(supabase, openai, ids);
+  if (!ids.length) return 0;
+  // Metered per slice via `meter` (see EmbedMeter). This top-up can embed up to MAX_EMBED_PER_REQUEST cases,
+  // which is by far the largest spend a single request triggers — leaving it unmetered would let the daily
+  // token cap under-count the very thing it exists to bound.
+  return embedCases(supabase, openai, ids, meter);
 }
