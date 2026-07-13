@@ -484,6 +484,31 @@ export function taskActionKey(d: ExtractedDeadline): string {
   return `create_task:${stableKey(`${d.title}|${d.dueDate}|${d.quote}`)}`;
 }
 
+/**
+ * The LANGUAGE-INVARIANT identity of a deadline within one email. Two different things need two different
+ * keys, and conflating them shipped a duplicate-task bug:
+ *
+ *   taskActionKey     — identifies an action WITHIN ONE extraction row. It includes the title, which is
+ *                       COMMENTARY, so it necessarily differs between the /en and /ar rows of the same email.
+ *   deadlineSourceKey — identifies the REAL-WORLD OBLIGATION the email describes. It must therefore be built
+ *                       only from SOURCE fields, which are the same whatever locale the reader used.
+ *
+ * We persist one extraction row per (email, language) so EN and AR results coexist — which means the same
+ * email produces two rows, each with its own apply-once ledger. Applying the same deadline from each row
+ * created the SAME deadline on the case twice, once titled in English and once in Arabic. In a legal system
+ * a duplicated deadline is a real hazard, so this key (plus a UNIQUE index in 00019 that enforces it in the
+ * database, where the application cannot get it wrong) makes the second one impossible.
+ *
+ * Verified against live data before choosing the fields: across every EN/AR pair, dueDate was byte-identical
+ * and the quote was identical once normalized (the model varied only its capitalisation). The title, as
+ * expected, was never the same.
+ */
+export function deadlineSourceKey(d: ExtractedDeadline): string {
+  const date = d.dueDate === NOT_STATED ? "nodate" : d.dueDate;
+  const quote = normForMatch(d.quote);
+  return `${date}#${quote ? stableKey(quote) : "-"}`;
+}
+
 /** Read a knownClient back off a stored row without trusting its shape. */
 function coerceKnownClient(v: unknown): KnownClient {
   if (!v || typeof v !== "object") return null;

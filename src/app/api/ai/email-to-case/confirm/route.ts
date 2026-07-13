@@ -13,17 +13,33 @@
 // No rate limit and no token cap here — this is a plain DB write that costs nothing. Gating it would only
 // punish the careful user who re-links twice.
 //
+// LINKING ALSO RECONCILES THE LEDGER WITH REALITY. The same email exists as TWO extraction rows (one per
+// language), each with its own apply-once ledger — so a deadline the /en row already turned into a task is
+// still offered as a live "Create task" button on the /ar row. The click is now harmless (00019's unique
+// index refuses the second task and /apply reports it as already created), but offering a button that
+// cannot do anything is a lie the UI tells. So on every link we ask the CASE which of this email's
+// deadlines already became tasks on it, and mark those applied on this row before answering.
+//
 // ERROR CODES: missing_input(400) unauthenticated(401) not_found(404) case_not_found(404)
 //              db_unavailable(503)
 
 import { after } from "next/server";
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import {
+  normalizeExtraction,
+  taskActionKey,
+  deadlineSourceKey,
+  type MatchCandidate,
+} from "@/lib/ai/email-to-case";
 import { log, newRequestId } from "@/lib/log";
 import { recordFeatureAudit } from "@/lib/ai/usage";
 
 export const runtime = "nodejs";
 export const maxDuration = 15;
+
+/** Must match the value /apply stamps on tasks.source_feature. */
+const TASK_SOURCE_FEATURE = "email_to_case";
 
 export async function POST(request: NextRequest) {
   const rid = newRequestId();
@@ -50,9 +66,12 @@ export async function POST(request: NextRequest) {
   // The RLS read IS the authorization: another tenant's extraction is not visible, so it comes back empty
   // and we answer 404 — the same answer a genuinely missing row gets, which also means the endpoint cannot
   // be used to probe whether an id exists elsewhere.
+  // result + grounding_hash are SELECTED for the reconciliation below: `result` carries the deadlines this
+  // row knows about, and grounding_hash is the email's identity ACROSS both language rows — which is what
+  // makes "did the other language already create this task?" answerable at all.
   const { data: row, error: rowErr } = await supabase
     .from("ai_email_extractions")
-    .select("id, matched_case_id, applied_actions")
+    .select("id, matched_case_id, applied_actions, result, grounding_hash")
     .eq("id", extractionId)
     .maybeSingle();
   if (rowErr) {
@@ -124,13 +143,82 @@ export async function POST(request: NextRequest) {
     await recordFeatureAudit(supabase, "email_to_case", caseId ? "link" : "unlink", extractionId);
   });
 
-  // Return the ledger the page must now render its Apply buttons against — a relink that cleared it and a
-  // re-confirm that did not must not be guessed at by the client.
-  const appliedActions = relinkedToDifferentCase
+  // The ledger AS WRITTEN ABOVE — a relink that cleared it and a re-confirm that did not must not be
+  // guessed at by the client.
+  let appliedActions = relinkedToDifferentCase
     ? []
     : ((row as { applied_actions?: unknown }).applied_actions as unknown[] | null ?? []).filter(
         (v): v is string => typeof v === "string"
       );
+
+  // ---------------------------------------------------------------------------------------------------
+  // RECONCILE THE LEDGER WITH THE TASKS THAT ACTUALLY EXIST ON THIS CASE.
+  //
+  // The tasks may have been created from the SIBLING-LANGUAGE row of this same email — a task created from
+  // the /en row is just as real on the case when the lawyer is reading /ar, and offering to create it again
+  // is offering a button whose only possible outcome is a duplicate:true bounce from /apply.
+  //
+  // ORDER IS LOAD-BEARING, and the two rules compose exactly because of it:
+  //   1. the UPDATE above already CLEARED the ledger if this was a relink to a DIFFERENT case (those
+  //      applications happened on the OLD case, so they say nothing about this one);
+  //   2. this lookup then RE-POPULATES it from the tasks that genuinely exist ON THE NEW CASE.
+  // Clearing first and re-deriving second means the ledger always describes THIS case, never a previous one.
+  //
+  // Cross-language identity is deadlineSourceKey (due date + normalized quote — SOURCE fields, identical in
+  // both languages); the ledger's own key is taskActionKey (includes the title, so it is per-row). This
+  // route is the only place both are needed at once: read by one key, write by the other.
+  //
+  // BEST-EFFORT BY DESIGN. A failure here must not fail the link — the link is the user's actual request,
+  // and the guarantee against duplicates is 00019's unique index plus /apply's 23505 handler, not this.
+  // The worst case of a failed lookup is a button that bounces, not a duplicate deadline.
+  if (caseId && row) {
+    const groundingHash = (row as { grounding_hash?: string | null }).grounding_hash ?? null;
+    const storedResult = (row as { result?: unknown }).result;
+    if (groundingHash) {
+      const { data: taskRows, error: tasksErr } = await supabase
+        .from("tasks")
+        .select("source_key")
+        .eq("case_id", caseId)
+        .eq("source_feature", TASK_SOURCE_FEATURE)
+        .eq("source_hash", groundingHash);
+
+      if (tasksErr) {
+        log.warn("confirm_applied_reconcile_failed", { rid, code: tasksErr.code });
+      } else {
+        const existingKeys = new Set(
+          ((taskRows ?? []) as { source_key: string | null }[])
+            .map((t) => t.source_key)
+            .filter((k): k is string => typeof k === "string" && k.length > 0)
+        );
+
+        if (existingKeys.size > 0) {
+          const storedCandidates =
+            ((storedResult ?? {}) as { candidates?: MatchCandidate[] }).candidates ?? [];
+          const extraction = normalizeExtraction(storedResult, { candidates: storedCandidates });
+
+          const merged = new Set(appliedActions);
+          for (const d of extraction.deadlines) {
+            if (existingKeys.has(deadlineSourceKey(d))) merged.add(taskActionKey(d));
+          }
+
+          if (merged.size !== appliedActions.length) {
+            const next = [...merged];
+            const { error: mergeErr } = await supabase
+              .from("ai_email_extractions")
+              .update({ applied_actions: next })
+              .eq("id", extractionId);
+            if (mergeErr) {
+              // The link SUCCEEDED. Persisting the reconciled ledger did not, so we neither fail the request
+              // nor claim a state the row does not hold — return the ledger as actually stored.
+              log.warn("confirm_applied_merge_persist_failed", { rid, code: mergeErr.code });
+            } else {
+              appliedActions = next;
+            }
+          }
+        }
+      }
+    }
+  }
 
   return Response.json({ ok: true, matchedCaseId: caseId, appliedActions });
 }

@@ -472,6 +472,12 @@ function EmailToCaseView({ locale }: { locale: string }) {
         candidates: Array.isArray(raw.candidates) ? (raw.candidates as MatchCandidate[]) : [],
         truncated: raw.truncated === true,
       });
+      // The ledger comes from the ROW (RLS-scoped) — still the server's, never a locally-guessed one. It is
+      // this row's ledger, though, so a reopened row will not yet know about a task the OTHER language's row
+      // of the same email created after this row was last linked: its Create-task button renders live. That
+      // is safe, and deliberately not worked around with a speculative client-side check — the click lands on
+      // /apply, which dedupes on the deadline's SOURCE key against a unique index, creates nothing, and comes
+      // back { duplicate: true }, which applyAction settles as "Task created". Optimistic here, correct there.
       adopt(ex, {
         id: row.id,
         linkedCaseId: row.matched_case_id,
@@ -522,12 +528,18 @@ function EmailToCaseView({ locale }: { locale: string }) {
       }
       setLinkedCaseId(selectedCaseId);
       // THE SERVER OWNS THE APPLY-ONCE LEDGER, so the page adopts what /confirm returns instead of keeping
-      // its own copy. The rules are not guessable from here: relinking to a DIFFERENT case CLEARS the ledger
-      // server-side (those tasks were created on the OLD case, so they say nothing about the new one), while
-      // an unlink and a re-confirm of the same case leave it intact (the tasks really exist — re-arming
-      // their buttons would invite a duplicate). Ignoring the response left every Create-task button stuck
-      // on "Task created" after a relink A -> B, so the deadline could not be created on B at all without a
-      // full page reload — the correction path led straight into a dead end.
+      // its own copy. The rules are not guessable from here, and there are now three of them:
+      //   1. Relinking to a DIFFERENT case CLEARS the ledger server-side (those tasks were created on the
+      //      OLD case, so they say nothing about the new one). Ignoring the response left every Create-task
+      //      button stuck on "Task created" after a relink A -> B, so the deadline could not be created on B
+      //      at all without a full page reload — the correction path led straight into a dead end.
+      //   2. An unlink, and a re-confirm of the same case, leave it INTACT (the tasks really exist —
+      //      re-arming their buttons would invite a duplicate).
+      //   3. The ledger comes back RE-POPULATED from the tasks that actually exist on the case being linked,
+      //      matched on the deadline's SOURCE key — which includes tasks created from the OTHER language's
+      //      row of this same email. So a deadline can arrive ALREADY APPLIED on a case this row has itself
+      //      applied nothing to. A page holding its own copy would show a live Create-task button over a
+      //      deadline that is already on the case, from the moment it linked.
       setAppliedKeys(new Set(appliedFrom(data?.appliedActions)));
       setAnnounce(
         selectedCaseId
@@ -559,13 +571,41 @@ function EmailToCaseView({ locale }: { locale: string }) {
         body: JSON.stringify({ extractionId, actionKey: key }),
       });
       const data = await res.json().catch(() => null);
-      const code = (data ?? {}) as { code?: string };
-      if (!res.ok && code.code !== "already_applied") {
+      const d = (data ?? {}) as { code?: string; duplicate?: boolean; appliedActions?: unknown };
+
+      // THREE DIFFERENT ANSWERS, ONE MEANING: the task now exists on the linked case.
+      //
+      //   200 { taskId }            — we just created it.
+      //   200 { duplicate: true }   — the SAME REAL-WORLD DEADLINE already became a task, from the OTHER
+      //                               language's extraction row of this same email. One email processed on
+      //                               /en and on /ar is TWO rows (one per language), each with its OWN
+      //                               apply-once ledger, and the ledger key (taskActionKey) contains the
+      //                               deadline TITLE — commentary, so it differs by language BY DESIGN. The
+      //                               two ledgers therefore could never have matched, and the same filing
+      //                               deadline got created on the case twice, once in English and once in
+      //                               Arabic. The server now dedupes on deadlineSourceKey (due date +
+      //                               normalized verbatim quote — SOURCE fields, identical in both
+      //                               languages) against a partial unique index on `tasks`, and reports the
+      //                               collision as a SUCCESS rather than an error. It is one: the lawyer
+      //                               wanted this deadline on this case, and it is on this case. An error
+      //                               banner here would be the page telling them their task does not exist
+      //                               while it sits on the case, and would push them to click again.
+      //   409 already_applied       — THIS row's own ledger already holds the key.
+      //
+      // Everything else (unauthenticated, not_linked, bad_action, db_unavailable) is a real failure.
+      if (!res.ok && d.code !== "already_applied") {
         setError(messageForError(res, data, t));
         return;
       }
-      // already_applied (409) means the task exists — that is the state the UI wanted, not an error.
-      setAppliedKeys((prev) => new Set(prev).add(key));
+      // THE SERVER OWNS THE LEDGER — adopt what it returns instead of keeping a local copy (all three paths
+      // above carry appliedActions as the server now holds it, and the duplicate path can carry keys this
+      // page never applied). `key` is unioned in because each of those three answers is a statement that the
+      // task exists for it: that is not a guess, it is the reply we were just handed, and it keeps the button
+      // settled even if the route's best-effort marker write failed — re-arming a button over an existing
+      // task is precisely the duplicate this whole ledger exists to prevent.
+      setAppliedKeys(new Set([...appliedFrom(d.appliedActions), key]));
+      // "Task created" is the honest label on the duplicate path too: it was created, from this email, for
+      // this deadline — just from the other language's row. (No new i18n key: en/ar parity is locked.)
       setAnnounce(t("taskCreated"));
       refreshLists();
     } catch (e) {
