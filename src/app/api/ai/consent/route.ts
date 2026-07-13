@@ -21,7 +21,10 @@ import { log } from "@/lib/log";
 export const runtime = "nodejs";
 export const maxDuration = 15;
 
-const NOTICE_VERSION = "v1";
+// Per-feature notice version — bump a feature's entry when its consent NOTICE TEXT changes, so each acceptance
+// record reflects WHICH wording the user accepted. email_to_case -> v2 restores the cross-border "(US)" +
+// third-party-AI disclosure the v1 wording had dropped (see emailToCase.consentNotice). §8 is unchanged.
+const NOTICE_VERSION: Record<string, string> = { contract_review: "v1", email_to_case: "v2" };
 
 // Allow-list rather than free text: `feature` lands in a compliance record, so a typo (or an injected value)
 // must not silently create a phantom feature that nobody audits. AI_COMPLIANCE_FEATURES is shared with
@@ -45,7 +48,7 @@ export async function POST(request: NextRequest) {
 
   const { error } = await supabase.rpc("record_ai_consent", {
     p_feature: feature,
-    p_notice_version: NOTICE_VERSION,
+    p_notice_version: NOTICE_VERSION[feature] ?? "v1",
   });
   if (error) {
     const preMigration =

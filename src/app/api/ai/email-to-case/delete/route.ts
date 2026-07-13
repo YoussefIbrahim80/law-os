@@ -10,18 +10,30 @@
 // and no way to delete anything — a compliance surface that is present at the front and hollow at the back.
 // This is the back.
 //
+// ERASE THE WHOLE EMAIL, NOT ONE ROW. §9 stores one row PER (email, LANGUAGE) — the /en and /ar readings of
+// the same email are two rows sharing (tenant_id, grounding_hash), each holding its OWN full copy of the
+// verbatim raw_email. The rest of the feature already treats them as one thing (force-supersede, the link
+// triggers, the ledger reconcile all fan out over grounding_hash), but erasure must too: deleting only the
+// row the lawyer opened would leave the sibling-language copy — a complete second verbatim copy of the
+// correspondence — sitting in the table, and because history is locale-scoped it is invisible from the locale
+// they erased from. So we delete EVERY row that shares this email's grounding_hash. RLS confines the DELETE to
+// the caller's tenant, which is exactly the sibling set. (Legacy rows with a NULL grounding_hash predate §9's
+// hashing and can only be addressed by id — we fall back to that.)
+//
 // WHAT IT DOES NOT TOUCH — deliberately, and load-bearing:
 //   • The CASE the email was linked to. matched_case_id's ON DELETE SET NULL runs on the CASES side (delete a
 //     case -> the extraction's link is nulled). Nothing cascades the other way, and no table has an FK to
-//     ai_email_extractions at all (verified against the schema), so this DELETE reaches exactly one row.
+//     ai_email_extractions at all (verified against the schema).
 //   • The TASKS that /apply already created on that case. They carry only source_feature/source_hash/
 //     source_key — provenance strings, not a foreign key — so they survive by construction. That is the
 //     intent, not an oversight: a task on a live case is a lawyer's work product and may already have been
 //     reassigned, rescheduled or partly done. Erasing the email must not silently remove a deadline from a
-//     matter. Deleting the task is a separate, deliberate act on /tasks.
+//     matter. Deleting the task is a separate, deliberate act on /tasks. (The task's provenance note no longer
+//     carries the sender's name/email — see /apply — so what survives is the deadline, not free-standing PII.)
 //
-// The row's DISAPPEARANCE is what erases the PII: raw_email and result live in the row, so one DELETE takes
-// both. Nothing is soft-deleted — an "erasure" that keeps the text in a deleted_at column is not an erasure.
+// The rows' DISAPPEARANCE is what erases the PII: raw_email and result live in the rows, so one DELETE across
+// the sibling set takes all of it. Nothing is soft-deleted — an "erasure" that keeps the text in a deleted_at
+// column is not an erasure.
 //
 // ERROR CODES: missing_input(400) unauthenticated(401) not_found(404) delete_failed(502)
 
@@ -58,7 +70,7 @@ export async function POST(request: NextRequest) {
   // exists somewhere else. There is no separate "may I?" check to forget, because the read IS the check.
   const { data: row, error: loadErr } = await supabase
     .from("ai_email_extractions")
-    .select("id")
+    .select("id, grounding_hash")
     .eq("id", extractionId)
     .maybeSingle();
   if (loadErr) {
@@ -71,17 +83,21 @@ export async function POST(request: NextRequest) {
   if (!row) {
     return Response.json({ error: "That extraction no longer exists.", code: "not_found" }, { status: 404 });
   }
+  const groundingHash = (row as { grounding_hash: string | null }).grounding_hash;
 
-  // .select() the deleted row back. A DELETE that RLS refuses is NOT an error in PostgREST — it matches zero
+  // .select() the deleted rows back. A DELETE that RLS refuses is NOT an error in PostgREST — it matches zero
   // rows and returns 204, so an unchecked delete would answer "Deleted" while raw_email sat untouched in the
   // table. Erasure is the one operation that must never be reported optimistically, so we make the database
   // tell us what it actually removed. Zero rows here means someone else deleted it between the read and the
   // write (or a DELETE policy is missing) — either way this request erased nothing and must not claim it did.
-  const { data: deleted, error: delErr } = await supabase
-    .from("ai_email_extractions")
-    .delete()
-    .eq("id", extractionId)
-    .select("id");
+  //
+  // Delete the whole sibling set (every language row of this email) by grounding_hash; RLS scopes it to the
+  // caller's tenant. Legacy rows with no hash can only be reached by id.
+  const query = supabase.from("ai_email_extractions").delete();
+  const { data: deleted, error: delErr } = await (groundingHash
+    ? query.eq("grounding_hash", groundingHash)
+    : query.eq("id", extractionId)
+  ).select("id");
   if (delErr) {
     log.error("delete_extraction_failed", { rid, code: delErr.code });
     return Response.json(
@@ -104,5 +120,5 @@ export async function POST(request: NextRequest) {
     await recordFeatureAudit(supabase, "email_to_case", "delete", extractionId);
   });
 
-  return Response.json({ ok: true });
+  return Response.json({ ok: true, deletedCount: deleted.length });
 }

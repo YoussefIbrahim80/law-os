@@ -36,7 +36,6 @@ import {
 } from "@/lib/ai/email-to-case";
 import { TASK_SOURCE_FEATURE, toActionKeys } from "@/lib/ai/email-to-case-ledger";
 import { truncate } from "@/lib/ai/grounding";
-import { isNotStated } from "@/lib/ai/bidi";
 import { log, newRequestId } from "@/lib/log";
 import { recordFeatureAudit } from "@/lib/ai/usage";
 
@@ -55,13 +54,15 @@ const PG_COLUMN_MISSING = ["PGRST204", "42703"];
  *  materializes on a case with no provenance is worse than no task — nobody knows whether to trust it. */
 const MAX_NOTES_CHARS = 500;
 
-function provenanceNote(e: { senderName: string; senderEmail: string; subject: string }): string {
-  const sender = [e.senderName, isNotStated(e.senderEmail) || !e.senderEmail ? "" : `<${e.senderEmail}>`]
-    .filter((s) => s && !isNotStated(s))
-    .join(" ");
+function provenanceNote(sourceHash: string | null): string {
+  // Deliberately carries NO free-standing PII (no sender name, email, or subject). This note SURVIVES both
+  // erasure and retention — a task on a live matter is retained work product — so putting the correspondent's
+  // name and address here would leave their PII behind after an "erase my data" request, with no product path
+  // to remove it (the delete route and the retention prune both, correctly, never touch tasks). The email row
+  // itself is the record and IS erasable; the source hash makes this task traceable back to it for support
+  // without exposing anyone. The deadline TITLE (task subject) stays as-is — it is the actionable work product.
   const parts = ["Created from an email by AI Email-to-Case."];
-  if (sender) parts.push(`From: ${sender}`);
-  if (e.subject && !isNotStated(e.subject)) parts.push(`Subject: ${e.subject}`);
+  if (sourceHash) parts.push(`Source: ${sourceHash.slice(0, 12)}.`);
   return truncate(parts.join(" "), MAX_NOTES_CHARS);
 }
 
@@ -179,7 +180,7 @@ export async function POST(request: NextRequest) {
       due_date: action.dueDate, // null when the email stated no resolvable date — an honest empty, not today's date
       task_type: "deadline",
       status: "pending",
-      notes: provenanceNote(extraction),
+      notes: provenanceNote(stored.grounding_hash),
       source_feature: TASK_SOURCE_FEATURE,
       source_hash: stored.grounding_hash,
       source_key: sourceKey,

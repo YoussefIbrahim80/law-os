@@ -999,7 +999,7 @@ function EmailToCaseView({ locale }: { locale: string }) {
       {/* Data-processing consent (the email text leaves the firm's infrastructure) */}
       <ConsentGate
         feature="email_to_case"
-        storageKey="e2c_ai_consent_ack_v1"
+        storageKey="e2c_ai_consent_ack_v2"
         title={t("consentTitle")}
         notice={t("consentNotice")}
         ackLabel={t("consentAck")}

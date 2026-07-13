@@ -732,7 +732,7 @@
     "disclaimer": "The email text you paste is sent to OpenAI for analysis. Do not paste anything your client has not agreed to share.",
     "resultsDisclaimer": "AI-assisted triage to support a qualified lawyer. It is not legal advice, and every link and task below needs your confirmation.",
     "consentTitle": "Before you start",
-    "consentNotice": "The email you paste is sent to OpenAI to be analysed. Only paste correspondence your firm is permitted to process this way.",
+    "consentNotice": "The email you paste — and the case details used to match it — are sent to OpenAI (US) for analysis. Do not submit it if your firm's policy prohibits sharing client or third-party data with a third-party AI provider.",
     "consentAck": "I understand",
     "quotaUsedPct": "{pct}% of today's AI budget used",
     "aiDisabledForFirm": "AI features are switched off for your firm. An administrator can re-enable them in Settings.",
