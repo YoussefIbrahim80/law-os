@@ -10,7 +10,7 @@
 // firm-authored CONTENT. A firm may author in one language only; the renderer falls back rather than showing
 // an empty row.
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
@@ -46,6 +46,8 @@ import {
   type OnboardingTemplateStepRow,
 } from "@/lib/onboarding";
 import { contentDir, contentLang } from "@/lib/ai/bidi";
+import { useAnnouncer } from "@/lib/ui/announcer";
+import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -58,16 +60,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 
 export default function OnboardingTemplatesPage() {
   const pathname = usePathname();
@@ -85,6 +77,10 @@ const EMPTY_STEP_FORM: StepForm = { title_en: "", title_ar: "", offset: "" };
 
 /** Stable identity so the derived `steps` is not a new array on every render. */
 const EMPTY_TEMPLATE_STEPS: OnboardingTemplateStepRow[] = [];
+
+/** Matches create_onboarding_from_template's BETWEEN guard (00025 F). An offset outside it is DROPPED by
+ *  the RPC, so storing one here would promise a due date the instantiated checklist never gets. */
+const MAX_DUE_OFFSET_DAYS = 3650;
 
 function TemplatesView({ locale }: { locale: string }) {
   const t = useTranslations("onboarding.templates");
@@ -147,19 +143,8 @@ function TemplatesView({ locale }: { locale: string }) {
   const [stepError, setStepError] = useState<string | null>(null);
 
   const [duplicating, setDuplicating] = useState(false);
-  const [confirmState, setConfirmState] = useState<{
-    title: string;
-    body: string;
-    confirmLabel: string;
-    onConfirm: () => void;
-  } | null>(null);
-
-  const [announce, setAnnounce] = useState("");
-  const announceSeqRef = useRef(0);
-  const setAnnounceMsg = useCallback((msg: string) => {
-    announceSeqRef.current += 1;
-    setAnnounce(msg + "​".repeat(announceSeqRef.current % 2));
-  }, []);
+  const [confirmState, setConfirmState] = useState<ConfirmRequest | null>(null);
+  const { message: announce, announce: setAnnounceMsg } = useAnnouncer();
 
   const selected = useMemo(
     () => templates.find((tpl) => tpl.id === selectedId) ?? null,
@@ -275,6 +260,9 @@ function TemplatesView({ locale }: { locale: string }) {
       }
       const row = data as OnboardingTemplateRow;
       setTemplates((prev) => [row, ...prev]);
+      // Seed the count, exactly as load() does: a brand-new template has zero steps, and that is knowable —
+      // leaving it unseeded renders "step count unavailable", which means something else entirely.
+      setStepCounts((prev) => ({ counts: new Map(prev.counts).set(row.id, 0), exact: prev.exact }));
       setAnnounceMsg(t("announceCreated"));
       setSelectedId(row.id);
     }
@@ -352,8 +340,17 @@ function TemplatesView({ locale }: { locale: string }) {
       }))
     );
     if (stepsErr) {
-      await supabase.from("onboarding_templates").delete().eq("id", tpl.id);
+      const { error: rollbackErr } = await supabase
+        .from("onboarding_templates")
+        .delete()
+        .eq("id", tpl.id);
       setDuplicating(false);
+      if (rollbackErr) {
+        // A double fault. The empty template is real and visible, so say so rather than claiming nothing
+        // happened — the comment above promises the parent is removed, and here it was not.
+        setTemplates((prev) => [tpl, ...prev]);
+        setStepCounts((prev) => ({ counts: new Map(prev.counts).set(tpl.id, 0), exact: prev.exact }));
+      }
       setActionError(templateError_(stepsErr, t));
       return;
     }
@@ -404,7 +401,7 @@ function TemplatesView({ locale }: { locale: string }) {
     // create_onboarding_from_template drops an offset outside this range rather than failing, so a value
     // stored beyond it would show here as a promised due date and produce none on every instantiated
     // checklist. Reject it at the point of entry instead of storing a promise the RPC will not keep.
-    if (offset !== null && (offset < 0 || offset > 3650)) {
+    if (offset !== null && (offset < 0 || offset > MAX_DUE_OFFSET_DAYS)) {
       setStepError(t("errorOffsetRange"));
       return;
     }
@@ -848,7 +845,7 @@ function TemplatesView({ locale }: { locale: string }) {
                 type="number"
                 inputMode="numeric"
                 min={0}
-                max={3650}
+                max={MAX_DUE_OFFSET_DAYS}
                 value={stepForm.offset}
                 onChange={(e) => setStepForm({ ...stepForm, offset: e.target.value })}
               />
@@ -883,25 +880,14 @@ function TemplatesView({ locale }: { locale: string }) {
       </Dialog>
 
       {confirmState && (
-        <AlertDialog
-          open
-          onOpenChange={(open) => {
-            if (!open) setConfirmState(null);
-          }}
-        >
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>{confirmState.title}</AlertDialogTitle>
-              <AlertDialogDescription>{confirmState.body}</AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel size="sm">{tCommon("cancel")}</AlertDialogCancel>
-              <AlertDialogAction size="sm" variant="destructive" onClick={confirmState.onConfirm}>
-                {confirmState.confirmLabel}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <ConfirmDialog
+          title={confirmState.title}
+          body={confirmState.body}
+          confirmLabel={confirmState.confirmLabel}
+          cancelLabel={tCommon("cancel")}
+          onConfirm={confirmState.onConfirm}
+          onCancel={() => setConfirmState(null)}
+        />
       )}
     </div>
   );

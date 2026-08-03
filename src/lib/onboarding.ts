@@ -170,7 +170,7 @@ export function computeProgress(steps: readonly { completed: boolean }[]): Onboa
   return {
     done,
     total,
-    pct: total === 0 ? 0 : Math.round((done / total) * 100),
+    pct: progressPct({ done, total }),
     // An empty checklist is NOT complete — "0 of 0 done" is something still to fill in, and calling it
     // finished would be a false green. This matches the DB trigger in 00025 E.2 exactly; if the two ever
     // disagree the page would contradict the status badge the database computed.
@@ -203,6 +203,13 @@ export function localizedTemplateStepTitle(
  *  middle step of three and the next append reuses the last one's order). Returns 1 for an empty list. */
 export function nextSortOrder(steps: readonly { sort_order: number }[]): number {
   return steps.reduce((max, s) => Math.max(max, Number.isFinite(s.sort_order) ? s.sort_order : 0), 0) + 1;
+}
+
+/** Percentage complete from a done/total pair, for a list card that already has the counts and does not
+ *  need the whole step rows. Same rounding as computeProgress, in one place, so a card and a detail bar can
+ *  never disagree by a percentage point. */
+export function progressPct(p: { done: number; total: number }): number {
+  return p.total === 0 ? 0 : Math.round((p.done / p.total) * 100);
 }
 
 /** Completion rate as a percentage of all checklists ever started, or null when the firm has none — a firm

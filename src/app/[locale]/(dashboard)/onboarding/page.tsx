@@ -49,12 +49,14 @@ import {
   getOnboardingTemplates,
   getClientsByIds,
   ONBOARDING_COLS,
+  ONBOARDING_STEP_COLS,
   type AssignableProfile,
 } from "@/lib/supabase/queries";
 import {
   BUILT_IN_TEMPLATE_ID,
   BUILT_IN_TEMPLATE_NAME_AR,
   BUILT_IN_TEMPLATE_NAME_EN,
+  BUILT_IN_TEMPLATE_STEPS,
   builtInStepsPayload,
   completionRate,
   computeProgress,
@@ -62,12 +64,16 @@ import {
   localizedStepTitle,
   nextSortOrder,
   ONBOARDING_LIST_CAP,
+  progressPct,
   type OnboardingProgressRow,
   type OnboardingRow,
   type OnboardingStepRow,
   type OnboardingTemplateRow,
 } from "@/lib/onboarding";
 import { contentDir, contentLang } from "@/lib/ai/bidi";
+import { formatIsoDay, formatTimestamp, todayIsoDay } from "@/lib/format-date";
+import { useAnnouncer } from "@/lib/ui/announcer";
+import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import type { ClientOption } from "@/lib/supabase/queries";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -84,16 +90,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import {
   Select,
   SelectContent,
@@ -140,11 +136,7 @@ function OnboardingView({ locale }: { locale: string }) {
   const [onboardings, setOnboardings] = useState<OnboardingRow[]>([]);
   const [progressRows, setProgressRows] = useState<OnboardingProgressRow[]>([]);
   const [clients, setClients] = useState<ClientOption[]>([]);
-  // `loaded` matters: with the enrichment read failed, an assigned checklist must not claim "Unassigned".
-  const [profiles, setProfiles] = useState<{ loaded: boolean; rows: AssignableProfile[] }>({
-    loaded: false,
-    rows: [],
-  });
+  const [profiles, setProfiles] = useState<AssignableProfile[]>([]);
   const [templates, setTemplates] = useState<OnboardingTemplateRow[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -222,25 +214,12 @@ function OnboardingView({ locale }: { locale: string }) {
   const [stepError, setStepError] = useState<string | null>(null);
 
   // --- confirms + announcements ---------------------------------------------------------------
-  const [confirmState, setConfirmState] = useState<{
-    title: string;
-    body: string;
-    confirmLabel: string;
-    onConfirm: () => void;
-  } | null>(null);
-  const [announce, setAnnounce] = useState("");
-  // A REPEATED identical status ("Step completed" for a 2nd step) must still be spoken: React does not
-  // mutate the DOM text node for an equal string, so the live region would stay silent exactly when the
-  // per-step confirmation matters most. An alternating zero-width space keeps the text always-changing.
-  const announceSeqRef = useRef(0);
-  const setAnnounceMsg = useCallback((msg: string) => {
-    announceSeqRef.current += 1;
-    setAnnounce(msg + "​".repeat(announceSeqRef.current % 2));
-  }, []);
+  const [confirmState, setConfirmState] = useState<ConfirmRequest | null>(null);
+  const { message: announce, announce: setAnnounceMsg } = useAnnouncer();
 
   // --- lookups --------------------------------------------------------------------------------
   const clientById = useMemo(() => new Map(clients.map((c) => [c.id, c])), [clients]);
-  const profileById = useMemo(() => new Map(profiles.rows.map((p) => [p.id, p])), [profiles]);
+  const profileById = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
   const templateById = useMemo(() => new Map(templates.map((tpl) => [tpl.id, tpl])), [templates]);
 
   /** The owner's display name, or a marker for why there isn't one. "" means genuinely unassigned; null
@@ -337,10 +316,16 @@ function OnboardingView({ locale }: { locale: string }) {
       // silently truncates at PostgREST's 1000-row cap, and this map is the sole source of the displayed
       // name — so past that cap a live client renders as the "Client removed" tombstone and becomes
       // unsearchable, with no error anywhere. getClientsByIds dedupes and chunks the id list.
-      const clientRes = await getClientsByIds(
-        supabase,
-        obRes.rows.map((r) => r.client_id).filter((id): id is string => !!id)
-      );
+      // Both derive from obRes.rows and neither consumes the other, so they go together rather than in
+      // series. Progress is allowed to fail on its own: the onboardings loaded fine, so the bars degrade to
+      // "not loaded" (a dash) rather than taking the page down with them.
+      const [clientRes, progressRes] = await Promise.all([
+        getClientsByIds(
+          supabase,
+          obRes.rows.map((r) => r.client_id).filter((id): id is string => !!id)
+        ),
+        getOnboardingProgress(supabase, obRes.rows.map((r) => r.id)).catch(() => null),
+      ]);
       if (clientRes.error) throw clientRes.error;
       if (seq !== loadSeqRef.current) return;
 
@@ -348,15 +333,7 @@ function OnboardingView({ locale }: { locale: string }) {
       setClients(clientRes.data);
       setTemplates(tplRes.rows);
       setMigrationRequired(obRes.migrationRequired || tplRes.migrationRequired);
-
-      // Progress for the list's bars. A failure here must not blank the list — the onboardings themselves
-      // loaded fine, so the bars degrade to "not loaded" (a dash) rather than taking the page down.
-      try {
-        const rows = await getOnboardingProgress(supabase, obRes.rows.map((r) => r.id));
-        if (seq === loadSeqRef.current) setProgressRows(rows);
-      } catch {
-        if (seq === loadSeqRef.current) setProgressRows([]);
-      }
+      setProgressRows(progressRes ?? []);
     } catch (e) {
       if (seq === loadSeqRef.current) {
         setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
@@ -371,8 +348,8 @@ function OnboardingView({ locale }: { locale: string }) {
     // Enrichment reads: a failure here degrades a NAME or the KPI cards, never the page, so each is
     // swallowed separately rather than folded into the blocking load above.
     getAssignableProfiles(supabase)
-      .then((rows) => setProfiles({ loaded: true, rows }))
-      .catch(() => setProfiles({ loaded: false, rows: [] }));
+      .then(setProfiles)
+      .catch(() => setProfiles([]));
     void refreshStats();
   }, [load, supabase, refreshStats]);
 
@@ -412,17 +389,22 @@ function OnboardingView({ locale }: { locale: string }) {
     if (!createOpen) return;
     const q = clientQuery;
     let active = true;
-    searchClients(supabase, q, 12)
-      .then((rows) => {
-        if (active) setClientResultState({ q, rows, failed: false });
-      })
-      .catch(() => {
-        // A FAILED search is not "no such client". Rendering the empty-state copy here would assert the
-        // client does not exist, in the picker that gates the whole feature.
-        if (active) setClientResultState({ q, rows: [], failed: true });
-      });
+    // Debounced: typing a 12-letter client name previously fired twelve tenant-wide ilike scans, one per
+    // keystroke. The tag on the result still handles ordering, so this is purely about not asking.
+    const timer = setTimeout(() => {
+      searchClients(supabase, q, 12)
+        .then((rows) => {
+          if (active) setClientResultState({ q, rows, failed: false });
+        })
+        .catch(() => {
+          // A FAILED search is not "no such client". Rendering the empty-state copy here would assert the
+          // client does not exist, in the picker that gates the whole feature.
+          if (active) setClientResultState({ q, rows: [], failed: true });
+        });
+    }, 250);
     return () => {
       active = false;
+      clearTimeout(timer);
     };
   }, [clientQuery, createOpen, supabase]);
 
@@ -486,20 +468,33 @@ function OnboardingView({ locale }: { locale: string }) {
   const pickedTemplateId =
     templateChoice ?? templates.find((tpl) => tpl.is_default)?.id ?? BUILT_IN_TEMPLATE_ID;
 
-  const activeProfiles = useMemo(() => profiles.rows.filter((p) => p.is_active), [profiles]);
+  // `!== false`, not truthiness: profiles.is_active is nullable (00001), and a NULL is an unset flag on a
+  // perfectly current colleague — dropping them from the picker would be wrong.
+  const activeProfiles = useMemo(() => profiles.filter((p) => p.is_active !== false), [profiles]);
   // Built from ALL profiles, not just the active ones: the map is what Base UI's <SelectValue> renders, so
   // omitting a departed colleague makes a step already assigned to them show a raw UUID. The dropdown still
   // OFFERS only active people — you cannot newly assign work to someone who has left, but you can see who
   // holds it today.
   const assigneeItems = useMemo(() => {
     const items: Record<string, string> = { "": t("unassigned") };
-    for (const p of profiles.rows) {
+    for (const p of profiles) {
       items[p.id] = (locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en) || "";
     }
     return items;
   }, [profiles, locale, t]);
 
   // --- actions --------------------------------------------------------------------------------
+
+  /** Would this set of rows change the checklist's DB-derived status? The database owns status and
+   *  completed_at, so they have to be re-read when they move — but they can only move when the checklist
+   *  crosses between complete and incomplete, which is knowable from the rows without asking. */
+  const statusWouldChange = useCallback(
+    (onboardingId: string, rows: OnboardingStepRow[]): boolean => {
+      const expected = computeProgress(rows).complete ? "completed" : "in_progress";
+      return onboardings.find((o) => o.id === onboardingId)?.status !== expected;
+    },
+    [onboardings]
+  );
 
   /** Update the LIST-level progress entry for one checklist from the rows already in hand.
    *
@@ -579,12 +574,12 @@ function OnboardingView({ locale }: { locale: string }) {
           : t("announceStepUndone", { title: localizedStepTitle(step, locale) })
       );
       setProgressFrom(parentId, nextRows);
-      // The status badge and completed_at are DERIVED by the database, so they have to come back from it.
-      const before = onboardings.find((o) => o.id === parentId)?.status;
-      const after = await refreshRow(parentId);
-      // Only re-read the firm-wide aggregate when this tick actually changed the checklist's status —
-      // otherwise every tick would pay for a KPI refresh that cannot have moved.
-      if (after && after.status !== before) void refreshStats();
+      // The status badge and completed_at are DERIVED by the database, so re-read them — but only when this
+      // tick can actually have moved them. Nine of ten ticks on a twelve-step checklist cannot.
+      if (statusWouldChange(parentId, nextRows)) {
+        const after = await refreshRow(parentId);
+        if (after) void refreshStats();
+      }
     },
     [
       busyStepIds,
@@ -593,7 +588,7 @@ function OnboardingView({ locale }: { locale: string }) {
       setProgressFrom,
       refreshRow,
       refreshStats,
-      onboardings,
+      statusWouldChange,
       setAnnounceMsg,
       t,
       locale,
@@ -710,9 +705,7 @@ function OnboardingView({ locale }: { locale: string }) {
         .from("onboarding_steps")
         .update(payload)
         .eq("id", editingStep.id)
-        .select(
-          "id, onboarding_id, title, title_ar, sort_order, completed, completed_at, assigned_to, due_date, notes"
-        )
+        .select(ONBOARDING_STEP_COLS)
         .single();
       setSavingStep(false);
       if (upErr) {
@@ -733,9 +726,7 @@ function OnboardingView({ locale }: { locale: string }) {
           sort_order: nextSortOrder(detailSteps),
           ...payload,
         })
-        .select(
-          "id, onboarding_id, title, title_ar, sort_order, completed, completed_at, assigned_to, due_date, notes"
-        )
+        .select(ONBOARDING_STEP_COLS)
         .single();
       setSavingStep(false);
       if (insErr) {
@@ -750,9 +741,10 @@ function OnboardingView({ locale }: { locale: string }) {
       updateSteps(selectedId, () => nextRows);
       setAnnounceMsg(t("announceStepAdded"));
       setProgressFrom(selectedId, nextRows);
-      const before = onboardings.find((o) => o.id === selectedId)?.status;
-      const after = await refreshRow(selectedId);
-      if (after && after.status !== before) void refreshStats();
+      if (statusWouldChange(selectedId, nextRows)) {
+        const after = await refreshRow(selectedId);
+        if (after) void refreshStats();
+      }
     }
   }, [
     savingStep,
@@ -764,7 +756,7 @@ function OnboardingView({ locale }: { locale: string }) {
     setProgressFrom,
     refreshRow,
     refreshStats,
-    onboardings,
+    statusWouldChange,
     setAnnounceMsg,
     t,
     updateSteps,
@@ -785,9 +777,10 @@ function OnboardingView({ locale }: { locale: string }) {
       // heading so a keyboard or screen-reader user is not dropped to the top of the document.
       requestAnimationFrame(() => document.getElementById("onboarding-steps-heading")?.focus());
       setProgressFrom(parentId, nextRows);
-      const before = onboardings.find((o) => o.id === parentId)?.status;
-      const after = await refreshRow(parentId);
-      if (after && after.status !== before) void refreshStats();
+      if (statusWouldChange(parentId, nextRows)) {
+        const after = await refreshRow(parentId);
+        if (after) void refreshStats();
+      }
     },
     [
       supabase,
@@ -795,7 +788,7 @@ function OnboardingView({ locale }: { locale: string }) {
       setProgressFrom,
       refreshRow,
       refreshStats,
-      onboardings,
+      statusWouldChange,
       setAnnounceMsg,
       t,
       updateSteps,
@@ -1071,7 +1064,7 @@ function OnboardingView({ locale }: { locale: string }) {
                 const p = progressById.get(o.id);
                 const client = o.client_id ? clientById.get(o.client_id) : null;
                 const clientName = client ? localizedName(client, locale) : t("unknownClient");
-                const pct = p && p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
+                const pct = p ? progressPct(p) : 0;
                 return (
                   <Card key={o.id} className="transition-shadow hover:shadow-md">
                     <CardContent className="pt-4">
@@ -1214,7 +1207,7 @@ function OnboardingView({ locale }: { locale: string }) {
               </Select>
               <p className="text-xs text-muted-foreground">
                 {pickedTemplateId === BUILT_IN_TEMPLATE_ID
-                  ? t("builtInHint", { count: builtInStepsPayload().length })
+                  ? t("builtInHint", { count: BUILT_IN_TEMPLATE_STEPS.length })
                   : t("templateHint")}
               </p>
             </div>
@@ -1745,48 +1738,6 @@ function StatCard({
   );
 }
 
-/**
- * The gate in front of anything irreversible. Uses the shared AlertDialog primitive rather than a
- * hand-rolled div so it keeps a focus trap, Escape-to-close, focus return and RTL-aware layout — a
- * hand-rolled confirm lets a keyboard user tab straight past it into the page behind.
- */
-function ConfirmDialog({
-  title,
-  body,
-  confirmLabel,
-  cancelLabel,
-  onConfirm,
-  onCancel,
-}: {
-  title: string;
-  body: string;
-  confirmLabel: string;
-  cancelLabel: string;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <AlertDialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onCancel();
-      }}
-    >
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{body}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm">{cancelLabel}</AlertDialogCancel>
-          <AlertDialogAction size="sm" variant="destructive" onClick={onConfirm}>
-            {confirmLabel}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
-}
 
 /** When the engagement started, for display.
  *
@@ -1798,37 +1749,3 @@ function startedLabel(row: { start_date: string | null; created_at: string }, lo
   return row.start_date ? formatIsoDay(row.start_date, locale) : formatTimestamp(row.created_at, locale);
 }
 
-/** Today as YYYY-MM-DD from LOCAL parts. toISOString() would shift the date backwards for anyone west of
- *  UTC and forwards past midnight in the Gulf, so a checklist started today could be dated yesterday. */
-function todayIsoDay(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
-/** A stored timestamp, in a month-NAME format. NOT d/m/y, and NOT forced to dir="ltr": forcing LTR on an
- *  Arabic-locale date scrambles it (the §8 bug that rendered "62026/7/"). */
-function formatTimestamp(iso: string, locale: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return new Intl.DateTimeFormat(locale === "ar" ? "ar" : locale, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  }).format(d);
-}
-
-/** A DATE-ONLY value (a step's YYYY-MM-DD due date). Formatted in UTC so the date never slips a day in a
- *  negative-offset timezone — a due date that renders one day early is a missed deadline. */
-function formatIsoDay(value: string, locale: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!m) return "";
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  if (Number.isNaN(d.getTime())) return "";
-  return new Intl.DateTimeFormat(locale === "ar" ? "ar" : locale, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    timeZone: "UTC",
-  }).format(d);
-}

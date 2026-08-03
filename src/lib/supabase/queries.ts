@@ -235,7 +235,9 @@ export async function searchCases(
  *  is separate rather than a change to it: an assignee PICKER must not offer a deactivated lawyer, while a
  *  step already assigned to one must still render their name (§7's is_active rule, both directions). */
 export interface AssignableProfile extends ProfileOption {
-  is_active: boolean;
+  /** Nullable: `profiles.is_active` is `BOOLEAN DEFAULT TRUE` with no NOT NULL (00001), so a NULL means the
+   *  flag was never set on a current colleague — callers must test `!== false`, not truthiness. */
+  is_active: boolean | null;
 }
 
 export async function getAssignableProfiles(supabase: SupabaseClient): Promise<AssignableProfile[]> {
@@ -392,7 +394,7 @@ function withZeroes(ids: string[], rows: OnboardingProgressRow[]): OnboardingPro
   return [...rows, ...ids.filter((id) => !seen.has(id)).map((id) => ({ onboarding_id: id, total: 0, done: 0 }))];
 }
 
-const ONBOARDING_STEP_COLS =
+export const ONBOARDING_STEP_COLS =
   "id, onboarding_id, title, title_ar, sort_order, completed, completed_at, assigned_to, due_date, notes";
 
 /** The full step rows for ONE checklist, in display order. `sort_order` has no unique constraint (a reorder
@@ -462,17 +464,17 @@ export async function getOnboardingTemplateStepCounts(
   return { counts, exact: rows.length < TEMPLATE_STEP_COUNT_SCAN_LIMIT };
 }
 
-/** Template steps, in display order. Pass a template id for one template's steps, or omit it to load every
- *  template's steps in one round-trip. */
+/** ONE template's steps, in display order. (There was an optional-id branch that loaded every template's
+ *  steps at once; it had no caller and no row bound, so it is gone — `getOnboardingTemplateStepCounts` is
+ *  the bounded way to ask about all templates.) */
 export async function getOnboardingTemplateSteps(
   supabase: SupabaseClient,
-  templateId?: string
+  templateId: string
 ): Promise<OnboardingTemplateStepRow[]> {
-  let builder = supabase
+  const { data, error } = await supabase
     .from("onboarding_template_steps")
-    .select("id, template_id, title_en, title_ar, sort_order, default_due_offset_days");
-  if (templateId) builder = builder.eq("template_id", templateId);
-  const { data, error } = await builder
+    .select("id, template_id, title_en, title_ar, sort_order, default_due_offset_days")
+    .eq("template_id", templateId)
     .order("sort_order", { ascending: true })
     .order("id", { ascending: true });
   if (error) {

@@ -123,5 +123,7 @@ sweep for this feature.
 ## Migrations
 
 `00025` (onboarding columns + template tables + derivation/default triggers + create/stats RPCs + progress
-view + health probe + indexes). Apply order and the graceful pre-migration fallbacks are in
+view + health probe + indexes) → `00026` (code-review follow-ups: a no-change guard on the derivation
+trigger, one due-offset bound across both create paths, `created_by ON DELETE SET NULL`, and dropping two
+indexes `00025` made redundant). Apply order and the graceful pre-migration fallbacks are in
 `supabase/RUNBOOK.md`.

@@ -247,7 +247,6 @@
     "clientSearchFailed": "Could not search clients. Please try again.",
     "unknownClient": "Client removed",
     "unassigned": "Unassigned",
-    "assignedToName": "Assigned to {name}",
     "assignedTo": "Assigned to",
     "startedOn": "Started {date}",
     "completedOn": "Completed {date}",
@@ -353,7 +352,6 @@
       "errorOffsetRange": "Enter a number of days between 0 and 3650.",
       "errorDuplicate": "Someone else set a default at the same time. Please try again.",
       "errorRetry": "That clashed with another change. Please try again.",
-      "errorConflict": "Someone else made that change first. Please try again.",
       "errorSave": "Could not save. Please try again.",
       "errorLoad": "Could not load templates. Please refresh.",
       "errorMigrationRequired": "This feature needs a database update that has not been applied yet. Please contact your administrator."

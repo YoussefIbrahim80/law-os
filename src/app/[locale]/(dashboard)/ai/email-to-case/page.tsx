@@ -39,6 +39,7 @@ import {
   type MergedDeadline,
   type SenderType,
 } from "@/lib/ai/email-to-case";
+import { formatIsoDay, formatTimestamp } from "@/lib/format-date";
 import { contentDir, contentLang, displayNotStated, isNotStated, NOT_STATED } from "@/lib/ai/bidi";
 import { ConsentGate } from "@/components/ai/consent-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -1975,32 +1976,7 @@ function mergeCases(
   return out;
 }
 
-/** A stored timestamp, in a month-NAME format. NOT d/m/y, and NOT forced to dir="ltr": §8 shipped a bug
- *  where forcing LTR on an Arabic-locale date scrambled it into "62026/7/". */
-function formatTimestamp(iso: string, locale: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return new Intl.DateTimeFormat(locale === "ar" ? "ar" : locale, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  }).format(d);
-}
 
-/** A DATE-ONLY value (a deadline's YYYY-MM-DD). Formatted in UTC so a date never slips a day backwards
- *  in a negative-offset timezone — a due date that renders one day early is a missed filing. */
-function formatIsoDay(value: string, locale: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!m) return "";
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  if (Number.isNaN(d.getTime())) return "";
-  return new Intl.DateTimeFormat(locale === "ar" ? "ar" : locale, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    timeZone: "UTC",
-  }).format(d);
-}
 
 /**
  * Map a route error response to a LOCALIZED message. Never key the UI off the server's English message

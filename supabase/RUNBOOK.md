@@ -24,6 +24,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 17. `migrations/00018` → `00019` → `00020` → `00021` → `00022` → `00023` → `00024`  (§9 email-to-case,
     lockdown + readiness)
 18. `migrations/00025_client_onboarding.sql`                     (§5 client onboarding)
+19. `migrations/00026_onboarding_review_followups.sql`           (§5 code-review follow-ups)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -35,7 +36,15 @@ The base of this branch is §9 (email-to-case), so an existing DB should already
 
 ```
 00025_client_onboarding.sql
+00026_onboarding_review_followups.sql
 ```
+
+`00026` carries the SQL corrections from the code review of `00025`. It changes no behaviour: the derived
+status trigger stops rewriting the parent row when the derivation has not moved (12 row versions to create a
+12-step checklist), the due-date offset is bounded identically on both create paths (they differed, ±9999 vs
+±3650), a template's author can be deleted again (`created_by` had the implicit `NO ACTION`), and two 00002
+indexes that `00025` made redundant prefixes are dropped. Safe to apply late — until it lands the feature is
+correct, just wasteful.
 
 Until it is applied the onboarding pages still LOAD — the list read falls back to the 00002 columns and the
 templates read degrades to "no firm templates", so nothing white-screens — but the feature does not work:
