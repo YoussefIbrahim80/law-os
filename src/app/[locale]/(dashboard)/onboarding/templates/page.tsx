@@ -401,6 +401,13 @@ function TemplatesView({ locale }: { locale: string }) {
       setStepError(t("errorOffset"));
       return;
     }
+    // create_onboarding_from_template drops an offset outside this range rather than failing, so a value
+    // stored beyond it would show here as a promised due date and produce none on every instantiated
+    // checklist. Reject it at the point of entry instead of storing a promise the RPC will not keep.
+    if (offset !== null && (offset < 0 || offset > 3650)) {
+      setStepError(t("errorOffsetRange"));
+      return;
+    }
 
     setSavingStep(true);
     setStepError(null);

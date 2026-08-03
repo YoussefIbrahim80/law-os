@@ -96,6 +96,7 @@ export default function ClientsPage() {
      *  an irreversible cascade — "and 0 steps" is a reassurance, not a blank. */
     onboardings: number | null;
     steps: number | null;
+    notes: number | null;
   } | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -187,13 +188,22 @@ export default function ClientsPage() {
         .select("id")
         .eq("client_id", deleteClient.id);
       if (!active) return;
+      // case_notes.client_id is ON DELETE CASCADE too, so the notes this page lets you add are destroyed
+      // by the same click. Counting only the checklist made the warning's enumeration incomplete.
+      const { count: noteCount, error: noteErr } = await supabase
+        .from("case_notes")
+        .select("id", { count: "exact", head: true })
+        .eq("client_id", deleteClient.id);
+      if (!active) return;
+      const notes = noteErr ? null : noteCount ?? 0;
+
       if (obErr || !obRows) {
         // Unknown, not zero. The dialog says so, because the cascade happens regardless.
-        setDeleteImpact({ clientId: deleteClient.id, onboardings: null, steps: null });
+        setDeleteImpact({ clientId: deleteClient.id, onboardings: null, steps: null, notes });
         return;
       }
       if (obRows.length === 0) {
-        setDeleteImpact({ clientId: deleteClient.id, onboardings: 0, steps: 0 });
+        setDeleteImpact({ clientId: deleteClient.id, onboardings: 0, steps: 0, notes });
         return;
       }
       const { count, error: stepErr } = await supabase
@@ -208,6 +218,7 @@ export default function ClientsPage() {
         clientId: deleteClient.id,
         onboardings: obRows.length,
         steps: stepErr ? null : count ?? 0,
+        notes,
       });
     })();
     return () => {
@@ -609,6 +620,11 @@ export default function ClientsPage() {
                   })}
                 </p>
               ) : null}
+              {deleteImpact.notes !== null && deleteImpact.notes > 0 && (
+                <p role="alert" className="text-sm text-red-600 dark:text-red-400 mt-2">
+                  {t("deleteCascadeNotes", { count: deleteImpact.notes })}
+                </p>
+              )}
             </>
           )}
           <DialogFooter className="gap-3 sm:gap-3 mt-4">

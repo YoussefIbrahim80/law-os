@@ -487,13 +487,17 @@ function OnboardingView({ locale }: { locale: string }) {
     templateChoice ?? templates.find((tpl) => tpl.is_default)?.id ?? BUILT_IN_TEMPLATE_ID;
 
   const activeProfiles = useMemo(() => profiles.rows.filter((p) => p.is_active), [profiles]);
+  // Built from ALL profiles, not just the active ones: the map is what Base UI's <SelectValue> renders, so
+  // omitting a departed colleague makes a step already assigned to them show a raw UUID. The dropdown still
+  // OFFERS only active people — you cannot newly assign work to someone who has left, but you can see who
+  // holds it today.
   const assigneeItems = useMemo(() => {
     const items: Record<string, string> = { "": t("unassigned") };
-    for (const p of activeProfiles) {
+    for (const p of profiles.rows) {
       items[p.id] = (locale === "ar" ? p.full_name_ar || p.full_name_en : p.full_name_en) || "";
     }
     return items;
-  }, [activeProfiles, locale, t]);
+  }, [profiles, locale, t]);
 
   // --- actions --------------------------------------------------------------------------------
 
@@ -598,6 +602,23 @@ function OnboardingView({ locale }: { locale: string }) {
     ]
   );
 
+  /** Every field the create dialog owns, cleared together. The success path used to be the only place that
+   *  reset these, so Cancel (and an Escape/overlay dismiss) left the previous client selected — with the
+   *  search list suppressed by the `!pickedClient` gate and Create already enabled. */
+  const resetCreateForm = useCallback(() => {
+    setPickedClient(null);
+    setClientQuery("");
+    setTemplateChoice(null);
+    setPickedAssignee("");
+    setStartDate(todayIsoDay());
+    setCreateError(null);
+  }, []);
+
+  const closeCreate = useCallback(() => {
+    setCreateOpen(false);
+    resetCreateForm();
+  }, [resetCreateForm]);
+
   const handleCreate = useCallback(async () => {
     if (creating || !pickedClient) return;
     setCreating(true);
@@ -615,7 +636,9 @@ function OnboardingView({ locale }: { locale: string }) {
       p_template_id: usingBuiltIn ? null : pickedTemplateId,
       p_steps: usingBuiltIn ? builtInStepsPayload() : null,
       p_assigned_to: pickedAssignee || null,
-      p_start_date: startDate || null,
+      // Never null: the RPC would fall back to CURRENT_DATE, which the database evaluates in UTC — in
+      // UTC+4 that is yesterday after 8pm local, backdating the checklist and every step's due date.
+      p_start_date: startDate || todayIsoDay(),
     });
     setCreating(false);
 
@@ -624,8 +647,7 @@ function OnboardingView({ locale }: { locale: string }) {
       return;
     }
     setCreateOpen(false);
-    setPickedClient(null);
-    setClientQuery("");
+    resetCreateForm();
     setAnnounceMsg(t("announceCreated", { name: localizedName(pickedClient, locale) }));
     await Promise.all([load(), refreshStats()]);
     if (typeof data === "string") setSelectedId(data);
@@ -642,6 +664,7 @@ function OnboardingView({ locale }: { locale: string }) {
     locale,
     load,
     refreshStats,
+    resetCreateForm,
   ]);
 
   const openAddStep = useCallback(() => {
@@ -974,7 +997,7 @@ function OnboardingView({ locale }: { locale: string }) {
                 size="sm"
                 className="bg-[#000000] hover:bg-[#111111] text-white"
                 onClick={() => {
-                  setCreateError(null);
+                  resetCreateForm();
                   setCreateOpen(true);
                 }}
               >
@@ -1116,7 +1139,7 @@ function OnboardingView({ locale }: { locale: string }) {
       )}
 
       {/* ---------------------------------------------------------------- create dialog */}
-      <Dialog open={createOpen} onOpenChange={(open) => !open && setCreateOpen(false)}>
+      <Dialog open={createOpen} onOpenChange={(open) => !open && closeCreate()}>
         <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("createTitle")}</DialogTitle>
@@ -1253,7 +1276,7 @@ function OnboardingView({ locale }: { locale: string }) {
                 t("createButton")
               )}
             </Button>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+            <Button variant="outline" onClick={closeCreate}>
               {tCommon("cancel")}
             </Button>
           </DialogFooter>
@@ -1549,7 +1572,10 @@ function DetailView({
             <ul className="space-y-1">
               {steps.map((step, index) => {
                 const title = localizedStepTitle(step, locale);
-                const assignee = profileLabel(step.assigned_to);
+                // null = assigned to an id we could not resolve. Rendering nothing would read as
+                // "unassigned", which is a claim about the data rather than about the read.
+                const resolved = profileLabel(step.assigned_to);
+                const assignee = resolved === null ? t("assigneeUnknown") : resolved;
                 const busy = busyStepIds.has(step.id);
                 return (
                   <li

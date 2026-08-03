@@ -214,10 +214,12 @@ export async function searchCases(
   limit = 25
 ): Promise<CaseListItem[]> {
   const cols = "id, file_number, subject, status, tags, case_type:case_type_id(name_en,name_ar)";
-  // Strip PostgREST or()/ilike metacharacters from user input so they can't broaden or break the filter.
-  // `*` is rewritten to `%` by PostgREST for an unquoted like/ilike value and `_` is SQL's single-character
-  // wildcard, so both belong in this class — without them a lone "*" matches every row.
-  const safe = query.replace(/[%_,()*]/g, " ").trim();
+  // Strip the metacharacters that BROADEN the filter or break the or() syntax: `%` and `*` (PostgREST
+  // rewrites `*` to `%` for an unquoted like/ilike value), plus `,` `(` `)`.
+  // `_` is deliberately NOT stripped. It is SQL's single-character wildcard, but PostgREST offers no ESCAPE
+  // clause, so removing it means a search for a literal "2026_501" silently matches nothing — a correctness
+  // failure the user notices, traded against a one-character broadening they do not.
+  const safe = query.replace(/[%,()*]/g, " ").trim();
   let builder = supabase.from("cases").select(cols);
   if (safe) {
     const pattern = `%${safe}%`;
@@ -253,9 +255,9 @@ export async function searchClients(
   query: string,
   limit = 25
 ): Promise<ClientOption[]> {
-  // Same sanitizer class as searchCases: `*` becomes `%` for an unquoted ilike value and `_` is SQL's
-  // single-character wildcard, so a lone "*" would otherwise match every client in the firm.
-  const safe = query.replace(/[%_,()*]/g, " ").trim();
+  // Same sanitizer class as searchCases, and `_` is left alone there for the same reason: a client named
+  // "AL_FUTTAIM" must still be findable by typing it.
+  const safe = query.replace(/[%,()*]/g, " ").trim();
   let builder = supabase.from("clients").select("id, name_en, name_ar");
   if (safe) {
     const pattern = `%${safe}%`;
@@ -346,13 +348,16 @@ export async function getOnboardingProgress(
   );
   const viewErr = viewResults.find((r) => r.error)?.error;
   if (!viewErr) {
-    return viewResults.flatMap((r) =>
-      ((r.data ?? []) as Record<string, unknown>[]).map((row) => ({
-        onboarding_id: String(row.onboarding_id),
-        // PostgREST returns bigint aggregates as strings.
-        total: Number(row.total ?? 0),
-        done: Number(row.done ?? 0),
-      }))
+    return withZeroes(
+      unique,
+      viewResults.flatMap((r) =>
+        ((r.data ?? []) as Record<string, unknown>[]).map((row) => ({
+          onboarding_id: String(row.onboarding_id),
+          // PostgREST returns bigint aggregates as strings.
+          total: Number(row.total ?? 0),
+          done: Number(row.done ?? 0),
+        }))
+      )
     );
   }
   // PGRST205 = view absent from the schema cache; 42P01 = undefined_table; 42501 = missing GRANT. All three
@@ -375,7 +380,16 @@ export async function getOnboardingProgress(
       byId.set(s.onboarding_id, cur);
     }
   }
-  return [...byId.values()];
+  return withZeroes(unique, [...byId.values()]);
+}
+
+/** A checklist with no steps produces NO row in the view (and none in the fallback's GROUP BY either), so
+ *  without this it comes back missing and the page renders "—" — "progress could not be read" — for a
+ *  checklist whose progress is perfectly well known to be 0 of 0. A failed read still throws, so the
+ *  not-loaded state stays distinguishable from an empty one. */
+function withZeroes(ids: string[], rows: OnboardingProgressRow[]): OnboardingProgressRow[] {
+  const seen = new Set(rows.map((r) => r.onboarding_id));
+  return [...rows, ...ids.filter((id) => !seen.has(id)).map((id) => ({ onboarding_id: id, total: 0, done: 0 }))];
 }
 
 const ONBOARDING_STEP_COLS =
@@ -408,9 +422,14 @@ export async function getOnboardingTemplates(
     .select("id, name_en, name_ar, is_default, created_at")
     .order("created_at", { ascending: false });
   if (error) {
-    // PGRST205 = table absent from the schema cache, i.e. 00025 not applied. 42P01 covers a direct
-    // undefined_table. Both mean "no firm templates exist yet", which is renderable; anything else is real.
-    if (error.code === "PGRST205" || error.code === "42P01") return { rows: [], migrationRequired: true };
+    // PGRST205 = table absent from the schema cache (00025 not applied), 42P01 = undefined_table, 42501 =
+    // missing GRANT. All three mean "the templates table is not usable here", which is renderable — the
+    // built-in checklist still works and the caller raises the migration banner. Letting 42501 through
+    // instead would throw from the page's blocking load and blank the whole ONBOARDING list over a
+    // permission problem on a secondary table. Anything else is a real failure and surfaces.
+    if (error.code === "PGRST205" || error.code === "42P01" || error.code === "42501") {
+      return { rows: [], migrationRequired: true };
+    }
     throw error;
   }
   return { rows: (data ?? []) as OnboardingTemplateRow[], migrationRequired: false };

@@ -224,6 +224,7 @@
     "linked": "linked",
     "noClients": "No clients yet.",
     "deleteCascadeOnboarding": "This also permanently deletes {count, plural, one {1 onboarding checklist} other {# onboarding checklists}} and {steps, plural, =0 {all of their steps} one {1 step} other {# steps}}.",
+    "deleteCascadeNotes": "It also permanently deletes {count, plural, one {1 client note} other {# client notes}}.",
     "deleteCascadeUnknown": "Could not check what else this delete removes. Any onboarding checklist for this client is deleted too."
   },
   "onboarding": {
@@ -349,6 +350,7 @@
       "announceStepDeleted": "Step deleted.",
       "announceStepMoved": "Step moved.",
       "errorOffset": "Enter a whole number of days, or leave it blank.",
+      "errorOffsetRange": "Enter a number of days between 0 and 3650.",
       "errorDuplicate": "Someone else set a default at the same time. Please try again.",
       "errorRetry": "That clashed with another change. Please try again.",
       "errorConflict": "Someone else made that change first. Please try again.",
