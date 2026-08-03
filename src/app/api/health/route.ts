@@ -2,8 +2,9 @@
 //
 // Reports the PRESENCE (never the value) of the config the app needs, a cheap DB ping, AND whether the
 // later migrations (§8: 00015 chunk cache, 00016 usage ledger + audit; §9: 00018 email extractions +
-// generalized audit, 00019 task source-dedupe) are actually applied — so a partially-migrated deploy (where
-// the daily token cap, usage ledger, re-bill protection, audit trail, or the duplicate-task guard are
+// generalized audit, 00019 task source-dedupe; §5: 00025 onboarding schema + derivation triggers) are
+// actually applied — so a partially-migrated deploy (where the daily token cap, usage ledger, re-bill
+// protection, audit trail, the duplicate-task guard, or the onboarding status derivation are
 // silently inactive) is VISIBLE instead of a false all-clear. Returns 200 only when every CRITICAL check
 // passes; the feature migrations are surfaced (migrationsComplete) but do not fail the probe, since the
 // routes degrade gracefully until they are applied.
@@ -61,6 +62,13 @@ async function probe(): Promise<Body> {
     // email_to_case_migrations_ok() positively verifies them (fns + triggers exist AND the cross-tenant
     // fns are NOT reachable from a user session), so migrationsComplete no longer goes green without them.
     email_link_00021_00023: false,
+    // §5 onboarding: a COLUMN probe for the schema half (00025 adds onboarding.start_date), plus an RPC
+    // probe for the behavioural half. The behavioural half is the one that matters — the derivation
+    // triggers, the atomic create RPC, the security_invoker progress view and the grant lockdown are all
+    // invisible to a head count, and without them ticking a step silently fails to update the checklist's
+    // status while every table probe still reports green.
+    onboarding_00025: false,
+    onboarding_behaviour_00025: false,
   };
   try {
     const service = createServiceClient();
@@ -76,15 +84,20 @@ async function probe(): Promise<Body> {
     // email_link_00021_00023 is an RPC probe (00024's email_to_case_migrations_ok), not a table/column head —
     // it returns true only when 00020-00023's fns + triggers exist AND the lockdown held. Missing 00024 (or
     // any of 00020-00023) => error or data!==true => false, which is the correct "not fully migrated" answer.
-    const [db, chunks, usage, audit, email, taskSource, behavioural] = await Promise.all([
-      service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
-      head("contract_review_chunks"),
-      head("ai_usage"),
-      head("contract_review_audit"),
-      service.from("ai_email_extractions").select("grounding_hash", { head: true, count: "exact" }).limit(1),
-      service.from("tasks").select("source_key", { head: true, count: "exact" }).limit(1),
-      service.rpc("email_to_case_migrations_ok"),
-    ]);
+    const [db, chunks, usage, audit, email, taskSource, behavioural, onboarding, onboardingBehaviour] =
+      await Promise.all([
+        service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
+        head("contract_review_chunks"),
+        head("ai_usage"),
+        head("contract_review_audit"),
+        service.from("ai_email_extractions").select("grounding_hash", { head: true, count: "exact" }).limit(1),
+        service.from("tasks").select("source_key", { head: true, count: "exact" }).limit(1),
+        service.rpc("email_to_case_migrations_ok"),
+        // A COLUMN probe, not a table probe: `onboarding` has existed since 00002, so its presence proves
+        // nothing — start_date is a column only 00025 adds.
+        service.from("onboarding").select("start_date", { head: true, count: "exact" }).limit(1),
+        service.rpc("onboarding_migrations_ok"),
+      ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
     migrations.usage_00016 = !usage.error;
@@ -92,6 +105,8 @@ async function probe(): Promise<Body> {
     migrations.email_00018 = !email.error;
     migrations.task_source_00019 = !taskSource.error;
     migrations.email_link_00021_00023 = !behavioural.error && behavioural.data === true;
+    migrations.onboarding_00025 = !onboarding.error;
+    migrations.onboarding_behaviour_00025 = !onboardingBehaviour.error && onboardingBehaviour.data === true;
   } catch {
     checks.db = false;
   }

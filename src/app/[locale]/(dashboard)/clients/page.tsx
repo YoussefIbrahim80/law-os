@@ -88,6 +88,15 @@ export default function ClientsPage() {
   const [editClient, setEditClient] = useState<Client | null>(null);
   const [viewClient, setViewClient] = useState<Client | null>(null);
   const [deleteClient, setDeleteClient] = useState<Client | null>(null);
+  // TAGGED with the client it was counted for and read derived, so a stale count from a previously-opened
+  // confirm can never be shown against a different client (and the effect needs no synchronous clear).
+  const [deleteImpact, setDeleteImpact] = useState<{
+    clientId: string;
+    /** null = the count could not be read. A number that was never fetched must not render as 0 in front of
+     *  an irreversible cascade — "and 0 steps" is a reassurance, not a blank. */
+    onboardings: number | null;
+    steps: number | null;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [viewNotes, setViewNotes] = useState<ClientNote[]>([]);
@@ -161,6 +170,50 @@ export default function ClientsPage() {
         setNotesLoading(false);
       });
   }, [viewClient, supabase]);
+
+  // What ELSE this delete destroys. `onboarding.client_id` is ON DELETE CASCADE, so removing a client also
+  // removes their onboarding checklist and every step on it — work a colleague may have been part-way
+  // through. Cascading is the right behaviour (a checklist without its client is meaningless), but it must
+  // not be silent: the same lesson as the case-delete warning about invoices and payments.
+  //
+  // Counted only when the confirm opens, guarded against an out-of-order response, and left NULL on any
+  // failure — a failed count must show no number rather than a reassuring "0".
+  useEffect(() => {
+    if (!deleteClient) return;
+    let active = true;
+    (async () => {
+      const { data: obRows, error: obErr } = await supabase
+        .from("onboarding")
+        .select("id")
+        .eq("client_id", deleteClient.id);
+      if (!active) return;
+      if (obErr || !obRows) {
+        // Unknown, not zero. The dialog says so, because the cascade happens regardless.
+        setDeleteImpact({ clientId: deleteClient.id, onboardings: null, steps: null });
+        return;
+      }
+      if (obRows.length === 0) {
+        setDeleteImpact({ clientId: deleteClient.id, onboardings: 0, steps: 0 });
+        return;
+      }
+      const { count, error: stepErr } = await supabase
+        .from("onboarding_steps")
+        .select("id", { count: "exact", head: true })
+        .in(
+          "onboarding_id",
+          obRows.map((r) => r.id)
+        );
+      if (!active) return;
+      setDeleteImpact({
+        clientId: deleteClient.id,
+        onboardings: obRows.length,
+        steps: stepErr ? null : count ?? 0,
+      });
+    })();
+    return () => {
+      active = false;
+    };
+  }, [deleteClient, supabase]);
 
   const filtered = clients.filter((c) =>
     (locale === "ar" ? c.name_ar || c.name_en : c.name_en).toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -540,8 +593,33 @@ export default function ClientsPage() {
         <DialogContent className="max-w-sm">
           <DialogHeader><DialogTitle>{t("deleteClient")}</DialogTitle></DialogHeader>
           <p className="text-sm text-gray-600">{t("deleteConfirm", { name: deleteClient?.name_en ?? "" })}</p>
+          {deleteImpact && deleteImpact.clientId === deleteClient?.id && (
+            <>
+              {deleteImpact.onboardings === null ? (
+                <p role="alert" className="text-sm text-red-600 dark:text-red-400 mt-2">
+                  {t("deleteCascadeUnknown")}
+                </p>
+              ) : deleteImpact.onboardings > 0 ? (
+                <p role="alert" className="text-sm text-red-600 dark:text-red-400 mt-2">
+                  {/* steps === null means the child count failed. The message's `=0` branch reads "and all
+                      of their steps", which is true and claims no number we do not have. */}
+                  {t("deleteCascadeOnboarding", {
+                    count: deleteImpact.onboardings,
+                    steps: deleteImpact.steps ?? 0,
+                  })}
+                </p>
+              ) : null}
+            </>
+          )}
           <DialogFooter className="gap-3 sm:gap-3 mt-4">
-            <Button variant="destructive" className="flex-1" onClick={() => deleteClient && handleDelete(deleteClient.id)}>{tCommon("delete")}</Button>
+            <Button
+              variant="destructive"
+              className="flex-1"
+              disabled={!deleteImpact || deleteImpact.clientId !== deleteClient?.id}
+              onClick={() => deleteClient && handleDelete(deleteClient.id)}
+            >
+              {tCommon("delete")}
+            </Button>
             <Button variant="outline" className="flex-1" onClick={() => setDeleteClient(null)}>{tCommon("cancel")}</Button>
           </DialogFooter>
         </DialogContent>
