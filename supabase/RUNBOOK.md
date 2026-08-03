@@ -26,6 +26,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 18. `migrations/00025_client_onboarding.sql`                     (§5 client onboarding)
 19. `migrations/00026_onboarding_review_followups.sql`           (§5 code-review follow-ups)
 20. `migrations/00027_onboarding_avg_time_clamp.sql`             (§5 click-through fix: negative avg time)
+21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -39,7 +40,21 @@ The base of this branch is §9 (email-to-case), so an existing DB should already
 00025_client_onboarding.sql
 00026_onboarding_review_followups.sql
 00027_onboarding_avg_time_clamp.sql
+00028_profiles_privilege_lockdown.sql
 ```
+
+**`00028` is a SECURITY fix and is not §5 work** — apply it promptly. `profiles` had an UPDATE policy with no
+`WITH CHECK` (so Postgres reused the id-only `USING` expression as the new-row check) and still ran on
+Supabase's default table grants, which means any logged-in user could run
+`supabase.from('profiles').update({ role: 'admin' })` — or rewrite their own `tenant_id`, the value
+`get_user_tenant_id()` derives the entire tenant boundary from. 00028 adds the explicit `WITH CHECK` and
+replaces whole-table UPDATE with a column grant covering only `full_name_en`, `full_name_ar`, `avatar_url`.
+Nothing in the app writes to `profiles`, so this breaks no code path, and `service_role` is untouched.
+
+Note this is **not** fixed by `00004` on the harden-signup branch: that hardens `handle_new_user()`, an
+`AFTER INSERT ON auth.users` trigger, which cannot constrain a later `UPDATE public.profiles`. 00004 pins the
+initial values; 00028 keeps them pinned. Verify with `profiles_update_locked_down()` — surfaced in the authed
+`/api/health` body as `profiles_lockdown_00028`, and false until the grants are genuinely in force.
 
 `00027` fixes a defect the live click-through surfaced: the "Avg. time" KPI could report a NEGATIVE duration,
 because `completed_at - start_date` is unconstrained in sign. `start_date` is a user-chosen DATE that defaults

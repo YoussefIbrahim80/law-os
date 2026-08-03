@@ -69,6 +69,11 @@ async function probe(): Promise<Body> {
     // status while every table probe still reports green.
     onboarding_00025: false,
     onboarding_behaviour_00025: false,
+    // 00028 closes a self-escalation: `profiles` had an UPDATE policy with no WITH CHECK and still ran on
+    // Supabase's default table grants, so a user could write their own role/tenant_id. The fix is a REVOKE
+    // plus a column-level GRANT — invisible to any column head-count, and exactly the kind of change that
+    // can silently not take (00022). profiles_update_locked_down() answers whether it is actually in force.
+    profiles_lockdown_00028: false,
   };
   try {
     const service = createServiceClient();
@@ -84,8 +89,18 @@ async function probe(): Promise<Body> {
     // email_link_00021_00023 is an RPC probe (00024's email_to_case_migrations_ok), not a table/column head —
     // it returns true only when 00020-00023's fns + triggers exist AND the lockdown held. Missing 00024 (or
     // any of 00020-00023) => error or data!==true => false, which is the correct "not fully migrated" answer.
-    const [db, chunks, usage, audit, email, taskSource, behavioural, onboarding, onboardingBehaviour] =
-      await Promise.all([
+    const [
+      db,
+      chunks,
+      usage,
+      audit,
+      email,
+      taskSource,
+      behavioural,
+      onboarding,
+      onboardingBehaviour,
+      profilesLockdown,
+    ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
         head("ai_usage"),
@@ -97,6 +112,9 @@ async function probe(): Promise<Body> {
         // nothing — start_date is a column only 00025 adds.
         service.from("onboarding").select("start_date", { head: true, count: "exact" }).limit(1),
         service.rpc("onboarding_migrations_ok"),
+        // A GRANT probe, not a schema probe: `profiles` has existed since 00001 and 00028 adds no column,
+        // so nothing about the table's shape reveals whether the lockdown landed.
+        service.rpc("profiles_update_locked_down"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -107,6 +125,7 @@ async function probe(): Promise<Body> {
     migrations.email_link_00021_00023 = !behavioural.error && behavioural.data === true;
     migrations.onboarding_00025 = !onboarding.error;
     migrations.onboarding_behaviour_00025 = !onboardingBehaviour.error && onboardingBehaviour.data === true;
+    migrations.profiles_lockdown_00028 = !profilesLockdown.error && profilesLockdown.data === true;
   } catch {
     checks.db = false;
   }
