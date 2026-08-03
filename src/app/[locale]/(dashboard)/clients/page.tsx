@@ -100,76 +100,105 @@ export default function ClientsPage() {
   } | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const [viewNotes, setViewNotes] = useState<ClientNote[]>([]);
-  const [notesLoading, setNotesLoading] = useState(false);
+  // TAGGED with the client the rows belong to, rather than a bare array plus a boolean. Two things fall out
+  // of that: `notesLoading` becomes DERIVED (no setState in the effect body, which is what
+  // react-hooks/set-state-in-effect flags), and a slow response for a previously-opened client can no longer
+  // render under the current one — it simply does not match the tag.
+  const [viewNotes, setViewNotes] = useState<{ clientId: string; rows: ClientNote[] } | null>(null);
+  const notes = viewClient && viewNotes?.clientId === viewClient.id ? viewNotes.rows : null;
+  const notesLoading = !!viewClient && notes === null;
   const [newNoteText, setNewNoteText] = useState("");
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [{ data: clientData, error: cErr }, { data: partyData, error: pErr }, { data: caseData, error: caseErr }] =
-        await Promise.all([
-          supabase
-            .from("clients")
-            .select("id, name_en, name_ar, contact_person, phone, email, address, portal_access")
-            .order("name_en", { ascending: true }),
-          supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client"),
-          supabase.from("cases").select("id, file_number, subject, status"),
-        ]);
-      if (cErr) throw cErr;
-      if (pErr) throw pErr;
-      if (caseErr) throw caseErr;
+  // Split so that the READ writes no state and the state write does no reading. The mount effect can then
+  // run without a synchronous state update in its body — every write lands in a promise callback, which is
+  // the shape React wants for fetch-on-mount (react-hooks/set-state-in-effect).
+  const fetchClients = useCallback(async () => {
+    const [{ data: clientData, error: cErr }, { data: partyData, error: pErr }, { data: caseData, error: caseErr }] =
+      await Promise.all([
+        supabase
+          .from("clients")
+          .select("id, name_en, name_ar, contact_person, phone, email, address, portal_access")
+          .order("name_en", { ascending: true }),
+        supabase.from("case_parties").select("case_id, party_id").eq("party_type", "client"),
+        supabase.from("cases").select("id, file_number, subject, status"),
+      ]);
+    if (cErr) throw cErr;
+    if (pErr) throw pErr;
+    if (caseErr) throw caseErr;
 
-      const caseById = new Map((caseData ?? []).map((c) => [c.id, c]));
-      const casesByClient = new Map<string, RelatedCase[]>();
-      (partyData ?? []).forEach((p) => {
-        const c = caseById.get(p.case_id);
-        if (!c) return;
-        const list = casesByClient.get(p.party_id) ?? [];
-        list.push(c);
-        casesByClient.set(p.party_id, list);
-      });
+    const caseById = new Map((caseData ?? []).map((c) => [c.id, c]));
+    const casesByClient = new Map<string, RelatedCase[]>();
+    (partyData ?? []).forEach((p) => {
+      const c = caseById.get(p.case_id);
+      if (!c) return;
+      const list = casesByClient.get(p.party_id) ?? [];
+      list.push(c);
+      casesByClient.set(p.party_id, list);
+    });
 
-      setClients(
-        (clientData ?? []).map((c) => ({
-          id: c.id,
-          name_en: c.name_en,
-          name_ar: c.name_ar ?? "",
-          contact_person: c.contact_person ?? "",
-          phone: c.phone ?? "",
-          email: c.email ?? "",
-          address: c.address ?? "",
-          portal_access: c.portal_access ?? false,
-          related_cases: casesByClient.get(c.id) ?? [],
-        }))
-      );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load clients");
-    } finally {
-      setLoading(false);
-    }
+    return (clientData ?? []).map((c) => ({
+      id: c.id,
+      name_en: c.name_en,
+      name_ar: c.name_ar ?? "",
+      contact_person: c.contact_person ?? "",
+      phone: c.phone ?? "",
+      email: c.email ?? "",
+      address: c.address ?? "",
+      portal_access: c.portal_access ?? false,
+      related_cases: casesByClient.get(c.id) ?? [],
+    }));
   }, [supabase]);
 
-  useEffect(() => {
-    load();
-  }, [load]);
+  const applyClients = useCallback((rows: Client[]) => {
+    setClients(rows);
+    // Cleared on SUCCESS, not only in a prologue: the mount path has no prologue, so without this a failed
+    // first load followed by a successful retry would keep its banner.
+    setError(null);
+  }, []);
+
+  /** Imperative reload — the retry button and post-write refreshes, which DO want the spinner back. */
+  const load = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    return fetchClients()
+      .then(applyClients)
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load clients"))
+      .finally(() => setLoading(false));
+  }, [fetchClients, applyClients]);
 
   useEffect(() => {
-    if (!viewClient) {
-      setViewNotes([]);
-      return;
-    }
-    setNotesLoading(true);
+    // Mount has nothing to set before the fetch: `loading` already starts true and `error` starts null.
+    let cancelled = false;
+    fetchClients()
+      .then((rows) => {
+        if (!cancelled) applyClients(rows);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load clients");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchClients, applyClients]);
+
+  useEffect(() => {
+    if (!viewClient) return;
+    const clientId = viewClient.id;
+    let cancelled = false;
     supabase
       .from("case_notes")
       .select("id, text, created_at")
-      .eq("client_id", viewClient.id)
+      .eq("client_id", clientId)
       .order("created_at", { ascending: true })
       .then(({ data }) => {
-        setViewNotes(data ?? []);
-        setNotesLoading(false);
+        if (!cancelled) setViewNotes({ clientId, rows: data ?? [] });
       });
+    return () => {
+      cancelled = true;
+    };
   }, [viewClient, supabase]);
 
   // What ELSE this delete destroys. `onboarding.client_id` is ON DELETE CASCADE, so removing a client also
@@ -305,7 +334,13 @@ export default function ClientsPage() {
       setError(nErr.message);
       return;
     }
-    if (data) setViewNotes((prev) => [...prev, data]);
+    // Append only if the panel is still showing THIS client's notes, so a note cannot land in another
+    // client's list if the dialog was switched while the insert was in flight.
+    if (data) {
+      setViewNotes((prev) =>
+        prev && prev.clientId === clientId ? { clientId, rows: [...prev.rows, data] } : prev
+      );
+    }
     setNewNoteText("");
   };
 
@@ -437,7 +472,7 @@ export default function ClientsPage() {
           ) : error ? (
             <div className="text-center py-16">
               <p className="text-red-600 text-sm mb-3">{error}</p>
-              <Button variant="outline" size="sm" onClick={load}>{tCommon("retry")}</Button>
+              <Button variant="outline" size="sm" onClick={() => load()}>{tCommon("retry")}</Button>
             </div>
           ) : clients.length === 0 ? (
             <div className="text-center py-16 text-gray-400 text-sm">No clients yet.</div>
@@ -513,15 +548,15 @@ export default function ClientsPage() {
               <div className="border-t pt-4">
                 <div className="flex items-center gap-2 mb-3">
                   <MessageSquare className="w-4 h-4" />
-                  <h3 className="font-semibold text-sm">{t("notes")} ({viewNotes.length})</h3>
+                  <h3 className="font-semibold text-sm">{t("notes")} ({notes?.length ?? 0})</h3>
                 </div>
                 {notesLoading ? (
                   <p className="text-sm text-gray-400 italic">{tCommon("loading")}</p>
-                ) : viewNotes.length === 0 ? (
+                ) : !notes || notes.length === 0 ? (
                   <p className="text-sm text-gray-400 italic">{t("noNotes")}</p>
                 ) : (
                   <div className="space-y-2 mb-4 max-h-48 overflow-y-auto">
-                    {viewNotes.map((note) => (
+                    {notes.map((note) => (
                       <div key={note.id} className="bg-gray-50 rounded-md p-3 border border-gray-100">
                         <p className="text-sm">{note.text}</p>
                         <span className="text-xs text-gray-400">{new Date(note.created_at).toLocaleString()}</span>

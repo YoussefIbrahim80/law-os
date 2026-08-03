@@ -277,81 +277,125 @@ function OnboardingView({ locale }: { locale: string }) {
     [templateById, locale]
   );
 
-  /** Re-read the firm-wide KPI aggregate. Separate from `load` so every path that changes a checklist's
-   *  status can refresh the cards, instead of leaving them at their mount-time values while the rows
-   *  underneath them say something else. */
-  const refreshStats = useCallback(async () => {
+  /** Read the firm-wide KPI aggregate. Returns null — never writes state — so the mount effect can call it
+   *  and hand the result to setStats in a callback rather than through a function that sets state itself. */
+  const fetchStats = useCallback(async (): Promise<Stats | null> => {
     const { data, error: statErr } = await supabase.rpc("onboarding_stats");
     const row = Array.isArray(data) ? data[0] : data;
-    if (statErr || !row) {
-      // Drop to the client-side fallback rather than keeping a now-wrong aggregate on screen.
-      setStats(null);
-      return;
-    }
-    setStats({
+    // null drops the cards to the client-side fallback rather than keeping a now-wrong aggregate on screen.
+    if (statErr || !row) return null;
+    return {
       in_progress: Number(row.in_progress ?? 0),
       completed: Number(row.completed ?? 0),
       total: Number(row.total ?? 0),
       // NUMERIC arrives from PostgREST as a string. Absent stays null — "no checklist has finished yet"
       // and "finished in zero days" are different claims and must not render the same.
       avg_days: row.avg_days == null ? null : Number(row.avg_days),
-    });
+    };
   }, [supabase]);
+
+  /** Re-read and apply the KPI aggregate. Separate from `load` so every path that changes a checklist's
+   *  status can refresh the cards, instead of leaving them at their mount-time values while the rows
+   *  underneath them say something else. */
+  const refreshStats = useCallback(
+    () => fetchStats().then(setStats).catch(() => setStats(null)),
+    [fetchStats]
+  );
 
   // --- load -----------------------------------------------------------------------------------
   // `load` is re-invocable (mount, retry, after a create), so it needs the same ordering guard the
   // effect-driven reads have: a slow mount response landing after a post-create reload would otherwise
   // overwrite the list and drop the row the user just made.
   const loadSeqRef = useRef(0);
-  const load = useCallback(async () => {
+
+  // Split in two: `fetchList` READS and writes no state, `applyList` writes state and reads nothing. The
+  // mount effect can then run without a single synchronous state update in its body — every write lands in
+  // a promise callback, the shape React wants for fetch-on-mount (react-hooks/set-state-in-effect). The
+  // imperative `load` below composes the same halves for the retry button and post-write refreshes.
+  const fetchList = useCallback(async () => {
+    const [obRes, tplRes] = await Promise.all([
+      getOnboardings(supabase),
+      getOnboardingTemplates(supabase),
+    ]);
+    // Resolve ONLY the clients these onboardings reference, by id. Selecting the whole clients table
+    // silently truncates at PostgREST's 1000-row cap, and this map is the sole source of the displayed
+    // name — so past that cap a live client renders as the "Client removed" tombstone and becomes
+    // unsearchable, with no error anywhere. getClientsByIds dedupes and chunks the id list.
+    // Both derive from obRes.rows and neither consumes the other, so they go together rather than in
+    // series. Progress is allowed to fail on its own: the onboardings loaded fine, so the bars degrade to
+    // "not loaded" (a dash) rather than taking the page down with them.
+    const [clientRes, progressRes] = await Promise.all([
+      getClientsByIds(
+        supabase,
+        obRes.rows.map((r) => r.client_id).filter((id): id is string => !!id)
+      ),
+      getOnboardingProgress(supabase, obRes.rows.map((r) => r.id)).catch(() => null),
+    ]);
+    if (clientRes.error) throw clientRes.error;
+    return {
+      rows: obRes.rows,
+      clients: clientRes.data,
+      templates: tplRes.rows,
+      migrationRequired: obRes.migrationRequired || tplRes.migrationRequired,
+      progress: progressRes ?? [],
+    };
+  }, [supabase]);
+
+  const applyList = useCallback((res: Awaited<ReturnType<typeof fetchList>>) => {
+    setOnboardings(res.rows);
+    setClients(res.clients);
+    setTemplates(res.templates);
+    setMigrationRequired(res.migrationRequired);
+    setProgressRows(res.progress);
+    // Cleared on SUCCESS, not only in a prologue: the mount path has no prologue, so without this a failed
+    // first load followed by a successful retry would keep its banner.
+    setError(null);
+  }, []);
+
+  /** Imperative reload — the retry button and post-create refresh, which DO want the spinner back. The seq
+   *  guard is what stops a slow earlier response from overwriting a newer one. */
+  const load = useCallback(() => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
-    try {
-      const [obRes, tplRes] = await Promise.all([
-        getOnboardings(supabase),
-        getOnboardingTemplates(supabase),
-      ]);
-      // Resolve ONLY the clients these onboardings reference, by id. Selecting the whole clients table
-      // silently truncates at PostgREST's 1000-row cap, and this map is the sole source of the displayed
-      // name — so past that cap a live client renders as the "Client removed" tombstone and becomes
-      // unsearchable, with no error anywhere. getClientsByIds dedupes and chunks the id list.
-      // Both derive from obRes.rows and neither consumes the other, so they go together rather than in
-      // series. Progress is allowed to fail on its own: the onboardings loaded fine, so the bars degrade to
-      // "not loaded" (a dash) rather than taking the page down with them.
-      const [clientRes, progressRes] = await Promise.all([
-        getClientsByIds(
-          supabase,
-          obRes.rows.map((r) => r.client_id).filter((id): id is string => !!id)
-        ),
-        getOnboardingProgress(supabase, obRes.rows.map((r) => r.id)).catch(() => null),
-      ]);
-      if (clientRes.error) throw clientRes.error;
-      if (seq !== loadSeqRef.current) return;
-
-      setOnboardings(obRes.rows);
-      setClients(clientRes.data);
-      setTemplates(tplRes.rows);
-      setMigrationRequired(obRes.migrationRequired || tplRes.migrationRequired);
-      setProgressRows(progressRes ?? []);
-    } catch (e) {
-      if (seq === loadSeqRef.current) {
-        setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
-      }
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
-    }
-  }, [supabase, t]);
+    return fetchList()
+      .then((res) => {
+        if (seq === loadSeqRef.current) applyList(res);
+      })
+      .catch((e) => {
+        if (seq === loadSeqRef.current) {
+          setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
+        }
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false);
+      });
+  }, [fetchList, applyList, t]);
 
   useEffect(() => {
-    load();
+    // Mount has nothing to set before the fetch: `loading` already starts true and `error` starts null.
+    const seq = ++loadSeqRef.current;
+    fetchList()
+      .then((res) => {
+        if (seq === loadSeqRef.current) applyList(res);
+      })
+      .catch((e) => {
+        if (seq === loadSeqRef.current) {
+          setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
+        }
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false);
+      });
     // Enrichment reads: a failure here degrades a NAME or the KPI cards, never the page, so each is
     // swallowed separately rather than folded into the blocking load above.
     getAssignableProfiles(supabase)
       .then(setProfiles)
       .catch(() => setProfiles([]));
-    void refreshStats();
-  }, [load, supabase, refreshStats]);
+    fetchStats()
+      .then(setStats)
+      .catch(() => setStats(null));
+  }, [fetchList, applyList, t, supabase, fetchStats]);
 
   // Detail steps, guarded so an out-of-order response for a previously-selected checklist can never render
   // under the current one.
@@ -1036,7 +1080,7 @@ function OnboardingView({ locale }: { locale: string }) {
               <p role="alert" className="text-red-600 dark:text-red-400 text-sm mb-3">
                 {error}
               </p>
-              <Button variant="outline" size="sm" onClick={load}>
+              <Button variant="outline" size="sm" onClick={() => load()}>
                 {tCommon("retry")}
               </Button>
             </div>

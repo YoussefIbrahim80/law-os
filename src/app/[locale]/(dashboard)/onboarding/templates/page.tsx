@@ -152,34 +152,66 @@ function TemplatesView({ locale }: { locale: string }) {
   );
 
   // --- load -----------------------------------------------------------------------------------
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await getOnboardingTemplates(supabase);
+  // Split in two on purpose. `fetchTemplates` READS and writes no state; `applyTemplates` writes state and
+  // reads nothing. That lets the mount effect below run without a single synchronous state update in its
+  // body — every write happens in a promise callback, which is the shape React actually wants for a
+  // fetch-on-mount (and what react-hooks/set-state-in-effect is pointing at). The imperative `load` below
+  // composes the same two halves for the retry button and post-write refreshes.
+  const fetchTemplates = useCallback(async () => {
+    const res = await getOnboardingTemplates(supabase);
+    // One bounded round-trip for the counts, rather than a fetch per card. Every template is SEEDED with 0
+    // so an empty template reads "No steps" rather than the dash this feature uses for "not loaded" — the
+    // two states looked identical before, on the same card.
+    const seeded = new Map<string, number>();
+    let exact = true;
+    if (res.rows.length) {
+      const got = await getOnboardingTemplateStepCounts(supabase);
+      exact = got.exact;
+      for (const row of res.rows) seeded.set(row.id, got.counts.get(row.id) ?? 0);
+    }
+    return { rows: res.rows, migrationRequired: res.migrationRequired, counts: seeded, exact };
+  }, [supabase]);
+
+  const applyTemplates = useCallback(
+    (res: Awaited<ReturnType<typeof fetchTemplates>>) => {
       setTemplates(res.rows);
       setMigrationRequired(res.migrationRequired);
-      // One bounded round-trip for the counts, rather than a fetch per card. Every template is SEEDED with
-      // 0 so an empty template reads "No steps" rather than the dash this feature uses for "not loaded" —
-      // the two states looked identical before, on the same card.
-      if (res.rows.length) {
-        const { counts, exact } = await getOnboardingTemplateStepCounts(supabase);
-        const seeded = new Map<string, number>();
-        for (const row of res.rows) seeded.set(row.id, counts.get(row.id) ?? 0);
-        setStepCounts({ counts: seeded, exact });
-      } else {
-        setStepCounts({ counts: new Map(), exact: true });
-      }
-    } catch (e) {
-      setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
-    } finally {
-      setLoading(false);
-    }
-  }, [supabase, t]);
+      setStepCounts({ counts: res.counts, exact: res.exact });
+      // Cleared on SUCCESS, not only in a prologue: the mount path has no prologue, so without this a
+      // failed first load followed by a successful retry would keep its banner.
+      setError(null);
+    },
+    []
+  );
+
+  /** Imperative reload — the retry button and post-write refreshes, which DO want the spinner back. */
+  const load = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    return fetchTemplates()
+      .then(applyTemplates)
+      .catch((e) => setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad")))
+      .finally(() => setLoading(false));
+  }, [fetchTemplates, applyTemplates, t]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    // Mount has nothing to set before the fetch: `loading` already starts true and `error` starts null.
+    // `cancelled` covers an unmount mid-flight, so a resolved read cannot write to a gone component.
+    let cancelled = false;
+    fetchTemplates()
+      .then((res) => {
+        if (!cancelled) applyTemplates(res);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchTemplates, applyTemplates, t]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -668,7 +700,7 @@ function TemplatesView({ locale }: { locale: string }) {
             // The banner above already says what went wrong; without this branch the EMPTY state renders
             // beside it, telling a firm that already has templates to create some.
             <div className="text-center py-16">
-              <Button variant="outline" size="sm" onClick={load}>
+              <Button variant="outline" size="sm" onClick={() => load()}>
                 {tCommon("retry")}
               </Button>
             </div>
