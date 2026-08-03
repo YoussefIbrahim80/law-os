@@ -100,6 +100,10 @@ function TemplatesView({ locale }: { locale: string }) {
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // As on the onboarding page: `error` gates the LIST render, so a failed write must not go through it.
+  // Two people setting a different template as default at the same instant is an expected, retryable 23505
+  // (00025 E.1) — it must not make the whole template list vanish behind a bare Retry button.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [migrationRequired, setMigrationRequired] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -108,6 +112,7 @@ function TemplatesView({ locale }: { locale: string }) {
   // has arrived for this selection yet" rather than a second piece of state to keep in sync.
   const [stepData, setStepData] = useState<{ id: string; rows: OnboardingTemplateStepRow[] } | null>(null);
   const [stepsErrorState, setStepsErrorState] = useState<{ id: string; message: string } | null>(null);
+  const [stepsReloadNonce, setStepsReloadNonce] = useState(0);
 
   const stepsMatch = !!selectedId && stepData?.id === selectedId;
   const stepsErrorMatch = !!selectedId && stepsErrorState?.id === selectedId;
@@ -115,9 +120,11 @@ function TemplatesView({ locale }: { locale: string }) {
   const stepsError = stepsErrorMatch ? (stepsErrorState as { message: string }).message : null;
   const stepsLoading = !!selectedId && !stepsMatch && !stepsErrorMatch;
 
+  /** Replace the rows of one template, identified explicitly — a write that resolves after the user has
+   *  switched templates must not land under the one now on screen. */
   const updateSteps = useCallback(
-    (updater: (rows: OnboardingTemplateStepRow[]) => OnboardingTemplateStepRow[]) =>
-      setStepData((prev) => (prev ? { ...prev, rows: updater(prev.rows) } : prev)),
+    (id: string, updater: (rows: OnboardingTemplateStepRow[]) => OnboardingTemplateStepRow[]) =>
+      setStepData((prev) => (prev && prev.id === id ? { ...prev, rows: updater(prev.rows) } : prev)),
     []
   );
   const reportStepsError = useCallback(
@@ -201,12 +208,16 @@ function TemplatesView({ locale }: { locale: string }) {
       })
       .catch((e) => {
         if (!active) return;
-        setStepsErrorState({ id, message: e instanceof Error ? e.message : "Failed to load steps" });
+        setStepsErrorState({
+          id,
+          message: friendlyError(e as { code?: string; message?: string }, t, "errorLoad"),
+        });
       });
     return () => {
       active = false;
     };
-  }, [selectedId, supabase]);
+    // stepsReloadNonce is in the deps so Retry can re-run this for the same selection.
+  }, [selectedId, supabase, t, stepsReloadNonce]);
 
   // --- template actions -----------------------------------------------------------------------
   const openNewTemplate = useCallback(() => {
@@ -277,7 +288,7 @@ function TemplatesView({ locale }: { locale: string }) {
         .update({ is_default: true })
         .eq("id", tpl.id);
       if (upErr) {
-        setError(templateError_(upErr, t));
+        setActionError(templateError_(upErr, t));
         return;
       }
       // The database clears the previous default in a BEFORE trigger, so mirror that locally rather than
@@ -292,7 +303,7 @@ function TemplatesView({ locale }: { locale: string }) {
     async (tpl: OnboardingTemplateRow) => {
       const { error: delErr } = await supabase.from("onboarding_templates").delete().eq("id", tpl.id);
       if (delErr) {
-        setError(templateError_(delErr, t));
+        setActionError(templateError_(delErr, t));
         return;
       }
       setTemplates((prev) => prev.filter((row) => row.id !== tpl.id));
@@ -317,7 +328,7 @@ function TemplatesView({ locale }: { locale: string }) {
   const duplicateBuiltIn = useCallback(async () => {
     if (duplicating) return;
     setDuplicating(true);
-    setError(null);
+    setActionError(null);
 
     const { data, error: insErr } = await supabase
       .from("onboarding_templates")
@@ -326,7 +337,7 @@ function TemplatesView({ locale }: { locale: string }) {
       .single();
     if (insErr || !data) {
       setDuplicating(false);
-      setError(templateError_(insErr, t));
+      setActionError(templateError_(insErr, t));
       return;
     }
     const tpl = data as OnboardingTemplateRow;
@@ -343,7 +354,7 @@ function TemplatesView({ locale }: { locale: string }) {
     if (stepsErr) {
       await supabase.from("onboarding_templates").delete().eq("id", tpl.id);
       setDuplicating(false);
-      setError(templateError_(stepsErr, t));
+      setActionError(templateError_(stepsErr, t));
       return;
     }
 
@@ -411,7 +422,7 @@ function TemplatesView({ locale }: { locale: string }) {
         setStepError(templateError_(upErr, t));
         return;
       }
-      updateSteps((prev) =>
+      updateSteps(selectedId, (prev) =>
         prev.map((s) => (s.id === editingStep.id ? (data as OnboardingTemplateStepRow) : s))
       );
     } else {
@@ -425,7 +436,7 @@ function TemplatesView({ locale }: { locale: string }) {
         setStepError(templateError_(insErr, t));
         return;
       }
-      updateSteps((prev) => [...prev, data as OnboardingTemplateStepRow]);
+      updateSteps(selectedId, (prev) => [...prev, data as OnboardingTemplateStepRow]);
       setStepCounts((prev) => ({
         counts: new Map(prev.counts).set(selectedId, (prev.counts.get(selectedId) ?? 0) + 1),
         exact: prev.exact,
@@ -445,7 +456,7 @@ function TemplatesView({ locale }: { locale: string }) {
         reportStepsError(step.template_id, templateError_(delErr, t));
         return;
       }
-      updateSteps((prev) => prev.filter((s) => s.id !== step.id));
+      updateSteps(step.template_id, (prev) => prev.filter((s) => s.id !== step.id));
       setStepCounts((prev) => ({
         counts: new Map(prev.counts).set(
           step.template_id,
@@ -471,7 +482,7 @@ function TemplatesView({ locale }: { locale: string }) {
       const reordered = [...steps];
       reordered[index] = { ...b, sort_order: a.sort_order };
       reordered[target] = { ...a, sort_order: b.sort_order };
-      updateSteps(() => reordered);
+      updateSteps(a.template_id, () => reordered);
 
       const first = await supabase
         .from("onboarding_template_steps")
@@ -496,7 +507,7 @@ function TemplatesView({ locale }: { locale: string }) {
         if (selectedId) {
           try {
             const rows = await getOnboardingTemplateSteps(supabase, selectedId);
-            updateSteps(() => rows);
+            updateSteps(a.template_id, () => rows);
           } catch {
             /* the banner already reports the failure */
           }
@@ -507,6 +518,11 @@ function TemplatesView({ locale }: { locale: string }) {
     },
     [steps, busyStepIds, supabase, selectedId, t, updateSteps, reportStepsError, setAnnounceMsg]
   );
+
+  const retrySteps = useCallback(() => {
+    setStepsErrorState(null);
+    setStepsReloadNonce((n) => n + 1);
+  }, []);
 
   const askDeleteTemplate = useCallback(
     (tpl: OnboardingTemplateRow) => {
@@ -563,6 +579,19 @@ function TemplatesView({ locale }: { locale: string }) {
         </div>
       )}
 
+      {actionError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 text-sm rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+        >
+          <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" aria-hidden="true" />
+          <span className="flex-1">{actionError}</span>
+          <Button variant="ghost" size="sm" onClick={() => setActionError(null)}>
+            {tCommon("close")}
+          </Button>
+        </div>
+      )}
+
       {selected ? (
         <StepsEditor
           template={selected}
@@ -577,6 +606,7 @@ function TemplatesView({ locale }: { locale: string }) {
           onEditStep={openEditStep}
           onDeleteStep={askDeleteStep}
           onMoveStep={moveStep}
+          onRetrySteps={retrySteps}
           t={t}
           tCommon={tCommon}
         />
@@ -895,6 +925,7 @@ function StepsEditor({
   onEditStep,
   onDeleteStep,
   onMoveStep,
+  onRetrySteps,
   t,
   tCommon,
 }: {
@@ -910,6 +941,7 @@ function StepsEditor({
   onEditStep: (step: OnboardingTemplateStepRow) => void;
   onDeleteStep: (step: OnboardingTemplateStepRow) => void;
   onMoveStep: (index: number, direction: -1 | 1) => void;
+  onRetrySteps: () => void;
   t: ReturnType<typeof useTranslations>;
   tCommon: ReturnType<typeof useTranslations>;
 }) {
@@ -941,7 +973,9 @@ function StepsEditor({
           </h1>
           <p className="text-sm text-muted-foreground mt-1">{t("stepsSubtitle")}</p>
         </div>
-        <Button variant="outline" size="sm" onClick={onAddStep}>
+        {/* Off until the steps are authoritative: nextSortOrder over an empty list returns 1, which would
+            collide with the template's real first step. */}
+        <Button variant="outline" size="sm" disabled={loading || !!error} onClick={onAddStep}>
           <Plus className="w-4 h-4 me-2" aria-hidden="true" />
           {t("addStep")}
         </Button>
@@ -971,6 +1005,16 @@ function StepsEditor({
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
               {tCommon("loading")}
             </p>
+          ) : error ? (
+            // A failed read must not fall through to "this template has no steps yet" with an Add-step call
+            // to action: a firm told its 12-step template is empty re-enters the steps, and the template
+            // then instantiates 24 into every new checklist.
+            <div className="py-8 text-center">
+              <p className="text-sm text-red-600 dark:text-red-400 mb-3">{error}</p>
+              <Button variant="outline" size="sm" onClick={onRetrySteps}>
+                {tCommon("retry")}
+              </Button>
+            </div>
           ) : steps.length === 0 ? (
             <div className="py-8 text-center text-muted-foreground">
               <p className="text-sm">{t("noSteps")}</p>

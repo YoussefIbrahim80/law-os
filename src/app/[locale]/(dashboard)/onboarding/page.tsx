@@ -542,13 +542,13 @@ function OnboardingView({ locale }: { locale: string }) {
       const optimisticAt = next ? new Date().toISOString() : null;
 
       setBusyStepIds((prev) => new Set(prev).add(step.id));
-      let nextRows: OnboardingStepRow[] = [];
-      updateSteps(parentId, (prev) => {
-        nextRows = prev.map((s) =>
-          s.id === step.id ? { ...s, completed: next, completed_at: optimisticAt } : s
-        );
-        return nextRows;
-      });
+      // Computed HERE, not inside the updater: React does not promise to run a state updater synchronously
+      // (it skips its eager-evaluation path once the fiber already has queued updates), so reading an
+      // out-param assigned inside one is a scheduling race, not a value.
+      const nextRows = detailSteps.map((s) =>
+        s.id === step.id ? { ...s, completed: next, completed_at: optimisticAt } : s
+      );
+      updateSteps(parentId, () => nextRows);
       const { error: upErr } = await supabase
         .from("onboarding_steps")
         .update({ completed: next, completed_at: null })
@@ -584,6 +584,7 @@ function OnboardingView({ locale }: { locale: string }) {
     },
     [
       busyStepIds,
+      detailSteps,
       supabase,
       setProgressFrom,
       refreshRow,
@@ -722,11 +723,8 @@ function OnboardingView({ locale }: { locale: string }) {
       // dialog would sit open with Save re-enabled and its values intact — one more click and the step is
       // inserted twice.
       setStepDialogOpen(false);
-      let nextRows: OnboardingStepRow[] = [];
-      updateSteps(selectedId, (prev) => {
-        nextRows = [...prev, data as OnboardingStepRow];
-        return nextRows;
-      });
+      const nextRows = [...detailSteps, data as OnboardingStepRow];
+      updateSteps(selectedId, () => nextRows);
       setAnnounceMsg(t("announceStepAdded"));
       setProgressFrom(selectedId, nextRows);
       const before = onboardings.find((o) => o.id === selectedId)?.status;
@@ -757,11 +755,8 @@ function OnboardingView({ locale }: { locale: string }) {
         reportDetailError(parentId, friendlyError(delErr, t));
         return;
       }
-      let nextRows: OnboardingStepRow[] = [];
-      updateSteps(parentId, (prev) => {
-        nextRows = prev.filter((s) => s.id !== step.id);
-        return nextRows;
-      });
+      const nextRows = detailSteps.filter((s) => s.id !== step.id);
+      updateSteps(parentId, () => nextRows);
       setAnnounceMsg(t("announceStepDeleted"));
       // Focus would otherwise land on <body> when the focused row unmounts. Move it to the stable steps
       // heading so a keyboard or screen-reader user is not dropped to the top of the document.
@@ -773,6 +768,7 @@ function OnboardingView({ locale }: { locale: string }) {
     },
     [
       supabase,
+      detailSteps,
       setProgressFrom,
       refreshRow,
       refreshStats,
