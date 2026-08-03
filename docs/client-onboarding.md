@@ -125,5 +125,18 @@ sweep for this feature.
 `00025` (onboarding columns + template tables + derivation/default triggers + create/stats RPCs + progress
 view + health probe + indexes) → `00026` (code-review follow-ups: a no-change guard on the derivation
 trigger, one due-offset bound across both create paths, `created_by ON DELETE SET NULL`, and dropping two
-indexes `00025` made redundant). Apply order and the graceful pre-migration fallbacks are in
-`supabase/RUNBOOK.md`.
+indexes `00025` made redundant) → `00027` (the "Avg. time" KPI could report a negative duration; each row's
+elapsed time is now floored at zero inside the average). Apply order and the graceful pre-migration fallbacks
+are in `supabase/RUNBOOK.md`.
+
+## What the live click-through found
+
+Static review and scripted DB checks both passed before the feature was ever loaded in a browser, and both
+missed the one user-visible defect: the "Avg. time" card read **-0.1 days** on `/en` and **‎-0.1 يوم** on
+`/ar`. `completed_at - start_date` has no constrained sign — `start_date` is a user-chosen DATE defaulting to
+today in LOCAL calendar parts, so a checklist created and finished in the first hours of a Gulf day measures
+slightly negative, and an ordinary future start date measures about -30 (one such row pulled the firm-wide
+average to -14.6). Fixed in `00027`. Everything else held up: the twelve built-in steps render their Arabic
+titles on `/ar`, the checkbox and progress bar mirror, an English-authored note keeps `dir="ltr"` inside the
+RTL page while the step title around it stays Arabic, and a due date edited on `/en` reads back as
+"15 سبتمبر 2026".

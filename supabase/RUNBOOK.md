@@ -25,6 +25,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
     lockdown + readiness)
 18. `migrations/00025_client_onboarding.sql`                     (§5 client onboarding)
 19. `migrations/00026_onboarding_review_followups.sql`           (§5 code-review follow-ups)
+20. `migrations/00027_onboarding_avg_time_clamp.sql`             (§5 click-through fix: negative avg time)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -37,7 +38,16 @@ The base of this branch is §9 (email-to-case), so an existing DB should already
 ```
 00025_client_onboarding.sql
 00026_onboarding_review_followups.sql
+00027_onboarding_avg_time_clamp.sql
 ```
+
+`00027` fixes a defect the live click-through surfaced: the "Avg. time" KPI could report a NEGATIVE duration,
+because `completed_at - start_date` is unconstrained in sign. `start_date` is a user-chosen DATE that defaults
+to today in LOCAL calendar parts, so a checklist created and finished in the first hours of a Gulf day
+measured about -0.1 days; and a perfectly ordinary future start date ("the engagement begins on the 1st")
+measured about -30, which alone pulled the firm-wide average to -14.6 in testing. Each row's contribution is
+now floored at zero inside the average. Until it is applied the feature works and every other number is
+right — only this one card can read below zero.
 
 `00026` carries the SQL corrections from the code review of `00025`. It changes no behaviour: the derived
 status trigger stops rewriting the parent row when the derivation has not moved (12 row versions to create a
