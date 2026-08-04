@@ -389,6 +389,11 @@ function OnboardingView({ locale }: { locale: string }) {
         if (seq === loadSeqRef.current) {
           setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
         }
+        // Report here TOO, not only from the imperative `load`. The mount read is the most likely one to
+        // fail and the least likely to be retried — a user who arrives, sees "could not load" and leaves
+        // never triggers the retry path, so reporting only there would miss exactly the failures an
+        // operator most needs to see.
+        reportClientError("onboarding", "load", e as { code?: string; message?: string });
       })
       .finally(() => {
         if (seq === loadSeqRef.current) setLoading(false);
