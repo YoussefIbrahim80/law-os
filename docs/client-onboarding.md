@@ -135,7 +135,7 @@ view + health probe + indexes) → `00026` (code-review follow-ups: a no-change 
 trigger, one due-offset bound across both create paths, `created_by ON DELETE SET NULL`, and dropping two
 indexes `00025` made redundant) → `00027` (the "Avg. time" KPI could report a negative duration; each row's
 elapsed time is now floored at zero inside the average) → `00029` (readiness: one step cap across both
-insert paths, length limits in the database, an atomic reorder, and the admin-only firm default). Apply order
+insert paths, length limits in the database, an atomic reorder, and the admin-only firm default) → `00030` (that guard, on INSERT too). Apply order
 and the graceful pre-migration fallbacks are in `supabase/RUNBOOK.md`.
 
 ## Product-readiness decisions
@@ -144,7 +144,9 @@ Two gaps the readiness review raised are DECISIONS, recorded here rather than si
 
 **Authorization inside a firm.** Only one thing in §5 is restricted: which template is the firm DEFAULT,
 because that decides what every colleague gets when they start a checklist — firm configuration, the same
-class as the AI kill switch, and `00029` D enforces it in the database. Everything else — creating, renaming,
+class as the AI kill switch, and `00029` D + `00030` enforce it in the database — on INSERT as well as
+UPDATE, because the first attempt guarded only the button and a member could still create a template that
+arrived already flagged default. Everything else — creating, renaming,
 editing and deleting templates, and deleting a checklist — remains open to any member of the firm. That is
 deliberate on two grounds: gating template *deletion* while leaving step deletion open would be theatre (you
 can empty a template one step at a time), and per-checklist deletion is the same class of action as deleting

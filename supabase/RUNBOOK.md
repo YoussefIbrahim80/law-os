@@ -28,6 +28,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 20. `migrations/00027_onboarding_avg_time_clamp.sql`             (§5 click-through fix: negative avg time)
 21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
 22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
+23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -43,7 +44,16 @@ The base of this branch is §9 (email-to-case), so an existing DB should already
 00027_onboarding_avg_time_clamp.sql
 00028_profiles_privilege_lockdown.sql
 00029_onboarding_readiness.sql
+00030_default_guard_covers_insert.sql
 ```
+
+**`00030` closes a hole in `00029` and must be applied with it.** 00029 D restricted the firm DEFAULT to
+admins with a BEFORE **UPDATE** trigger, which guards the "Set as default" button and nothing else — a member
+could `insert({ name_en: 'x', is_default: true })` and become the firm default. Proven live before the fix:
+accepted, from a session whose `profiles.role` is `lawyer`. 00030 puts the same guard on INSERT and UPDATE.
+(00025's own single-default trigger had this right all along — `BEFORE INSERT OR UPDATE OF is_default`.)
+The app itself never inserts `is_default`, so this was reachable only by a direct API call, which is exactly
+why the rule belongs in the database rather than the page.
 
 `00029` carries the DB half of the §5 product-readiness review. It changes nothing for a user acting
 normally; each item enforces a rule that was stated in one place and not the other: the 100-step cap now
