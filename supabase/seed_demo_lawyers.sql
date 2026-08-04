@@ -86,9 +86,21 @@ BEGIN
     is_active       = TRUE;
 
   -- 3. Give the demo admin (Ahmed) specializations + a rating too (without clobbering existing).
+  --    ...and actually make him an admin. This comment has called him "the demo admin" since it was
+  --    written, but nothing ever SET the role: the account was created before register/page.tsx sent
+  --    role='admin' for a firm creator, so handle_new_user fell through to its 'lawyer' default and the
+  --    live row has said 'lawyer' ever since. profiles.role is read at
+  --    src/app/api/admin/ai-enabled/route.ts:28 to gate the firm-wide AI kill switch, and mirrored into
+  --    the toggle's visibility at ai/contract-review/page.tsx:319 — so on the one account anyone demos
+  --    with, that control is invisible and the route would 403. The firm's creator is its admin
+  --    (which is exactly what 00004 assigns server-side on the harden-signup branch); this makes the
+  --    seeded account agree with that.
+  --    Nothing else keys off the value: no query filters role='lawyer' (the 'lawyer' strings in src/ are
+  --    case_teams.role, a different column, plus i18n labels).
   UPDATE public.profiles
     SET specializations = COALESCE(NULLIF(specializations, '{}'), ARRAY['real_estate','commercial']),
-        rating          = COALESCE(rating, 4.9)
+        rating          = COALESCE(rating, 4.9),
+        role            = 'admin'
     WHERE email = 'admin@ecase.ae';
 
   -- 3b. Seed a deterministic spread of case outcomes across the tenant's cases so WIN RATE is a

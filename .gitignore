@@ -50,3 +50,16 @@ SETUP-NOTES.md
 
 # local Claude Code state (worktrees, local settings)
 .claude/
+
+# click-through screenshot output. The Playwright harness lives in the session scratchpad, but has to be
+# copied to the repo root to resolve @supabase/supabase-js — and it writes its output relative to __dirname,
+# i.e. here. Ignore the folders rather than rely on remembering.
+readiness-shots/
+shots-reg/
+shots/
+shots2/
+shots3/
+shots4/
+verify-shots/
+_*.mjs
+_*.js

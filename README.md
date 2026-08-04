@@ -64,7 +64,7 @@ All available in 2 locales (EN/AR with full RTL support).
 |---|---------|-------|-------------|
 | 10 | Clients | `/clients` | Client directory with CRUD, notes, related cases, search, CSV export. |
 | 11 | Client Intake | `/intake` | Lead pipeline from inquiry to engagement with conflict checks and source tracking. |
-| 12 | Client Onboarding | `/onboarding` | Step-by-step checklists (12 steps) per new client with progress tracking. |
+| 12 | Client Onboarding | `/onboarding` | **Real (§5).** Persisted onboarding checklists per client: tickable steps with assignee/due/notes, progress and status derived from the steps, computed KPIs, and firm-editable bilingual templates at `/onboarding/templates` on top of a built-in standard checklist. |
 | 13 | Contacts CRM | `/contacts` | Firm-wide contact database — link to cases, track relationships, merge duplicates. |
 | 14 | Opponents | `/opponents` | Opposing party registry with lawyer details, case linking, contact info. |
 | 15 | Experts | `/experts` | Expert witness directory with specializations, hourly rates, case assignments. |
@@ -226,7 +226,6 @@ The sidebar organizes 87 features into collapsible groups:
 - File explorer with folders and subfolders
 - Custom field builder
 - Pre-bill review workflow
-- Client onboarding checklists
 - Referral tracking with source analytics
 - Mail merge wizard
 - MFA/security settings UI

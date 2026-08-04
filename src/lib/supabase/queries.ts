@@ -5,6 +5,13 @@
 // every read to the logged-in user's tenant, so callers never filter by tenant_id.
 
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type {
+  OnboardingProgressRow,
+  OnboardingRow,
+  OnboardingStepRow,
+  OnboardingTemplateRow,
+  OnboardingTemplateStepRow,
+} from "@/lib/onboarding";
 
 export interface LookupOption {
   id: string;
@@ -207,8 +214,12 @@ export async function searchCases(
   limit = 25
 ): Promise<CaseListItem[]> {
   const cols = "id, file_number, subject, status, tags, case_type:case_type_id(name_en,name_ar)";
-  // Strip PostgREST or()/ilike metacharacters from user input so they can't broaden or break the filter.
-  const safe = query.replace(/[%,()]/g, " ").trim();
+  // Strip the metacharacters that BROADEN the filter or break the or() syntax: `%` and `*` (PostgREST
+  // rewrites `*` to `%` for an unquoted like/ilike value), plus `,` `(` `)`.
+  // `_` is deliberately NOT stripped. It is SQL's single-character wildcard, but PostgREST offers no ESCAPE
+  // clause, so removing it means a search for a literal "2026_501" silently matches nothing — a correctness
+  // failure the user notices, traded against a one-character broadening they do not.
+  const safe = query.replace(/[%,()*]/g, " ").trim();
   let builder = supabase.from("cases").select(cols);
   if (safe) {
     const pattern = `%${safe}%`;
@@ -217,6 +228,290 @@ export async function searchCases(
   const { data, error } = await builder.order("created_at", { ascending: false }).limit(limit);
   if (error) throw error;
   return (data ?? []) as CaseListItem[];
+}
+
+/** A profile that can be assigned work, carrying the flag the picker filters on. `getProfiles` above is
+ *  unfiltered on purpose (several pages resolve a NAME from it, including a departed colleague's), so this
+ *  is separate rather than a change to it: an assignee PICKER must not offer a deactivated lawyer, while a
+ *  step already assigned to one must still render their name (§7's is_active rule, both directions). */
+export interface AssignableProfile extends ProfileOption {
+  /** Nullable: `profiles.is_active` is `BOOLEAN DEFAULT TRUE` with no NOT NULL (00001), so a NULL means the
+   *  flag was never set on a current colleague — callers must test `!== false`, not truthiness. */
+  is_active: boolean | null;
+}
+
+/**
+ * Is the signed-in user an admin of their firm?
+ *
+ * Returns `null` when the answer could not be read — NOT `false`. The difference matters at the call site:
+ * `false` means "we asked and you are not an admin", which justifies removing a control; `null` means the
+ * read failed, and hiding a control on that basis would silently strip a real admin of a permission they
+ * have. Callers show the control on `null` and let the database refuse the write (00029 D), which is where
+ * the rule is actually enforced — this is presentation only.
+ */
+export async function getIsFirmAdmin(supabase: SupabaseClient): Promise<boolean | null> {
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (error || !data) return null;
+  return (data as { role?: string }).role === "admin";
+}
+
+export async function getAssignableProfiles(supabase: SupabaseClient): Promise<AssignableProfile[]> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, full_name_en, full_name_ar, is_active")
+    .order("full_name_en", { ascending: true });
+  if (error) throw error;
+  return (data ?? []) as AssignableProfile[];
+}
+
+/** Server-side client search for the §5 onboarding client picker, mirroring `searchCases`. `getClients` is
+ *  unbounded and unpaginated, so on a large firm it truncates at PostgREST's db-max-rows and the missing
+ *  clients become unreachable from a flat dropdown. Empty query returns the first `limit` by name. */
+export async function searchClients(
+  supabase: SupabaseClient,
+  query: string,
+  limit = 25
+): Promise<ClientOption[]> {
+  // Same sanitizer class as searchCases, and `_` is left alone there for the same reason: a client named
+  // "AL_FUTTAIM" must still be findable by typing it.
+  const safe = query.replace(/[%,()*]/g, " ").trim();
+  let builder = supabase.from("clients").select("id, name_en, name_ar");
+  if (safe) {
+    const pattern = `%${safe}%`;
+    builder = builder.or(`name_en.ilike.${pattern},name_ar.ilike.${pattern}`);
+  }
+  const { data, error } = await builder.order("name_en", { ascending: true }).limit(limit);
+  if (error) throw error;
+  return (data ?? []) as ClientOption[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// §5 client onboarding
+// ---------------------------------------------------------------------------------------------
+
+/** Explicit bound, for the same reason as CASES_FETCH_LIMIT: an unbounded select truncates silently at
+ *  PostgREST's row cap. A firm past this needs real pagination; capping newest-first is deterministic. */
+export const ONBOARDINGS_FETCH_LIMIT = 200;
+
+// One unbroken literal: supabase-js parses the select list at the TYPE level, so a concatenated string
+// degrades the row type to GenericStringError and every field access becomes an error.
+export const ONBOARDING_COLS =
+  "id, client_id, template_id, template_name, template_name_ar, assigned_to, status, created_at, start_date, completed_at";
+/** The 00002-era subset, for the tolerant retry below. */
+const ONBOARDING_COLS_PRE_00025 = "id, client_id, template_name, status, created_at";
+
+/** This firm's onboardings, newest first.
+ *
+ *  TOLERANT READ (the project's hand-applied-migration rule): assigned_to / completed_at / template_id are
+ *  added by 00025, so before it is applied the full select fails with 42703. Rather than white-screen the
+ *  page, retry with the 00002 columns and report `migrationRequired` so the caller can say so plainly.
+ *  Writes stay strict — a half-migrated database must not silently accept a half-row. */
+export async function getOnboardings(
+  supabase: SupabaseClient
+): Promise<{ rows: OnboardingRow[]; migrationRequired: boolean }> {
+  const full = await supabase
+    .from("onboarding")
+    .select(ONBOARDING_COLS)
+    .order("created_at", { ascending: false })
+    .limit(ONBOARDINGS_FETCH_LIMIT);
+  if (!full.error) {
+    return { rows: (full.data ?? []) as OnboardingRow[], migrationRequired: false };
+  }
+  // Only the "column not applied yet" case is recoverable; anything else is a real failure and must
+  // surface, or a transient error would masquerade as an un-migrated database forever.
+  if (!isMissingColumnError(full.error)) throw full.error;
+
+  const legacy = await supabase
+    .from("onboarding")
+    .select(ONBOARDING_COLS_PRE_00025)
+    .order("created_at", { ascending: false })
+    .limit(ONBOARDINGS_FETCH_LIMIT);
+  if (legacy.error) throw legacy.error;
+  const rows = ((legacy.data ?? []) as Record<string, unknown>[]).map((r) => ({
+    ...r,
+    template_id: null,
+    template_name_ar: null,
+    assigned_to: null,
+    start_date: null,
+    completed_at: null,
+  })) as OnboardingRow[];
+  return { rows, migrationRequired: true };
+}
+
+/** Per-checklist done/total for the list's progress bars, ONE row per onboarding.
+ *
+ *  Reads the `onboarding_progress` view (00025 G.1) rather than counting step rows in the browser. Counting
+ *  client-side is not just heavier — Supabase ships PostgREST with `db-max-rows = 1000` by default and the
+ *  truncation is SILENT, so a firm with ~84 twelve-step checklists would request 1200 step rows, receive
+ *  1000, and render "0 of 0" for the ones that fell off the end: finished work displayed as untouched, with
+ *  no error raised anywhere.
+ *
+ *  Falls back to counting step rows only when the VIEW is absent (00025 not applied), where the fallback's
+ *  own cap is the lesser problem. Ids are chunked for the same URL-length reason as `getClientsByIds`. */
+export async function getOnboardingProgress(
+  supabase: SupabaseClient,
+  onboardingIds: string[]
+): Promise<OnboardingProgressRow[]> {
+  const unique = [...new Set(onboardingIds)];
+  if (!unique.length) return [];
+  const CHUNK = 100;
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += CHUNK) chunks.push(unique.slice(i, i + CHUNK));
+
+  const viewResults = await Promise.all(
+    chunks.map((c) =>
+      supabase.from("onboarding_progress").select("onboarding_id, total, done").in("onboarding_id", c)
+    )
+  );
+  const viewErr = viewResults.find((r) => r.error)?.error;
+  if (!viewErr) {
+    return withZeroes(
+      unique,
+      viewResults.flatMap((r) =>
+        ((r.data ?? []) as Record<string, unknown>[]).map((row) => ({
+          onboarding_id: String(row.onboarding_id),
+          // PostgREST returns bigint aggregates as strings.
+          total: Number(row.total ?? 0),
+          done: Number(row.done ?? 0),
+        }))
+      )
+    );
+  }
+  // PGRST205 = view absent from the schema cache; 42P01 = undefined_table; 42501 = missing GRANT. All three
+  // mean "the view is not usable here", which is recoverable. Anything else is a real failure and surfaces.
+  if (viewErr.code !== "PGRST205" && viewErr.code !== "42P01" && viewErr.code !== "42501") throw viewErr;
+
+  const rowResults = await Promise.all(
+    chunks.map((c) =>
+      supabase.from("onboarding_steps").select("onboarding_id, completed").in("onboarding_id", c)
+    )
+  );
+  const rowErr = rowResults.find((r) => r.error)?.error;
+  if (rowErr) throw rowErr;
+  const byId = new Map<string, OnboardingProgressRow>();
+  for (const r of rowResults) {
+    for (const s of (r.data ?? []) as { onboarding_id: string; completed: boolean }[]) {
+      const cur = byId.get(s.onboarding_id) ?? { onboarding_id: s.onboarding_id, total: 0, done: 0 };
+      cur.total += 1;
+      if (s.completed) cur.done += 1;
+      byId.set(s.onboarding_id, cur);
+    }
+  }
+  return withZeroes(unique, [...byId.values()]);
+}
+
+/** A checklist with no steps produces NO row in the view (and none in the fallback's GROUP BY either), so
+ *  without this it comes back missing and the page renders "—" — "progress could not be read" — for a
+ *  checklist whose progress is perfectly well known to be 0 of 0. A failed read still throws, so the
+ *  not-loaded state stays distinguishable from an empty one. */
+function withZeroes(ids: string[], rows: OnboardingProgressRow[]): OnboardingProgressRow[] {
+  const seen = new Set(rows.map((r) => r.onboarding_id));
+  return [...rows, ...ids.filter((id) => !seen.has(id)).map((id) => ({ onboarding_id: id, total: 0, done: 0 }))];
+}
+
+export const ONBOARDING_STEP_COLS =
+  "id, onboarding_id, title, title_ar, sort_order, completed, completed_at, assigned_to, due_date, notes";
+
+/** The full step rows for ONE checklist, in display order. `sort_order` has no unique constraint (a reorder
+ *  swaps values and would deadlock against one), so `id` is the deterministic tiebreaker — without it two
+ *  steps sharing an order would render in an undefined sequence that changes between reads. */
+export async function getOnboardingSteps(
+  supabase: SupabaseClient,
+  onboardingId: string
+): Promise<OnboardingStepRow[]> {
+  const { data, error } = await supabase
+    .from("onboarding_steps")
+    .select(ONBOARDING_STEP_COLS)
+    .eq("onboarding_id", onboardingId)
+    .order("sort_order", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) throw error;
+  return (data ?? []) as OnboardingStepRow[];
+}
+
+/** The firm's own checklist templates. Returns an empty list (not an error) when 00025 has not been applied
+ *  — the built-in checklist is defined in code and still works, so the picker degrades to it alone. */
+/** Bound on the templates read. Without an explicit limit PostgREST applies its own `db-max-rows` (1000 by
+ *  default) and truncates SILENTLY — no error, no flag, nothing on screen. Every other read in this feature
+ *  either fetches everything or says it did not, so this one states its cap and reports whether it hit it. */
+export const TEMPLATES_FETCH_LIMIT = 200;
+
+export async function getOnboardingTemplates(
+  supabase: SupabaseClient
+): Promise<{ rows: OnboardingTemplateRow[]; migrationRequired: boolean; truncated: boolean }> {
+  const { data, error } = await supabase
+    .from("onboarding_templates")
+    .select("id, name_en, name_ar, is_default, created_at")
+    .order("created_at", { ascending: false })
+    .limit(TEMPLATES_FETCH_LIMIT);
+  if (error) {
+    // PGRST205 = table absent from the schema cache (00025 not applied), 42P01 = undefined_table, 42501 =
+    // missing GRANT. All three mean "the templates table is not usable here", which is renderable — the
+    // built-in checklist still works and the caller raises the migration banner. Letting 42501 through
+    // instead would throw from the page's blocking load and blank the whole ONBOARDING list over a
+    // permission problem on a secondary table. Anything else is a real failure and surfaces.
+    if (error.code === "PGRST205" || error.code === "42P01" || error.code === "42501") {
+      return { rows: [], migrationRequired: true, truncated: false };
+    }
+    throw error;
+  }
+  const rows = (data ?? []) as OnboardingTemplateRow[];
+  return { rows, migrationRequired: false, truncated: rows.length >= TEMPLATES_FETCH_LIMIT };
+}
+
+/** How many template-step rows the counts query will read before it gives up on being exact. Well under
+ *  PostgREST's 1000-row default cap, so a truncated answer is reported rather than silently under-counted. */
+export const TEMPLATE_STEP_COUNT_SCAN_LIMIT = 900;
+
+/** Step COUNTS per template for the list cards.
+ *
+ *  Selects only `template_id` (the titles are not needed to count them) and bounds the scan explicitly.
+ *  `exact: false` in the result means the scan hit its limit, so the caller shows "unavailable" instead of a
+ *  number that is quietly too low — a firm with 30 templates of 40 steps would otherwise see every card
+ *  claim roughly 33. */
+export async function getOnboardingTemplateStepCounts(
+  supabase: SupabaseClient
+): Promise<{ counts: Map<string, number>; exact: boolean }> {
+  const { data, error } = await supabase
+    .from("onboarding_template_steps")
+    .select("template_id")
+    .limit(TEMPLATE_STEP_COUNT_SCAN_LIMIT);
+  if (error) {
+    if (error.code === "PGRST205" || error.code === "42P01") return { counts: new Map(), exact: true };
+    throw error;
+  }
+  const rows = (data ?? []) as { template_id: string }[];
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.template_id, (counts.get(r.template_id) ?? 0) + 1);
+  return { counts, exact: rows.length < TEMPLATE_STEP_COUNT_SCAN_LIMIT };
+}
+
+/** ONE template's steps, in display order. (There was an optional-id branch that loaded every template's
+ *  steps at once; it had no caller and no row bound, so it is gone — `getOnboardingTemplateStepCounts` is
+ *  the bounded way to ask about all templates.) */
+export async function getOnboardingTemplateSteps(
+  supabase: SupabaseClient,
+  templateId: string
+): Promise<OnboardingTemplateStepRow[]> {
+  const { data, error } = await supabase
+    .from("onboarding_template_steps")
+    .select("id, template_id, title_en, title_ar, sort_order, default_due_offset_days")
+    .eq("template_id", templateId)
+    .order("sort_order", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) {
+    if (error.code === "PGRST205" || error.code === "42P01") return [];
+    throw error;
+  }
+  return (data ?? []) as OnboardingTemplateStepRow[];
 }
 
 export interface LawyerMatch {

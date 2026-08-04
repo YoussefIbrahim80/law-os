@@ -21,13 +21,94 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 14. `migrations/00015_contract_review_followups.sql`
 15. `migrations/00016_ai_usage_audit_retention.sql`
 16. `migrations/00017_contract_review_readiness.sql`
-17. `migrations/00018` → `00019` → `00020` → `00021` → `00022` → `00023`  (§9 email-to-case + lockdown)
+17. `migrations/00018` → `00019` → `00020` → `00021` → `00022` → `00023` → `00024`  (§9 email-to-case,
+    lockdown + readiness)
+18. `migrations/00025_client_onboarding.sql`                     (§5 client onboarding)
+19. `migrations/00026_onboarding_review_followups.sql`           (§5 code-review follow-ups)
+20. `migrations/00027_onboarding_avg_time_clamp.sql`             (§5 click-through fix: negative avg time)
+21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
+22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
+23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
 > `00005`.
 
-## Incremental (this branch adds §9 email-to-case)
+## Incremental (this branch adds §5 client onboarding)
+
+The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply one file:
+
+```
+00025_client_onboarding.sql
+00026_onboarding_review_followups.sql
+00027_onboarding_avg_time_clamp.sql
+00028_profiles_privilege_lockdown.sql
+00029_onboarding_readiness.sql
+00030_default_guard_covers_insert.sql
+```
+
+**`00030` closes a hole in `00029` and must be applied with it.** 00029 D restricted the firm DEFAULT to
+admins with a BEFORE **UPDATE** trigger, which guards the "Set as default" button and nothing else — a member
+could `insert({ name_en: 'x', is_default: true })` and become the firm default. Proven live before the fix:
+accepted, from a session whose `profiles.role` is `lawyer`. 00030 puts the same guard on INSERT and UPDATE.
+(00025's own single-default trigger had this right all along — `BEFORE INSERT OR UPDATE OF is_default`.)
+The app itself never inserts `is_default`, so this was reachable only by a direct API call, which is exactly
+why the rule belongs in the database rather than the page.
+
+`00029` carries the DB half of the §5 product-readiness review. It changes nothing for a user acting
+normally; each item enforces a rule that was stated in one place and not the other: the 100-step cap now
+applies to the incremental "Add step" as well as to create (a statement-level trigger, so it is correct for
+one row and for a template's hundred); title/notes length limits exist in the database and not only as
+`maxLength` attributes; reordering a step is one statement instead of two, so a half-applied swap can no
+longer leave two steps sharing a `sort_order`; and only a firm admin may change which template is the
+DEFAULT, since that decides what every colleague gets.
+
+⚠️ That last item needs the firm to actually HAVE an admin. Accounts created before `register/page.tsx` sent
+`role='admin'` carry `role='lawyer'` — including the demo account. See `seed_demo_lawyers.sql` §3, or run
+`UPDATE public.profiles SET role = 'admin' WHERE email = 'admin@ecase.ae';`. Without it, "Set as default"
+is hidden on the demo account and the trigger refuses the write.
+
+**`00028` is a SECURITY fix and is not §5 work** — apply it promptly. `profiles` had an UPDATE policy with no
+`WITH CHECK` (so Postgres reused the id-only `USING` expression as the new-row check) and still ran on
+Supabase's default table grants, which means any logged-in user could run
+`supabase.from('profiles').update({ role: 'admin' })` — or rewrite their own `tenant_id`, the value
+`get_user_tenant_id()` derives the entire tenant boundary from. 00028 adds the explicit `WITH CHECK` and
+replaces whole-table UPDATE with a column grant covering only `full_name_en`, `full_name_ar`, `avatar_url`.
+Nothing in the app writes to `profiles`, so this breaks no code path, and `service_role` is untouched.
+
+Note this is **not** fixed by `00004` on the harden-signup branch: that hardens `handle_new_user()`, an
+`AFTER INSERT ON auth.users` trigger, which cannot constrain a later `UPDATE public.profiles`. 00004 pins the
+initial values; 00028 keeps them pinned. Verify with `profiles_update_locked_down()` — surfaced in the authed
+`/api/health` body as `profiles_lockdown_00028`, and false until the grants are genuinely in force.
+
+`00027` fixes a defect the live click-through surfaced: the "Avg. time" KPI could report a NEGATIVE duration,
+because `completed_at - start_date` is unconstrained in sign. `start_date` is a user-chosen DATE that defaults
+to today in LOCAL calendar parts, so a checklist created and finished in the first hours of a Gulf day
+measured about -0.1 days; and a perfectly ordinary future start date ("the engagement begins on the 1st")
+measured about -30, which alone pulled the firm-wide average to -14.6 in testing. Each row's contribution is
+now floored at zero inside the average. Until it is applied the feature works and every other number is
+right — only this one card can read below zero.
+
+`00026` carries the SQL corrections from the code review of `00025`. It changes no behaviour: the derived
+status trigger stops rewriting the parent row when the derivation has not moved (12 row versions to create a
+12-step checklist), the due-date offset is bounded identically on both create paths (they differed, ±9999 vs
+±3650), a template's author can be deleted again (`created_by` had the implicit `NO ACTION`), and two 00002
+indexes that `00025` made redundant prefixes are dropped. Safe to apply late — until it lands the feature is
+correct, just wasteful.
+
+Until it is applied the onboarding pages still LOAD — the list read falls back to the 00002 columns and the
+templates read degrades to "no firm templates", so nothing white-screens — but the feature does not work:
+creating an onboarding fails (`create_onboarding_from_template` does not exist) with a clear
+"contact your administrator" message rather than a retry loop, the owner/start-date/Arabic-title columns are
+absent, the built-in checklist is the only template offered, and the KPI cards fall back to counting the
+loaded rows. The derivation is the part that matters most: without `00025` nothing computes an onboarding's
+`status`/`completed_at` from its steps, so a fully-ticked checklist would never report itself complete.
+
+`00025` is also the first migration to add a **view** (`onboarding_progress`). It is created
+`WITH (security_invoker = true)` — without that clause a view over an RLS table runs as its owner and
+returns every tenant's rows, so if you ever hand-edit it, keep that clause.
+
+## Incremental (§9 email-to-case)
 
 The base of this branch is §8 (contract review), so an existing DB should already be at `00017`. Apply the
 §9 migrations in order:
@@ -60,12 +141,20 @@ worker secret to see the detail:
 curl -s -H "x-health-secret: $EMBED_CORPUS_SECRET" https://<APP_URL>/api/health | jq '{ok, migrationsComplete, migrations}'
 ```
 
-`migrationsComplete: true` now confirms BOTH the schema migrations (`00015`+`00016` §8; `00018`+`00019` §9,
-head-counted) AND the BEHAVIOURAL ones (`00020`–`00023`), via `00024`'s `email_to_case_migrations_ok()` probe
-(`email_link_00021_00023` in the `migrations` block) which verifies the link triggers exist and the
-cross-tenant lockdown held. So a half-migrated deploy where the link triggers or the grant lockdown are missing
-now reports `migrationsComplete: false`. If it is `false`, those protections/routes are silently off or
-broken — finish applying (00024 included) before onboarding a firm.
+`migrationsComplete: true` now confirms BOTH the schema migrations (`00015`+`00016` §8; `00018`+`00019` §9;
+`00025` §5 — all head-counted by probing a column the migration adds) AND the BEHAVIOURAL ones, via two RPC
+probes:
+
+- `email_link_00021_00023` — `00024`'s `email_to_case_migrations_ok()`: the §9 link triggers exist and the
+  cross-tenant grant lockdown held.
+- `onboarding_behaviour_00025` — `00025`'s `onboarding_migrations_ok()`: the three §5 derivation triggers are
+  attached, the create/stats RPCs exist, the one-default-per-firm unique index is present, the progress view
+  is `security_invoker`, and the lockdown held in BOTH directions (the trigger functions are NOT callable by
+  `authenticated`, and the two user-facing RPCs ARE).
+
+So a half-migrated deploy where a trigger, a grant or the view's `security_invoker` is missing now reports
+`migrationsComplete: false`. If it is `false`, those protections/routes are silently off or broken — finish
+applying before onboarding a firm.
 
 ## Storage
 
@@ -97,6 +186,18 @@ in-file in `crons.sql`.
 - **`maxDuration=90`:** the extraction route's `after()` corpus-warm runs inside it. Confirm the deploy tier's
   per-function cap is ≥ 90s (or lower `maxDuration` to match); a lower clamp only shortens the best-effort
   corpus warm, never the user-facing extraction.
+
+## Operability notes (§5)
+
+- **No scheduled job, and none needed.** `onboarding.client_id` and `onboarding_steps.onboarding_id` are both
+  `ON DELETE CASCADE`, so neither a client nor a checklist deletion can strand a row the way §9's
+  `ON DELETE SET NULL` tasks could. There is nothing to add to `scheduled/crons.sql`.
+- **No AI, no spend.** §5 makes no model call, so none of the token-cap, consent or DPA machinery applies to
+  it. It is the first feature on this stack for which `/api/health`'s `openai_*` checks are irrelevant.
+- **Deleting a client destroys their checklist.** That is intended (a checklist without its client is
+  meaningless), and the clients page now spells out the row counts in its delete confirm. If a firm ever needs
+  checklists to survive a client deletion, that is a schema change (`ON DELETE SET NULL` plus an
+  "unattached" UI state), not a config toggle.
 
 ## Env
 
