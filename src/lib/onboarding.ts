@@ -54,9 +54,11 @@ export const BUILT_IN_TEMPLATE_NAME_AR = "التأهيل القياسي للمو
 export const BUILT_IN_COPY_NAME_EN = `${BUILT_IN_TEMPLATE_NAME_EN} (firm copy)`;
 export const BUILT_IN_COPY_NAME_AR = `${BUILT_IN_TEMPLATE_NAME_AR} (نسخة المكتب)`;
 
-/** How many onboardings the list fetches before it truncates. Exported so the page can tell the user when it
- *  is showing a window rather than the whole set — a silent cap reads as "this is everything". */
-export const ONBOARDING_LIST_CAP = 200;
+/** The most steps one checklist may hold. Enforced by `create_onboarding_from_template` (00025 F) AND by
+ *  the statement-level trigger 00029 A adds, so the incremental "Add step" path is bounded by the same
+ *  number the create path is. Exported so the page can stop offering the button rather than letting the
+ *  write fail. */
+export const MAX_STEPS_PER_ONBOARDING = 100;
 
 /** The 12 steps the mock page displayed, kept because they are a sensible UAE onboarding sequence, now with
  *  Arabic titles and real due offsets (taken from the staggered dates the mock faked: 18 May -> +0, 19 May
@@ -240,6 +242,11 @@ export const ONBOARDING_ERROR_CODES = {
   noSteps: "OB003",
   tooManySteps: "OB004",
   assigneeNotFound: "OB005",
+  /** swap_onboarding_step_order() refused: the two ids are not steps of the same checklist. Reachable
+   *  only from stale rows (a step deleted in another tab), so the advice is "reload", not "retry". */
+  notSiblings: "OB006",
+  /** Only a firm admin may change which template is the default (00029 D). */
+  adminOnly: "OB007",
 } as const;
 
 /** Map a Postgres error code to a translation key in the `onboarding` namespace. Returns null when the code
@@ -257,6 +264,10 @@ export function onboardingErrorKey(code: string | null | undefined): string | nu
       return "errorTooManySteps";
     case ONBOARDING_ERROR_CODES.assigneeNotFound:
       return "errorAssigneeNotFound";
+    case ONBOARDING_ERROR_CODES.notSiblings:
+      return "errorStale";
+    case ONBOARDING_ERROR_CODES.adminOnly:
+      return "errorAdminOnly";
     // The migration has not been applied yet: a missing column (42703 / PGRST204), a missing table or view
     // (PGRST205) or a missing function (42883 / PGRST202). This is a PERMANENT operator fault, not a
     // transient one — telling the user to "try again shortly" would send them into a retry loop over a

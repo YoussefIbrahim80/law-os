@@ -62,8 +62,8 @@ import {
   computeProgress,
   friendlyError,
   localizedStepTitle,
+  MAX_STEPS_PER_ONBOARDING,
   nextSortOrder,
-  ONBOARDING_LIST_CAP,
   progressPct,
   type OnboardingProgressRow,
   type OnboardingRow,
@@ -73,8 +73,13 @@ import {
 import { contentDir, contentLang } from "@/lib/ai/bidi";
 import { formatIsoDay, formatTimestamp, todayIsoDay } from "@/lib/format-date";
 import { useAnnouncer } from "@/lib/ui/announcer";
+import { reportClientError } from "@/lib/ui/report-error";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
+// ONE constant for the row cap, imported from where the LIMIT is actually applied. It used to be mirrored
+// in lib/onboarding.ts, so changing the fetch limit alone would have left the "showing the N most recent"
+// notice quoting a number that was no longer the cap — the same one-rule-two-places shape 00026 fixed in SQL.
 import type { ClientOption } from "@/lib/supabase/queries";
+import { ONBOARDINGS_FETCH_LIMIT } from "@/lib/supabase/queries";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -366,6 +371,7 @@ function OnboardingView({ locale }: { locale: string }) {
         if (seq === loadSeqRef.current) {
           setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
         }
+        reportClientError("onboarding", "load", e as { code?: string; message?: string });
       })
       .finally(() => {
         if (seq === loadSeqRef.current) setLoading(false);
@@ -482,7 +488,7 @@ function OnboardingView({ locale }: { locale: string }) {
   // The KPI cards prefer the server aggregate. Without it (00025 not applied), counting the LOADED rows is
   // only honest when we know we have them all — past the fetch cap we would be reporting a window as a
   // total, so those cards show a dash instead of a number that looks firm-wide and is not.
-  const haveAllRows = onboardings.length < ONBOARDING_LIST_CAP;
+  const haveAllRows = onboardings.length < ONBOARDINGS_FETCH_LIMIT;
   const fallbackStats: Stats | null = useMemo(() => {
     // Nothing is known yet (or the load failed), so there is no honest number to show. Without this the
     // cards assert "In progress 0 / Completed 0" for the whole first paint and beside a load-failure banner.
@@ -609,6 +615,7 @@ function OnboardingView({ locale }: { locale: string }) {
           )
         );
         reportDetailError(parentId, friendlyError(upErr, t));
+        reportClientError("onboarding", "toggle_step", upErr);
         return;
       }
       reportDetailError(null, null);
@@ -683,6 +690,7 @@ function OnboardingView({ locale }: { locale: string }) {
 
     if (rpcErr) {
       setCreateError(friendlyError(rpcErr, t));
+      reportClientError("onboarding", "create", rpcErr);
       return;
     }
     setCreateOpen(false);
@@ -754,6 +762,7 @@ function OnboardingView({ locale }: { locale: string }) {
       setSavingStep(false);
       if (upErr) {
         setStepError(friendlyError(upErr, t));
+        reportClientError("onboarding", "save_step", upErr);
         return;
       }
       updateSteps(selectedId, (prev) =>
@@ -775,6 +784,7 @@ function OnboardingView({ locale }: { locale: string }) {
       setSavingStep(false);
       if (insErr) {
         setStepError(friendlyError(insErr, t));
+        reportClientError("onboarding", "save_step", insErr);
         return;
       }
       // Close FIRST. Between setSavingStep(false) and the follow-up reads React flushes a render, so the
@@ -812,6 +822,7 @@ function OnboardingView({ locale }: { locale: string }) {
       const { error: delErr } = await supabase.from("onboarding_steps").delete().eq("id", step.id);
       if (delErr) {
         reportDetailError(parentId, friendlyError(delErr, t));
+        reportClientError("onboarding", "delete_step", delErr);
         return;
       }
       const nextRows = detailSteps.filter((s) => s.id !== step.id);
@@ -840,8 +851,13 @@ function OnboardingView({ locale }: { locale: string }) {
     ]
   );
 
-  /** Swap this step's sort_order with its neighbour's. Two UPDATEs, both checked: if the second fails the
-   *  order is briefly inconsistent, so the list is re-read from the server rather than trusted locally.
+  /** Swap this step's sort_order with its neighbour's, in ONE statement (00029 C).
+   *
+   *  It used to be two UPDATEs. If the first landed and the second failed, both rows held the same
+   *  sort_order: the display stayed stable (the read has an id tiebreaker) but the user's move was silently
+   *  half-applied, and nothing said so. A single `UPDATE … CASE` inside the RPC cannot half-apply. The
+   *  server list is still re-read on failure, because a failed swap may have been a lost race rather than a
+   *  no-op and local rows are then a guess.
    *
    *  The reorder buttons use aria-disabled rather than the disabled attribute (see the render), so the
    *  control the user just activated keeps focus while the writes are in flight — a real `disabled` mid-write
@@ -862,13 +878,10 @@ function OnboardingView({ locale }: { locale: string }) {
       reordered[target] = { ...a, sort_order: b.sort_order };
       updateSteps(parentId, () => reordered);
 
-      const first = await supabase
-        .from("onboarding_steps")
-        .update({ sort_order: b.sort_order })
-        .eq("id", a.id);
-      const second = first.error
-        ? null
-        : await supabase.from("onboarding_steps").update({ sort_order: a.sort_order }).eq("id", b.id);
+      const { error: swapErr } = await supabase.rpc("swap_onboarding_step_order", {
+        p_a: a.id,
+        p_b: b.id,
+      });
 
       setBusyStepIds((prev) => {
         const n = new Set(prev);
@@ -877,8 +890,9 @@ function OnboardingView({ locale }: { locale: string }) {
         return n;
       });
 
-      if (first.error || second?.error) {
-        reportDetailError(parentId, friendlyError(first.error ?? second?.error, t));
+      if (swapErr) {
+        reportDetailError(parentId, friendlyError(swapErr, t));
+        reportClientError("onboarding", "move_step", swapErr);
         try {
           const rows = await getOnboardingSteps(supabase, parentId);
           updateSteps(parentId, () => rows);
@@ -903,6 +917,7 @@ function OnboardingView({ locale }: { locale: string }) {
         // is on the success path) it would not render at all, so the confirm would just close and nothing
         // would happen.
         setActionError(friendlyError(delErr, t));
+        reportClientError("onboarding", "delete", delErr);
         return;
       }
       setOnboardings((prev) => prev.filter((o) => o.id !== row.id));
@@ -1090,21 +1105,24 @@ function OnboardingView({ locale }: { locale: string }) {
               <p className="text-sm">{t("noOnboardings")}</p>
               <p className="text-xs mt-1">{t("noOnboardingsHint")}</p>
             </div>
-          ) : filtered.length === 0 ? (
-            <div className="text-center py-16 text-muted-foreground">
-              <p className="text-sm">{t("noSearchResults")}</p>
-            </div>
           ) : (
             <div className="space-y-3">
               {/* Never let a capped list read as the whole set: the KPI cards above are firm-wide, so
                   "Completed 250" beside 200 rows needs an explanation, and a search that cannot reach past
-                  the cap would otherwise report "no match" for a checklist that exists. */}
+                  the cap would otherwise report "no match" for a checklist that exists.
+                  Rendered ABOVE the no-results branch, not inside the results one: the case this warning
+                  exists for is precisely a search that found nothing because the match sits past the cap,
+                  and while it lived in the other branch that was the one case it never appeared in. */}
               {!haveAllRows && (
                 <p role="status" className="text-xs text-muted-foreground">
-                  {t("listTruncated", { count: ONBOARDING_LIST_CAP })}
+                  {t("listTruncated", { count: ONBOARDINGS_FETCH_LIMIT })}
                 </p>
               )}
-              {filtered.map((o) => {
+              {filtered.length === 0 ? (
+                <div className="text-center py-16 text-muted-foreground">
+                  <p className="text-sm">{t("noSearchResults")}</p>
+                </div>
+              ) : filtered.map((o) => {
                 const p = progressById.get(o.id);
                 const client = o.client_id ? clientById.get(o.client_id) : null;
                 const clientName = client ? localizedName(client, locale) : t("unknownClient");
@@ -1484,6 +1502,9 @@ function DetailView({
   tCommon: ReturnType<typeof useTranslations>;
 }) {
   const shownClient = clientName || t("unknownClient");
+  // Only meaningful once the steps are loaded — an empty list mid-load must not read as "room for more"
+  // OR as "at the cap"; the button is already disabled while `loading` for its own reason.
+  const atStepCap = steps.length >= MAX_STEPS_PER_ONBOARDING;
   return (
     <div className="space-y-6">
       <button
@@ -1529,8 +1550,16 @@ function DetailView({
         <div className="flex items-center gap-2">
           <StatusBadge status={row.status} label={statusLabel(row.status)} />
           {/* Disabled until the steps are authoritative: nextSortOrder over an empty list returns 1, which
-              would collide with the real first step and wedge the new one at the top permanently. */}
-          <Button variant="outline" size="sm" disabled={loading || !!error} onClick={onAddStep}>
+              would collide with the real first step and wedge the new one at the top permanently.
+              Also disabled AT the cap: 00029 A now enforces the same 100 the create path always did, so
+              offering a button whose write is guaranteed to fail would be a dead control. */}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loading || !!error || atStepCap}
+            title={atStepCap ? t("stepCapReached", { count: MAX_STEPS_PER_ONBOARDING }) : undefined}
+            onClick={onAddStep}
+          >
             <Plus className="w-4 h-4 me-2" aria-hidden="true" />
             {t("addStep")}
           </Button>
@@ -1582,6 +1611,15 @@ function DetailView({
           >
             {t("stepsHeading")}
           </h2>
+
+          {/* Say WHY Add step is disabled. A `title` tooltip alone never reaches a touch or keyboard user,
+              and a control that is simply greyed out with no reason is the kind of dead end this feature's
+              review has repeatedly called out. */}
+          {atStepCap && !loading && !error && (
+            <p role="status" className="text-xs text-muted-foreground mb-3">
+              {t("stepCapReached", { count: MAX_STEPS_PER_ONBOARDING })}
+            </p>
+          )}
 
           {loading ? (
             <p role="status" className="text-sm text-muted-foreground flex items-center gap-2 py-6">

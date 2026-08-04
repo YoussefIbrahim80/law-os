@@ -354,8 +354,14 @@
       "errorRetry": "That clashed with another change. Please try again.",
       "errorSave": "Could not save. Please try again.",
       "errorLoad": "Could not load templates. Please refresh.",
-      "errorMigrationRequired": "This feature needs a database update that has not been applied yet. Please contact your administrator."
-    }
+      "errorMigrationRequired": "This feature needs a database update that has not been applied yet. Please contact your administrator.",
+      "errorAdminOnly": "Only a firm admin can change the default checklist.",
+      "defaultAdminOnly": "Only a firm admin can change which checklist is the default.",
+      "listTruncated": "Showing the {count} most recent templates. Older ones are not in this list."
+    },
+    "stepCapReached": "This checklist has reached the {count}-step limit. Remove a step to add another.",
+    "errorStale": "This checklist changed while you were working on it. Please reload the page.",
+    "errorAdminOnly": "Only a firm admin can change the default checklist."
   },
   "opponents": {
     "title": "Opponents",

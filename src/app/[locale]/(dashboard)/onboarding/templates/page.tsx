@@ -33,6 +33,8 @@ import {
   getOnboardingTemplates,
   getOnboardingTemplateSteps,
   getOnboardingTemplateStepCounts,
+  getIsFirmAdmin,
+  TEMPLATES_FETCH_LIMIT,
   localizedName,
 } from "@/lib/supabase/queries";
 import {
@@ -47,6 +49,7 @@ import {
 } from "@/lib/onboarding";
 import { contentDir, contentLang } from "@/lib/ai/bidi";
 import { useAnnouncer } from "@/lib/ui/announcer";
+import { reportClientError } from "@/lib/ui/report-error";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -101,6 +104,10 @@ function TemplatesView({ locale }: { locale: string }) {
   // (00025 E.1) — it must not make the whole template list vanish behind a bare Retry button.
   const [actionError, setActionError] = useState<string | null>(null);
   const [migrationRequired, setMigrationRequired] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+  // null = not read. Presentation only; 00029 D is what actually refuses a non-admin's write. Hiding the
+  // control on a FAILED read would strip a real admin of a permission they have, so null shows it.
+  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Tagged with the template the rows belong to, and read derived — so a slow response for a
@@ -169,13 +176,20 @@ function TemplatesView({ locale }: { locale: string }) {
       exact = got.exact;
       for (const row of res.rows) seeded.set(row.id, got.counts.get(row.id) ?? 0);
     }
-    return { rows: res.rows, migrationRequired: res.migrationRequired, counts: seeded, exact };
+    return {
+      rows: res.rows,
+      migrationRequired: res.migrationRequired,
+      truncated: res.truncated,
+      counts: seeded,
+      exact,
+    };
   }, [supabase]);
 
   const applyTemplates = useCallback(
     (res: Awaited<ReturnType<typeof fetchTemplates>>) => {
       setTemplates(res.rows);
       setMigrationRequired(res.migrationRequired);
+      setTruncated(res.truncated);
       setStepCounts({ counts: res.counts, exact: res.exact });
       // Cleared on SUCCESS, not only in a prologue: the mount path has no prologue, so without this a
       // failed first load followed by a successful retry would keep its banner.
@@ -190,7 +204,10 @@ function TemplatesView({ locale }: { locale: string }) {
     setError(null);
     return fetchTemplates()
       .then(applyTemplates)
-      .catch((e) => setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad")))
+      .catch((e) => {
+        setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
+        reportClientError("onboarding_templates", "load", e as { code?: string; message?: string });
+      })
       .finally(() => setLoading(false));
   }, [fetchTemplates, applyTemplates, t]);
 
@@ -204,14 +221,24 @@ function TemplatesView({ locale }: { locale: string }) {
       })
       .catch((e) => {
         if (!cancelled) setError(friendlyError(e as { code?: string; message?: string }, t, "errorLoad"));
+        reportClientError("onboarding_templates", "load", e as { code?: string; message?: string });
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+    // Who am I? Read separately and swallowed separately: failing to resolve the role must degrade the
+    // "Set as default" affordance, never the template list.
+    getIsFirmAdmin(supabase)
+      .then((v) => {
+        if (!cancelled) setIsAdmin(v);
+      })
+      .catch(() => {
+        if (!cancelled) setIsAdmin(null);
+      });
     return () => {
       cancelled = true;
     };
-  }, [fetchTemplates, applyTemplates, t]);
+  }, [fetchTemplates, applyTemplates, supabase, t]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -309,6 +336,7 @@ function TemplatesView({ locale }: { locale: string }) {
         .eq("id", tpl.id);
       if (upErr) {
         setActionError(templateError_(upErr, t));
+        reportClientError("onboarding_templates", "set_default", upErr);
         return;
       }
       // The database clears the previous default in a BEFORE trigger, so mirror that locally rather than
@@ -324,6 +352,7 @@ function TemplatesView({ locale }: { locale: string }) {
       const { error: delErr } = await supabase.from("onboarding_templates").delete().eq("id", tpl.id);
       if (delErr) {
         setActionError(templateError_(delErr, t));
+        reportClientError("onboarding_templates", "delete", delErr);
         return;
       }
       setTemplates((prev) => prev.filter((row) => row.id !== tpl.id));
@@ -358,6 +387,7 @@ function TemplatesView({ locale }: { locale: string }) {
     if (insErr || !data) {
       setDuplicating(false);
       setActionError(templateError_(insErr, t));
+        reportClientError("onboarding_templates", "duplicate", insErr);
       return;
     }
     const tpl = data as OnboardingTemplateRow;
@@ -384,6 +414,7 @@ function TemplatesView({ locale }: { locale: string }) {
         setStepCounts((prev) => ({ counts: new Map(prev.counts).set(tpl.id, 0), exact: prev.exact }));
       }
       setActionError(templateError_(stepsErr, t));
+        reportClientError("onboarding_templates", "duplicate", stepsErr);
       return;
     }
 
@@ -676,8 +707,19 @@ function TemplatesView({ locale }: { locale: string }) {
           </div>
 
           <Card>
-            <CardContent className="pt-4">
+            <CardContent className="pt-4 space-y-2">
               <p className="text-sm text-muted-foreground">{t("builtInExplainer")}</p>
+              {/* Say who may change the default BEFORE they look for a control that is not there. */}
+              {isAdmin === false && (
+                <p className="text-xs text-muted-foreground">{t("defaultAdminOnly")}</p>
+              )}
+              {/* This read is capped like every other one in the feature, and says so rather than
+                  presenting a window as the whole set. */}
+              {truncated && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {t("listTruncated", { count: TEMPLATES_FETCH_LIMIT })}
+                </p>
+              )}
             </CardContent>
           </Card>
 
@@ -747,15 +789,23 @@ function TemplatesView({ locale }: { locale: string }) {
                               {t("defaultBadge")}
                             </Badge>
                           ) : (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              aria-label={`${t("setDefault")}: ${name}`}
-                              onClick={() => setDefault(tpl)}
-                            >
-                              <Star className="w-3.5 h-3.5 me-1" aria-hidden="true" />
-                              {t("setDefault")}
-                            </Button>
+                            // Which template is the default is FIRM configuration — it decides what every
+                            // colleague gets — so 00029 D restricts it to an admin. `isAdmin === false` is
+                            // the only value that hides the control: `null` means the role read failed, and
+                            // hiding it then would strip a real admin of a permission they hold. The
+                            // database is the enforcement point either way; this only avoids offering a
+                            // button whose write is known to be refused.
+                            isAdmin !== false && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`${t("setDefault")}: ${name}`}
+                                onClick={() => setDefault(tpl)}
+                              >
+                                <Star className="w-3.5 h-3.5 me-1" aria-hidden="true" />
+                                {t("setDefault")}
+                              </Button>
+                            )
                           )}
                           <Button
                             variant="ghost"

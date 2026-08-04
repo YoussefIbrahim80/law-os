@@ -240,6 +240,29 @@ export interface AssignableProfile extends ProfileOption {
   is_active: boolean | null;
 }
 
+/**
+ * Is the signed-in user an admin of their firm?
+ *
+ * Returns `null` when the answer could not be read — NOT `false`. The difference matters at the call site:
+ * `false` means "we asked and you are not an admin", which justifies removing a control; `null` means the
+ * read failed, and hiding a control on that basis would silently strip a real admin of a permission they
+ * have. Callers show the control on `null` and let the database refuse the write (00029 D), which is where
+ * the rule is actually enforced — this is presentation only.
+ */
+export async function getIsFirmAdmin(supabase: SupabaseClient): Promise<boolean | null> {
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (error || !data) return null;
+  return (data as { role?: string }).role === "admin";
+}
+
 export async function getAssignableProfiles(supabase: SupabaseClient): Promise<AssignableProfile[]> {
   const { data, error } = await supabase
     .from("profiles")
@@ -416,13 +439,19 @@ export async function getOnboardingSteps(
 
 /** The firm's own checklist templates. Returns an empty list (not an error) when 00025 has not been applied
  *  — the built-in checklist is defined in code and still works, so the picker degrades to it alone. */
+/** Bound on the templates read. Without an explicit limit PostgREST applies its own `db-max-rows` (1000 by
+ *  default) and truncates SILENTLY — no error, no flag, nothing on screen. Every other read in this feature
+ *  either fetches everything or says it did not, so this one states its cap and reports whether it hit it. */
+export const TEMPLATES_FETCH_LIMIT = 200;
+
 export async function getOnboardingTemplates(
   supabase: SupabaseClient
-): Promise<{ rows: OnboardingTemplateRow[]; migrationRequired: boolean }> {
+): Promise<{ rows: OnboardingTemplateRow[]; migrationRequired: boolean; truncated: boolean }> {
   const { data, error } = await supabase
     .from("onboarding_templates")
     .select("id, name_en, name_ar, is_default, created_at")
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(TEMPLATES_FETCH_LIMIT);
   if (error) {
     // PGRST205 = table absent from the schema cache (00025 not applied), 42P01 = undefined_table, 42501 =
     // missing GRANT. All three mean "the templates table is not usable here", which is renderable — the
@@ -430,11 +459,12 @@ export async function getOnboardingTemplates(
     // instead would throw from the page's blocking load and blank the whole ONBOARDING list over a
     // permission problem on a secondary table. Anything else is a real failure and surfaces.
     if (error.code === "PGRST205" || error.code === "42P01" || error.code === "42501") {
-      return { rows: [], migrationRequired: true };
+      return { rows: [], migrationRequired: true, truncated: false };
     }
     throw error;
   }
-  return { rows: (data ?? []) as OnboardingTemplateRow[], migrationRequired: false };
+  const rows = (data ?? []) as OnboardingTemplateRow[];
+  return { rows, migrationRequired: false, truncated: rows.length >= TEMPLATES_FETCH_LIMIT };
 }
 
 /** How many template-step rows the counts query will read before it gives up on being exact. Well under

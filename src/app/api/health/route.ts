@@ -74,6 +74,10 @@ async function probe(): Promise<Body> {
     // plus a column-level GRANT — invisible to any column head-count, and exactly the kind of change that
     // can silently not take (00022). profiles_update_locked_down() answers whether it is actually in force.
     profiles_lockdown_00028: false,
+    // 00029 adds a statement-level step-cap trigger, length CHECKs, the atomic reorder RPC and the
+    // admin-only guard on the firm default. All of them are triggers/functions/constraints, so a column
+    // head-count cannot see any of it.
+    onboarding_readiness_00029: false,
   };
   try {
     const service = createServiceClient();
@@ -100,6 +104,7 @@ async function probe(): Promise<Body> {
       onboarding,
       onboardingBehaviour,
       profilesLockdown,
+      onboardingReadiness,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -115,6 +120,7 @@ async function probe(): Promise<Body> {
         // A GRANT probe, not a schema probe: `profiles` has existed since 00001 and 00028 adds no column,
         // so nothing about the table's shape reveals whether the lockdown landed.
         service.rpc("profiles_update_locked_down"),
+        service.rpc("onboarding_readiness_ok"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -126,6 +132,7 @@ async function probe(): Promise<Body> {
     migrations.onboarding_00025 = !onboarding.error;
     migrations.onboarding_behaviour_00025 = !onboardingBehaviour.error && onboardingBehaviour.data === true;
     migrations.profiles_lockdown_00028 = !profilesLockdown.error && profilesLockdown.data === true;
+    migrations.onboarding_readiness_00029 = !onboardingReadiness.error && onboardingReadiness.data === true;
   } catch {
     checks.db = false;
   }

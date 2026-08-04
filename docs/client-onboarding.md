@@ -80,11 +80,19 @@ The tables (`onboarding`, `onboarding_steps`) had existed since `00002` and had 
   read is never rendered as an empty state, a not-yet-loaded number renders a dash, and the 200-row list cap
   is disclosed rather than presented as the whole set.
 
-- **Ops:** `/api/health` gained a column probe (`onboarding_00025`) and a behavioural probe
+- **Ops:** every §5 write goes browser → PostgREST, so nothing in the feature passes through a server route
+  and a failed write used to produce a banner for the user and no signal at all for whoever operates the app.
+  `POST /api/log/client-error` is the missing half: an authenticated, allow-listed sink that puts a
+  browser-side failure into the same JSON-line log and `ERROR_WEBHOOK_URL` as every route. The tenant is
+  resolved server-side from the session (never the body), `feature`/`action` are matched against fixed sets
+  and `code` against a strict pattern so the fields an alert groups on cannot be filled with free text, and
+  the message is truncated — it carries an error's own text, never anything the user typed.
+  `/api/health` gained a column probe (`onboarding_00025`) and a behavioural probe
   (`onboarding_behaviour_00025` → `onboarding_migrations_ok()`) that verifies the triggers are attached, the
   RPCs exist, the unique index is present, the view is `security_invoker`, and the grant lockdown held in
-  both directions. Apply order and the graceful pre-migration fallbacks are in `supabase/RUNBOOK.md`. No new
-  env var, and nothing to add to `scheduled/crons.sql` — both foreign keys cascade, so §5 has no orphan class.
+  both directions, plus `onboarding_readiness_00029` for the readiness triggers and constraints. Apply order
+  and the graceful pre-migration fallbacks are in `supabase/RUNBOOK.md`. No new env var, and nothing to add
+  to `scheduled/crons.sql` — both foreign keys cascade, so §5 has no orphan class.
 
 - **i18n/RTL:** a new `onboarding` namespace in both message files at full parity, including ICU plurals with
   Arabic's dual/few/many forms. Firm-authored content (step titles, template names) is bilingual **by column**
@@ -126,8 +134,29 @@ sweep for this feature.
 view + health probe + indexes) → `00026` (code-review follow-ups: a no-change guard on the derivation
 trigger, one due-offset bound across both create paths, `created_by ON DELETE SET NULL`, and dropping two
 indexes `00025` made redundant) → `00027` (the "Avg. time" KPI could report a negative duration; each row's
-elapsed time is now floored at zero inside the average). Apply order and the graceful pre-migration fallbacks
-are in `supabase/RUNBOOK.md`.
+elapsed time is now floored at zero inside the average) → `00029` (readiness: one step cap across both
+insert paths, length limits in the database, an atomic reorder, and the admin-only firm default). Apply order
+and the graceful pre-migration fallbacks are in `supabase/RUNBOOK.md`.
+
+## Product-readiness decisions
+
+Two gaps the readiness review raised are DECISIONS, recorded here rather than silently left open.
+
+**Authorization inside a firm.** Only one thing in §5 is restricted: which template is the firm DEFAULT,
+because that decides what every colleague gets when they start a checklist — firm configuration, the same
+class as the AI kill switch, and `00029` D enforces it in the database. Everything else — creating, renaming,
+editing and deleting templates, and deleting a checklist — remains open to any member of the firm. That is
+deliberate on two grounds: gating template *deletion* while leaving step deletion open would be theatre (you
+can empty a template one step at a time), and per-checklist deletion is the same class of action as deleting
+a case or a client, which this app already lets any member do. Tightening THAT is an app-wide change to how
+`profiles.role` and `profiles.permissions` are used — worth doing, but not something §5 should decide alone.
+
+**Retention.** Completed onboardings and their steps are kept indefinitely. There is no scheduled prune, and
+that is intentional: an onboarding record is evidence of how an engagement began, which a firm has reason to
+keep for as long as it keeps the client. The erasure path is the client's — deleting a client cascades their
+checklist and every step, which is why the compliance note above can say a right-to-erasure request needs no
+separate sweep. If a firm ever wants time-based pruning it belongs next to §9's `00020`, keyed on
+`completed_at`, and it must not run before someone decides what the retention period actually is.
 
 ## What the live click-through found
 

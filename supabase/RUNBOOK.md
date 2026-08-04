@@ -27,6 +27,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 19. `migrations/00026_onboarding_review_followups.sql`           (§5 code-review follow-ups)
 20. `migrations/00027_onboarding_avg_time_clamp.sql`             (§5 click-through fix: negative avg time)
 21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
+22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -41,7 +42,21 @@ The base of this branch is §9 (email-to-case), so an existing DB should already
 00026_onboarding_review_followups.sql
 00027_onboarding_avg_time_clamp.sql
 00028_profiles_privilege_lockdown.sql
+00029_onboarding_readiness.sql
 ```
+
+`00029` carries the DB half of the §5 product-readiness review. It changes nothing for a user acting
+normally; each item enforces a rule that was stated in one place and not the other: the 100-step cap now
+applies to the incremental "Add step" as well as to create (a statement-level trigger, so it is correct for
+one row and for a template's hundred); title/notes length limits exist in the database and not only as
+`maxLength` attributes; reordering a step is one statement instead of two, so a half-applied swap can no
+longer leave two steps sharing a `sort_order`; and only a firm admin may change which template is the
+DEFAULT, since that decides what every colleague gets.
+
+⚠️ That last item needs the firm to actually HAVE an admin. Accounts created before `register/page.tsx` sent
+`role='admin'` carry `role='lawyer'` — including the demo account. See `seed_demo_lawyers.sql` §3, or run
+`UPDATE public.profiles SET role = 'admin' WHERE email = 'admin@ecase.ae';`. Without it, "Set as default"
+is hidden on the demo account and the trigger refuses the write.
 
 **`00028` is a SECURITY fix and is not §5 work** — apply it promptly. `profiles` had an UPDATE policy with no
 `WITH CHECK` (so Postgres reused the id-only `USING` expression as the new-row check) and still ran on
