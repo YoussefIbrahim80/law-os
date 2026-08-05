@@ -186,6 +186,11 @@ Until it is applied the feature still works: the corpus, the search and the calc
 firm's own rules read as empty behind an amber banner, history is not saved, and Add-to-case fails on the
 missing columns.
 
+`00032_calc_identity_is_insert_only.sql` — **must be applied with `00031`.** It replaces `00031`'s
+`court_rule_calcs_rule_identified` CHECK with a `BEFORE INSERT` trigger. Without it, deleting a firm rule
+that has ever been used in a calculation is refused by the database (`23514`), because the FK's
+`ON DELETE SET NULL` trips a constraint meant only for inserts.
+
 ## Product-readiness decisions
 
 **Decisions, not omissions:**
@@ -258,6 +263,42 @@ Confirmed working:
 same class as §5's fabricated zero. It now renders `—`, and the combined "Total rules" card was replaced by
 "Official rules" (a count that is knowable from code and can never be missing an addend).
 
-⚠️ **Still to verify after `00031` is applied:** firm rule create/edit/delete, calculation history
-persisting across reload, Add-to-case writing a row, the duplicate guard returning "already on this case",
-and the deadline appearing on the case's Deadlines tab.
+### After `00031` was applied
+
+Re-run over the paths that had been degraded. `/api/health` reported `migrationsComplete: true` with both
+`court_rules_00031` and `court_rules_behaviour_00031` green — the behavioural probe confirming the caps, the
+CHECKs, the duplicate index, the rename and the grant lockdown all actually took.
+
+Confirmed: the migration banner is gone; a `javascript:` source URL is refused; firm rule create survives
+reload; the calculation persists (`1 Sep 2026` + 12 working days → **17 Sep 2026**, correctly skipping two
+weekends) and survives reload; Add-to-case wrote the row; and the deadline renders on the case's Deadlines
+tab in **both** locales with its citation and urgency badge.
+
+The duplicate guard was checked at the database, not just the UI: submitting the same rule, event date and
+case twice left **exactly one** `case_deadlines` row, with `source_key = <ruleId>@2026-09-01`. `is_official`
+came back `false` on the firm-created rule, as it must.
+
+**Two defects the click-through found, both fixed:**
+
+1. **No way to remove a deadline from a case.** "Add to case" had no counterpart — the Deadlines tab was
+   read-only, so a deadline attached with the wrong event date could never be taken off a live matter
+   through the product. A create with no delete is a dead end. The tab now has a delete affordance behind a
+   confirm, verified by using it to clean up the test rows.
+
+2. **A firm rule that had ever been used in a calculation could not be deleted** — `23514`, refused by the
+   database. `court_rule_calcs.rule_id` is `ON DELETE SET NULL` by design (the snapshot is what preserves
+   history), but `00031`'s CHECK required `rule_id OR builtin_rule_key`, and a firm rule has no builtin key.
+   So the FK nulling out violated the CHECK and Postgres refused the parent delete.
+
+   This is the §5 canon from the other direction. That lesson was *enumerate every path that can reach the
+   state and enforce where they cross*; the symmetric failure is enforcing at a point that catches a path you
+   did not intend — here, the referential action the schema performs on your behalf. **Ask of any CHECK: is
+   this true of every ROW, or only of every INSERT?** Only the first belongs in a CHECK. Fixed in `00032` by
+   dropping the constraint and enforcing the same rule with a `BEFORE INSERT` trigger.
+
+   Neither was visible to review, the type-checker, or the DB verification scripts — all of which passed
+   first. Both needed someone to click Delete.
+
+**Deliberately not added:** there is no delete for a single calculation-history entry. History is a record of
+what was computed rather than live state, it carries no PII beyond a rule title and two dates, and
+`prune_court_rule_calcs` trims it on a schedule. That is a decision, not an omission.
