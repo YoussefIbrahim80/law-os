@@ -29,12 +29,47 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
 22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
 23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
+24. `migrations/00031_court_rules.sql`                           (§3 court rules + case deadlines)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
 > `00005`.
 
-## Incremental (this branch adds §5 client onboarding)
+## Incremental (this branch adds §3 court rules)
+
+The base of this branch is §5 (client onboarding), so an existing DB should already be at `00030`. Apply one
+file:
+
+```
+00031_court_rules.sql
+```
+
+`00031` wires up the two tables `00002` created and never used. It adds the columns a real rule needs
+(Arabic text, a category, a jurisdiction, and — the important one — the UNIT a period is counted in),
+creates `court_rule_calcs` for the calculation history, and closes the open columns on `case_deadlines`.
+
+**Until it is applied the feature still works.** The verified official corpus is a BUILT-IN defined in
+`src/lib/court-rules-catalogue.ts`, not a seed, so all the rules, the search, the six jurisdictions and the
+whole deadline calculator run with no database at all. What degrades: the firm's own added rules read as
+empty (with an amber "needs a database update" banner rather than a retry loop), calculation history is not
+saved, and "Add to case" fails on the missing `source_feature`/`source_key` columns. Nothing white-screens.
+
+Three things in `00031` are worth knowing before you hand-edit it:
+
+- **It RENAMES `court_rules.period_days` to `period_value`.** Safe here in a way it normally would not be —
+  the table has never held a row and `grep -rn court_rules src/` returned nothing before this branch — and
+  guarded so re-applying is a no-op. The rename exists because a column called `period_days` cannot honestly
+  hold the `48` of "within 48 hours", which is exactly the ambiguity that made the shipped calculator answer
+  42 calendar days for a 30-day appeal window.
+- **A `case_deadlines` row must now name a case and a date** (`case_deadlines_case_required`,
+  `case_deadlines_due_date_required`). A deadline with no case is invisible in this product — every surface
+  that renders one hangs off a case — so a caseless row is a write that reports success and shows the user
+  nothing. This is the same rule §9 enforces in its apply route with a 409; here it lives in the database.
+- **`court_rules.source_url` is CHECK-constrained to `^https?://`.** It is rendered as a clickable link on a
+  page listing firm-authored rows, so an unconstrained value is a stored-XSS vector (`javascript:` in an
+  href executes in the reader's session). The page validates too, but the page is only the affordance.
+
+## Incremental (§5 client onboarding)
 
 The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply one file:
 
@@ -151,6 +186,10 @@ probes:
   attached, the create/stats RPCs exist, the one-default-per-firm unique index is present, the progress view
   is `security_invoker`, and the lockdown held in BOTH directions (the trigger functions are NOT callable by
   `authenticated`, and the two user-facing RPCs ARE).
+- `court_rules_behaviour_00031` — `00031`'s `court_rules_migrations_ok()`: the two statement-level cap
+  triggers are attached, the Add-to-case duplicate index exists, the caseless-deadline and source-URL-scheme
+  CHECKs are present, the `period_days` → `period_value` rename actually ran, and the prune/cap functions are
+  NOT callable by `authenticated`.
 
 So a half-migrated deploy where a trigger, a grant or the view's `security_invoker` is missing now reports
 `migrationsComplete: false`. If it is `false`, those protections/routes are silently off or broken — finish
@@ -186,6 +225,23 @@ in-file in `crons.sql`.
 - **`maxDuration=90`:** the extraction route's `after()` corpus-warm runs inside it. Confirm the deploy tier's
   per-function cap is ≥ 90s (or lower `maxDuration` to match); a lower clamp only shortens the best-effort
   corpus warm, never the user-facing extraction.
+
+## Operability notes (§3)
+
+- **One scheduled job.** `prune_court_rule_calcs(INTERVAL)` (default 18 months) trims the append-only
+  calculation history and is scheduled in `scheduled/crons.sql`. Unlike §8's and §9's retention jobs it is
+  safe to enable by default: it touches no Storage object and holds no correspondence — a row is a rule
+  title, two dates and a period.
+- **No orphan sweep is needed.** `case_deadlines.case_id` is `ON DELETE CASCADE` (unlike §9's tasks, which
+  are `ON DELETE SET NULL` and needed 00024's sweep), and `00031` makes the column NOT NULL besides, so a
+  case deletion cannot strand a deadline in an invisible state.
+- **No AI, no spend.** §3 makes no model call, so none of the token-cap, consent or DPA machinery applies.
+- **The rule corpus is CODE, not data.** Correcting a citation, adding a jurisdiction or updating the public
+  holiday list is a deploy of `src/lib/court-rules-catalogue.ts`, not a migration and not a SQL edit. That is
+  deliberate — a per-tenant seed would have missed every firm created after it ran — but it does mean the
+  holiday table has a coverage window that someone has to extend. The calculator says so on screen when a
+  computation crosses an uncovered year rather than silently skipping no holidays, which is what the mock did
+  for every date after 2026.
 
 ## Operability notes (§5)
 
