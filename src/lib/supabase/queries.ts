@@ -5,6 +5,7 @@
 // every read to the logged-in user's tenant, so callers never filter by tenant_id.
 
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type { CaseDeadlineRow, CourtRuleCalcRow, CourtRuleRow } from "@/lib/court-rules";
 import type {
   OnboardingProgressRow,
   OnboardingRow,
@@ -512,6 +513,100 @@ export async function getOnboardingTemplateSteps(
     throw error;
   }
   return (data ?? []) as OnboardingTemplateStepRow[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// §3 court rules
+// ---------------------------------------------------------------------------------------------
+
+// One unbroken literal, for the reason ONBOARDING_COLS is: supabase-js parses the select list at the TYPE
+// level, and a concatenated string degrades the row type to GenericStringError.
+const COURT_RULE_COLS =
+  "id, title, title_ar, description, description_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_at";
+
+/**
+ * The firm's OWN court rules (`is_official = false` rows it authored).
+ *
+ * The official corpus is a BUILT-IN defined in src/lib/court-rules-catalogue.ts, not a seed, so this read
+ * returning nothing is the normal state for a firm that has added none — it is emptiness, not failure, and
+ * the page still has 51 rules to show.
+ *
+ * TOLERANT READ (the project's hand-applied-migration rule): jurisdiction / category / period_unit are added
+ * by 00031, and `period_days` is renamed to `period_value` there, so before it is applied every column in
+ * this select is missing and the read fails with 42703. Degrading to "no firm rules" keeps the built-in
+ * catalogue, the calculator and the case-attach flow fully working on an un-migrated database, and reports
+ * `migrationRequired` so the page can say why the firm's own rules are absent rather than implying it has
+ * none. Writes stay strict.
+ */
+export async function getFirmCourtRules(
+  supabase: SupabaseClient,
+  limit: number
+): Promise<{ rows: CourtRuleRow[]; migrationRequired: boolean; truncated: boolean }> {
+  const { data, error } = await supabase
+    .from("court_rules")
+    .select(COURT_RULE_COLS)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) {
+    // Missing column (42703 / PGRST204) = 00031 not applied. Missing table/view (PGRST205 / 42P01) and a
+    // missing GRANT (42501) mean the table is not usable here at all — all recoverable, because the feature's
+    // primary content is in code. Anything else is a real failure and must surface.
+    if (
+      error.code === "42703" ||
+      error.code === "PGRST204" ||
+      error.code === "PGRST205" ||
+      error.code === "42P01" ||
+      error.code === "42501"
+    ) {
+      return { rows: [], migrationRequired: true, truncated: false };
+    }
+    throw error;
+  }
+  const rows = (data ?? []) as CourtRuleRow[];
+  return { rows, migrationRequired: false, truncated: rows.length >= limit };
+}
+
+/** This firm's stored deadline calculations, newest first. Bounded explicitly — an unbounded select
+ *  truncates silently at PostgREST's `db-max-rows`. */
+export async function getCourtRuleCalcs(
+  supabase: SupabaseClient,
+  limit: number
+): Promise<{ rows: CourtRuleCalcRow[]; migrationRequired: boolean; truncated: boolean }> {
+  const { data, error } = await supabase
+    .from("court_rule_calcs")
+    .select(
+      "id, rule_id, builtin_rule_key, rule_title, rule_title_ar, jurisdiction, event_date, due_date, period_value, period_unit, holidays_complete, created_at"
+    )
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) {
+    // The whole TABLE is new in 00031, so PGRST205/42P01 is the expected pre-migration state here (not
+    // 42703). History degrades to empty; nothing else in the feature depends on it.
+    if (error.code === "PGRST205" || error.code === "42P01" || error.code === "42501") {
+      return { rows: [], migrationRequired: true, truncated: false };
+    }
+    throw error;
+  }
+  const rows = (data ?? []) as CourtRuleCalcRow[];
+  return { rows, migrationRequired: false, truncated: rows.length >= limit };
+}
+
+/** One case's deadlines, soonest first. Read by the case detail page's Deadlines tab — the surface that
+ *  makes "Add to case" a real action rather than a write into a table nothing renders. */
+export async function getCaseDeadlines(
+  supabase: SupabaseClient,
+  caseId: string,
+  limit: number
+): Promise<{ rows: CaseDeadlineRow[]; truncated: boolean }> {
+  const { data, error } = await supabase
+    .from("case_deadlines")
+    .select("id, case_id, title, description, due_date, deadline_type, source, status, created_at")
+    .eq("case_id", caseId)
+    .order("due_date", { ascending: true })
+    .limit(limit);
+  if (error) throw error;
+  const rows = (data ?? []) as CaseDeadlineRow[];
+  return { rows, truncated: rows.length >= limit };
 }
 
 export interface LawyerMatch {
