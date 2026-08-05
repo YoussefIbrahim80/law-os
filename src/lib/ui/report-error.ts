@@ -30,7 +30,8 @@ export function reportClientError(
     | "attach_deadline"
     | "create_rule"
     | "save_rule"
-    | "delete_rule",
+    | "delete_rule"
+    | "delete_deadline",
   err: { code?: string | null; message?: string | null } | null | undefined
 ): void {
   try {

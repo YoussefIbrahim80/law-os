@@ -44,6 +44,7 @@ const ACTIONS = new Set([
   "create_rule",
   "save_rule",
   "delete_rule",
+  "delete_deadline",
 ]);
 const CODE_RE = /^[A-Za-z0-9_]{1,16}$/;
 const MAX_MESSAGE = 200;

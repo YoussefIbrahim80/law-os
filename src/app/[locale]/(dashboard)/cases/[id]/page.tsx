@@ -4,7 +4,10 @@ import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel } from "lucide-react";
+import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel, Trash2 } from "lucide-react";
+import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
+import { useAnnouncer } from "@/lib/ui/announcer";
+import { reportClientError } from "@/lib/ui/report-error";
 import { createClient } from "@/lib/supabase/client";
 import {
   getLookups,
@@ -109,6 +112,9 @@ export default function CaseDetailPage() {
   const [editing, setEditing] = useState(false);
   const [editForm, setEditForm] = useState<CaseDetail | null>(null);
   const [saving, setSaving] = useState(false);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const [deadlineError, setDeadlineError] = useState<string | null>(null);
+  const { message: announcement, announce } = useAnnouncer();
 
   // Split into fetch (reads, writes no state) and apply (writes state, reads nothing) so the mount effect's
   // body performs no state update at all. React 19's react-hooks/set-state-in-effect flags ANY call in an
@@ -240,6 +246,36 @@ export default function CaseDetailPage() {
     }
   }, [fetchCase, applyCase, applyLoadError]);
 
+  /**
+   * Remove a deadline from this case.
+   *
+   * Exists because the click-through found that "Add to case" had no counterpart: a deadline attached with
+   * the wrong event date could never be taken off a live matter through the product. A create with no
+   * delete is a dead end, and the row is a date a lawyer works to.
+   */
+  const requestDeadlineDelete = useCallback(
+    (d: CaseDeadlineRow) => {
+      setConfirm({
+        title: tCourtRules("deleteDeadlineTitle"),
+        body: tCourtRules("deleteDeadlineBody"),
+        confirmLabel: tCommon("delete"),
+        onConfirm: async () => {
+          setConfirm(null);
+          setDeadlineError(null);
+          const { error: delErr } = await supabase.from("case_deadlines").delete().eq("id", d.id);
+          if (delErr) {
+            setDeadlineError(tCourtRules("errorDeleteDeadline"));
+            reportClientError("court_rules", "delete_deadline", delErr);
+            return;
+          }
+          setDeadlines((prev) => prev.filter((r) => r.id !== d.id));
+          announce(tCourtRules("announceDeadlineDeleted"));
+        },
+      });
+    },
+    [supabase, tCourtRules, tCommon, announce]
+  );
+
   const openEdit = () => {
     if (caseData) {
       setEditForm({ ...caseData });
@@ -325,6 +361,8 @@ export default function CaseDetailPage() {
 
   return (
     <div className="space-y-6">
+      {/* Persistent live region — outside every conditional branch so it cannot unmount mid-announcement. */}
+      <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           <Button variant="ghost" asChild>
@@ -442,6 +480,9 @@ export default function CaseDetailPage() {
               <p className="text-gray-500 text-center py-8 text-sm">{t("noDeadlines")}</p>
             ) : (
               <div className="space-y-2">
+                {deadlineError && (
+                  <p className="text-sm text-red-600 dark:text-red-400" role="alert">{deadlineError}</p>
+                )}
                 {deadlines.map((d) => {
                   const remaining = daysUntil(d.due_date);
                   const urgency = urgencyOf(remaining);
@@ -456,6 +497,15 @@ export default function CaseDetailPage() {
                         <Badge variant="outline" className={`text-xs ${urgencyClasses(urgency)}`}>
                           {tCourtRules(`urgency.${urgency}`, { days: Math.abs(remaining) })}
                         </Badge>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 text-red-700 dark:text-red-300"
+                          onClick={() => requestDeadlineDelete(d)}
+                          aria-label={`${tCommon("delete")}: ${d.title}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </Button>
                       </span>
                     </div>
                   );
@@ -584,6 +634,17 @@ export default function CaseDetailPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {confirm && (
+        <ConfirmDialog
+          title={confirm.title}
+          body={confirm.body}
+          confirmLabel={confirm.confirmLabel}
+          cancelLabel={tCommon("cancel")}
+          onConfirm={confirm.onConfirm}
+          onCancel={() => setConfirm(null)}
+        />
+      )}
     </div>
   );
 }
