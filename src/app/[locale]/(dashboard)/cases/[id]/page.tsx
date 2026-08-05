@@ -4,14 +4,23 @@ import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
   getLookups,
   getClients,
+  getCaseDeadlines,
   localizedName,
   type LookupOption,
 } from "@/lib/supabase/queries";
+import {
+  CASE_DEADLINES_FETCH_LIMIT,
+  daysUntil,
+  urgencyClasses,
+  urgencyOf,
+  type CaseDeadlineRow,
+} from "@/lib/court-rules";
+import { formatIsoDay } from "@/lib/format-date";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -71,6 +80,9 @@ const statusOptions = ["open", "in_progress", "pending_hearing", "pending_judgme
 export default function CaseDetailPage() {
   const t = useTranslations("cases");
   const tCommon = useTranslations("common");
+  // The urgency wording is defined once, in the courtRules namespace, so this tab and the court-rules page
+  // cannot describe the same number of days differently.
+  const tCourtRules = useTranslations("courtRules");
   const tStatus = useTranslations("cases.statuses");
   const statusLabel = (s: string) => (tStatus.has(s) ? tStatus(s) : s.replace(/_/g, " "));
   const params = useParams();
@@ -83,6 +95,11 @@ export default function CaseDetailPage() {
   const [docs, setDocs] = useState<Doc[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [deadlines, setDeadlines] = useState<CaseDeadlineRow[]>([]);
+  /** Separate from `error`: a deadlines read that fails must not blank a case that loaded fine, and an
+   *  empty list must not stand in for a failed one — "no deadlines" and "we could not tell you" are
+   *  different claims about a matter with a filing window running. */
+  const [deadlinesFailed, setDeadlinesFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -93,10 +110,11 @@ export default function CaseDetailPage() {
   const [editForm, setEditForm] = useState<CaseDetail | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
+  // Split into fetch (reads, writes no state) and apply (writes state, reads nothing) so the mount effect's
+  // body performs no state update at all. React 19's react-hooks/set-state-in-effect flags ANY call in an
+  // effect body to a function that writes state, and the rule is not flow-sensitive — this is the §5 pattern
+  // and the only thing that actually satisfies it. The imperative `load` below composes the same two halves.
+  const fetchCase = useCallback(async () => {
       const { data: c, error: cErr } = await supabase
         .from("cases")
         .select(
@@ -106,7 +124,7 @@ export default function CaseDetailPage() {
         .single();
       if (cErr) throw cErr;
 
-      const [{ data: parties }, { data: team }, { data: hearingData }, { data: docData }, { data: taskData }, { data: invData }, clientList] =
+      const [{ data: parties }, { data: team }, { data: hearingData }, { data: docData }, { data: taskData }, { data: invData }, clientList, deadlineResult] =
         await Promise.all([
           supabase.from("case_parties").select("party_type, party_id").eq("case_id", id),
           supabase.from("case_teams").select("role, profiles:user_id(full_name_en,full_name_ar)").eq("case_id", id),
@@ -115,6 +133,12 @@ export default function CaseDetailPage() {
           supabase.from("tasks").select("id, subject, status, due_date").eq("case_id", id).order("due_date", { ascending: true }),
           supabase.from("invoices").select("id, invoice_number, amount, status").eq("case_id", id).order("created_at", { ascending: false }),
           getClients(supabase),
+          // Caught here rather than allowed to reject: getCaseDeadlines throws on error, and this
+          // Promise.all sits inside the page's blanket try/catch, so an unwrapped rejection would blank an
+          // otherwise healthy case page over one secondary tab. The tab reports its own failure instead.
+          getCaseDeadlines(supabase, id, CASE_DEADLINES_FETCH_LIMIT)
+            .then((r) => ({ ok: true as const, rows: r.rows }))
+            .catch(() => ({ ok: false as const, rows: [] as CaseDeadlineRow[] })),
         ]);
 
       const clientById = new Map(clientList.map((cl) => [cl.id, cl]));
@@ -154,26 +178,67 @@ export default function CaseDetailPage() {
         }),
       };
 
-      setCaseData(detail);
-      setClients(clientList);
-      setHearings(hearingData ?? []);
-      setDocs(docData ?? []);
-      setTasks(taskData ?? []);
-      setInvoices(invData ?? []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load case");
-    } finally {
-      setLoading(false);
-    }
+      return {
+        detail,
+        clientList,
+        hearings: hearingData ?? [],
+        docs: docData ?? [],
+        tasks: taskData ?? [],
+        invoices: invData ?? [],
+        deadlines: deadlineResult.rows,
+        deadlinesFailed: !deadlineResult.ok,
+      };
   }, [supabase, id, locale]);
 
+  const applyCase = useCallback((d: Awaited<ReturnType<typeof fetchCase>>) => {
+    setCaseData(d.detail);
+    setClients(d.clientList);
+    setHearings(d.hearings);
+    setDocs(d.docs);
+    setTasks(d.tasks);
+    setInvoices(d.invoices);
+    setDeadlines(d.deadlines);
+    setDeadlinesFailed(d.deadlinesFailed);
+    // Cleared on SUCCESS rather than in a prologue: the mount path has no prologue, so without this a failed
+    // first load would keep its message over a case that has since loaded fine.
+    setError(null);
+    setLoading(false);
+  }, []);
+
+  const applyLoadError = useCallback((e: unknown) => {
+    setError(e instanceof Error ? e.message : "Failed to load case");
+    setLoading(false);
+  }, []);
+
   useEffect(() => {
-    load();
+    let cancelled = false;
+    fetchCase()
+      .then((d) => {
+        if (!cancelled) applyCase(d);
+      })
+      .catch((e) => {
+        if (!cancelled) applyLoadError(e);
+      });
     getLookups(supabase).then(({ caseTypes, courts }) => {
+      if (cancelled) return;
       setCaseTypes(caseTypes);
       setCourts(courts);
     }).catch(() => {});
-  }, [load, supabase]);
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchCase, applyCase, applyLoadError, supabase]);
+
+  /** Imperative reload — the post-save refresh. Keeps its spinner prologue because it is not called from an
+   *  effect body. */
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      applyCase(await fetchCase());
+    } catch (e) {
+      applyLoadError(e);
+    }
+  }, [fetchCase, applyCase, applyLoadError]);
 
   const openEdit = () => {
     if (caseData) {
@@ -292,6 +357,7 @@ export default function CaseDetailPage() {
           <TabsTrigger value="overview">{t("overview")}</TabsTrigger>
           <TabsTrigger value="hearings"><Calendar className="w-4 h-4 me-1" />{t("hearings")}</TabsTrigger>
           <TabsTrigger value="documents"><FileText className="w-4 h-4 me-1" />{t("documents")}</TabsTrigger>
+          <TabsTrigger value="deadlines"><Gavel className="w-4 h-4 me-1" />{t("deadlines")}</TabsTrigger>
           <TabsTrigger value="tasks"><Clock className="w-4 h-4 me-1" />{t("tasks")}</TabsTrigger>
           <TabsTrigger value="financials"><DollarSign className="w-4 h-4 me-1" />{t("financials")}</TabsTrigger>
         </TabsList>
@@ -356,6 +422,44 @@ export default function CaseDetailPage() {
                     <Badge variant="outline" className="text-xs uppercase">{d.file_type}</Badge>
                   </div>
                 ))}
+              </div>
+            )}
+          </CardContent></Card>
+        </TabsContent>
+
+        {/* Procedural deadlines attached from /court-rules. This tab is what makes that button real: a
+            case_deadlines row that no screen renders is a write that reports success and shows the lawyer
+            nothing — the reason §9 refused to create a task without a linked case. */}
+        <TabsContent value="deadlines" className="mt-6">
+          <Card><CardContent className="p-6">
+            {deadlinesFailed ? (
+              /* A failed read must never render as "none" — presenting a missing filing window as an empty
+                 one is the most expensive wrong output this page can produce. */
+              <p className="text-red-600 dark:text-red-400 text-center py-8 text-sm" role="alert">
+                {tCommon("loadError")}
+              </p>
+            ) : deadlines.length === 0 ? (
+              <p className="text-gray-500 text-center py-8 text-sm">{t("noDeadlines")}</p>
+            ) : (
+              <div className="space-y-2">
+                {deadlines.map((d) => {
+                  const remaining = daysUntil(d.due_date);
+                  const urgency = urgencyOf(remaining);
+                  return (
+                    <div key={d.id} className="flex items-start justify-between gap-3 border-b pb-2 text-sm">
+                      <div className="min-w-0">
+                        <p className="font-medium text-foreground">{d.title}</p>
+                        {d.source && <p className="text-xs text-gray-500">{d.source}</p>}
+                      </div>
+                      <span className="flex items-center gap-2 shrink-0">
+                        <span className="text-gray-500">{formatIsoDay(d.due_date, locale)}</span>
+                        <Badge variant="outline" className={`text-xs ${urgencyClasses(urgency)}`}>
+                          {tCourtRules(`urgency.${urgency}`, { days: Math.abs(remaining) })}
+                        </Badge>
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </CardContent></Card>
