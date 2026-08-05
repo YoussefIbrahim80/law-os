@@ -30,6 +30,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
 23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
 24. `migrations/00031_court_rules.sql`                           (§3 court rules + case deadlines)
+25. `migrations/00032_calc_identity_is_insert_only.sql`          (§3 fix: could not delete a used rule)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -42,7 +43,16 @@ file:
 
 ```
 00031_court_rules.sql
+00032_calc_identity_is_insert_only.sql
 ```
+
+**`00032` fixes a defect in `00031` and must be applied with it.** `00031` gave `court_rule_calcs` a CHECK
+requiring every history row to name its rule (`rule_id IS NOT NULL OR builtin_rule_key <> ''`). That is right
+for an INSERT and wrong as a CHECK, because a CHECK is re-evaluated on every UPDATE — including the one
+Postgres performs itself when `rule_id`'s `ON DELETE SET NULL` fires. So deleting a firm rule that had ever
+been used in a calculation was **refused** with `23514`, and the rule could never be removed. `00032` drops
+the CHECK and enforces the same rule with a `BEFORE INSERT` trigger, which the FK cannot trip. Found by
+clicking the app's own delete button.
 
 `00031` wires up the two tables `00002` created and never used. It adds the columns a real rule needs
 (Arabic text, a category, a jurisdiction, and — the important one — the UNIT a period is counted in),

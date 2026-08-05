@@ -659,6 +659,9 @@ export const CASE_DEADLINES_FETCH_LIMIT = 200;
 export const COURT_RULE_ERROR_CODES = {
   tooManyRules: "CR001",
   tooManyCalcs: "CR002",
+  /** A calculation was inserted without naming the rule it came from (00032). Not reachable from the UI —
+   *  the page always sends one of the two id columns — so this is a direct-API guard. */
+  calcRuleMissing: "CR003",
 } as const;
 
 /** Map a Postgres/PostgREST error code to a key in the `courtRules` namespace. Returns null when there is no
@@ -669,6 +672,8 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
       return "errorTooManyRules";
     case COURT_RULE_ERROR_CODES.tooManyCalcs:
       return "errorTooManyCalcs";
+    case COURT_RULE_ERROR_CODES.calcRuleMissing:
+      return "errorInvalid";
     // A CHECK constraint refused the row. The page validates the same rules first, so reaching this means
     // either a race or a direct API call — "check what you entered" is the honest advice either way.
     case "23514":
