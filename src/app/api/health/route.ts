@@ -78,6 +78,13 @@ async function probe(): Promise<Body> {
     // admin-only guard on the firm default. All of them are triggers/functions/constraints, so a column
     // head-count cannot see any of it.
     onboarding_readiness_00029: false,
+    // §3 court rules: a COLUMN probe for the schema half (00031 adds court_rules.period_unit, and renames
+    // period_days, so its presence also proves the rename ran), plus an RPC probe for everything a column
+    // head-count cannot see — the two statement-level caps, the CHECK that stops a caseless (invisible)
+    // deadline, the source_url scheme constraint, the duplicate guard on Add-to-case, and the grant
+    // lockdown in both directions.
+    court_rules_00031: false,
+    court_rules_behaviour_00031: false,
   };
   try {
     const service = createServiceClient();
@@ -105,6 +112,8 @@ async function probe(): Promise<Body> {
       onboardingBehaviour,
       profilesLockdown,
       onboardingReadiness,
+      courtRules,
+      courtRulesBehaviour,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -121,6 +130,10 @@ async function probe(): Promise<Body> {
         // so nothing about the table's shape reveals whether the lockdown landed.
         service.rpc("profiles_update_locked_down"),
         service.rpc("onboarding_readiness_ok"),
+        // A COLUMN probe, not a table probe: `court_rules` has existed since 00002 (unused and empty), so
+        // its presence proves nothing — period_unit is a column only 00031 adds.
+        service.from("court_rules").select("period_unit", { head: true, count: "exact" }).limit(1),
+        service.rpc("court_rules_migrations_ok"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -133,6 +146,8 @@ async function probe(): Promise<Body> {
     migrations.onboarding_behaviour_00025 = !onboardingBehaviour.error && onboardingBehaviour.data === true;
     migrations.profiles_lockdown_00028 = !profilesLockdown.error && profilesLockdown.data === true;
     migrations.onboarding_readiness_00029 = !onboardingReadiness.error && onboardingReadiness.data === true;
+    migrations.court_rules_00031 = !courtRules.error;
+    migrations.court_rules_behaviour_00031 = !courtRulesBehaviour.error && courtRulesBehaviour.data === true;
   } catch {
     checks.db = false;
   }

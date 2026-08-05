@@ -25,7 +25,9 @@ import { log, newRequestId } from "@/lib/log";
 export const runtime = "nodejs";
 
 /** Only these may appear as `feature`/`action` — the fields a dashboard groups by. */
-const FEATURES = new Set(["onboarding", "onboarding_templates"]);
+// ⚠️ These two sets are the server half of the union in src/lib/ui/report-error.ts. A value present in only
+// one place is rejected with 400 and the failure it was reporting is lost silently, so widen BOTH together.
+const FEATURES = new Set(["onboarding", "onboarding_templates", "court_rules"]);
 const ACTIONS = new Set([
   "load",
   "create",
@@ -36,6 +38,12 @@ const ACTIONS = new Set([
   "delete",
   "set_default",
   "duplicate",
+  // §3 court rules
+  "calculate",
+  "attach_deadline",
+  "create_rule",
+  "save_rule",
+  "delete_rule",
 ]);
 const CODE_RE = /^[A-Za-z0-9_]{1,16}$/;
 const MAX_MESSAGE = 200;

@@ -14,7 +14,7 @@
  * names are the firm's data and do not belong in an operations log.
  */
 export function reportClientError(
-  feature: "onboarding" | "onboarding_templates",
+  feature: "onboarding" | "onboarding_templates" | "court_rules",
   action:
     | "load"
     | "create"
@@ -24,7 +24,13 @@ export function reportClientError(
     | "move_step"
     | "delete"
     | "set_default"
-    | "duplicate",
+    | "duplicate"
+    // §3 court rules
+    | "calculate"
+    | "attach_deadline"
+    | "create_rule"
+    | "save_rule"
+    | "delete_rule",
   err: { code?: string | null; message?: string | null } | null | undefined
 ): void {
   try {
