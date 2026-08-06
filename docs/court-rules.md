@@ -156,6 +156,27 @@ the catalogue rests on the statutory text read directly.
 **The Arabic rule text in the catalogue was written for this codebase**, not lifted from an official Arabic
 gazette, and needs a native review before the feature is demoed to a firm.
 
+### ⚠️ Open item: the text vintage
+
+Most onshore entries cite Federal Decree-Law No. 42 of 2022, and those articles were read from the **2023
+edition**. That law has since been amended by **Federal Decree-Law No. 22 of 2025, in force 1 January 2026**,
+and nobody has read the amending text — the official portals were unreachable throughout
+(`uaelegislation.gov.ae` 403s behind Cloudflare, `elaws.moj.gov.ae` refuses connections).
+
+Three independent law-firm commentaries agree 22/2025 amended Arts. 32, 164, 175 and 176, none of which this
+corpus cites, so the expected impact is nil. But "no commentary mentions it" is weaker evidence than reading
+the amending text, and the articles at stake are the load-bearing ones — **5, 8, 9, 10, 12, 46, 48, 101, 102,
+153, 161, 172, 178, 209, 233** — with Art. 12 the most important of all, since every date this product
+computes derives from it.
+
+This is the same failure the corpus was rebuilt to fix, one generation later. The mock cited Law 11/1992,
+repealed by 42/2022. If 42/2022 has itself moved and we are reading the prior edition, a rule ships a stale
+number **while carrying a "read against the instrument's own text" badge** — confidently wrong, which is
+worse than visibly uncertain, and the reason the verification field exists at all.
+
+**To close it:** read Decree-Law 22/2025's list of amended articles (LexisMiddleEast, the Official Gazette,
+or a UAE-qualified lawyer) and confirm none of the fifteen above appears. One lookup, not a research task.
+
 ## Data flow / privacy
 
 No AI call, no external processing, no PII leaves the browser. The rule corpus is static application code;

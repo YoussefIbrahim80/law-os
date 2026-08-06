@@ -33,6 +33,28 @@
  *
  * ⚠️ This corpus is a drafting aid, not legal advice, and the Arabic text was written for this codebase
  *    rather than taken from an official Arabic gazette. Both facts are surfaced in the UI.
+ *
+ * ⚠️ TEXT VINTAGE — THE ONE OPEN ITEM, AND THE FIRST THING TO CHECK WHEN REVISITING THIS FILE.
+ *    Most onshore entries cite Federal Decree-Law No. 42 of 2022, and the articles below were read from the
+ *    2023 edition of that law. It has since been amended by Federal Decree-Law No. 22 of 2025, in force
+ *    1 January 2026 — which nobody has read, because the official portals were unreachable
+ *    (uaelegislation.gov.ae 403s behind Cloudflare; elaws.moj.gov.ae refuses connections).
+ *
+ *    Three independent law-firm commentaries agree 22/2025 amended Arts. 32, 164, 175 and 176, none of which
+ *    this corpus cites, so the expected impact is nil. But "no commentary mentions it" is weaker evidence
+ *    than reading the amending text, and the articles at stake are the load-bearing ones:
+ *
+ *      5, 8, 9, 10, 12, 46, 48, 101, 102, 153, 161, 172, 178, 209, 233
+ *
+ *    Art. 12 matters most of all — every date this product computes derives from it.
+ *
+ *    This is the same failure the corpus was rebuilt to fix, one generation later: the mock cited Law
+ *    11/1992, repealed by 42/2022. If 42/2022 has itself moved and we are reading the prior edition, a rule
+ *    ships a stale number while carrying a "read against the instrument's own text" badge — confidently
+ *    wrong, which is worse than visibly uncertain.
+ *
+ *    TO CLOSE: read Decree-Law 22/2025's list of amended articles (LexisMiddleEast, the Official Gazette, or
+ *    a UAE-qualified lawyer) and confirm none of the fifteen above appears. One lookup, not a research task.
  */
 
 export type Jurisdiction = "dubai" | "abudhabi" | "difc" | "adgm" | "sharjah" | "federal";
