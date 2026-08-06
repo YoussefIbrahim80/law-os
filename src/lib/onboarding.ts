@@ -21,6 +21,9 @@
  * clients.name_en / name_ar), not by message file. A checklist created on /en must still read correctly to
  * an Arabic user: step text cannot be re-translated after the fact.
  */
+import { friendlyDbError, type Translator } from "./db-error";
+export type { Translator } from "./db-error";
+
 
 // ---------------------------------------------------------------------------------------------
 // The built-in checklist
@@ -294,31 +297,17 @@ export function onboardingErrorKey(code: string | null | undefined): string | nu
   }
 }
 
-/** The minimum of next-intl's translator that {@link friendlyError} needs. Typed structurally so this module
- *  stays free of a React/next-intl import and can be used from either page. */
-export type Translator = {
-  (key: string, values?: Record<string, string | number | Date>): string;
-  has: (key: string) => boolean;
-};
-
 /**
  * Turn a Postgres/PostgREST error into copy a lawyer can act on.
  *
- * The CODE is the contract; the English message that travels with it is a LAST resort, not the primary
- * channel — it cannot be localized, so on /ar it puts raw database text ("column … does not exist",
- * "deadlock detected") inside an RTL panel, and it changes with any database tweak.
- *
- * `t.has` guards the lookup because the caller's namespace may not define every key `onboardingErrorKey`
- * can name (`onboarding.templates` deliberately carries only a few). A missing key would otherwise render
- * next-intl's fallback — the raw key path — which is worse than the English message it replaced.
+ * The onboarding-specific codes are mapped by `onboardingErrorKey`; the codes whose meaning is the same
+ * everywhere come from `sharedDbErrorKey`. They used to be copied into both this file and court-rules.ts,
+ * and the copy in court-rules.ts was missing 42501 — a gap that is invisible from the file that has it.
  */
 export function friendlyError(
   err: { code?: string | null; message?: string } | null | undefined,
   t: Translator,
   fallbackKey: "errorSave" | "errorLoad" | "errorLoadSteps" = "errorSave"
 ): string {
-  const key = err ? onboardingErrorKey(err.code) : null;
-  if (key && t.has(key)) return t(key);
-  if (t.has(fallbackKey)) return t(fallbackKey);
-  return err?.message ?? "";
+  return friendlyDbError(err, t, onboardingErrorKey, fallbackKey);
 }

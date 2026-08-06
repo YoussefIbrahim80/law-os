@@ -371,3 +371,64 @@ came back `false` on the firm-created rule, as it must.
 **Deliberately not added:** there is no delete for a single calculation-history entry. History is a record of
 what was computed rather than live state, it carries no PII beyond a rule title and two dates, and
 `prune_court_rule_calcs` trims it on a schedule. That is a decision, not an omission.
+
+---
+
+## Code review
+
+A multi-agent review of the branch produced **39 distinct findings** after deduplication (4 high, 11 medium,
+14 low, 10 cleanup). All of Bucket A and most of Bucket B are fixed on this branch; the two deliberate
+deferrals are recorded at the bottom of this section.
+
+The review's own summary named the pattern behind three of the four high findings, and it is the thing worth
+remembering from this feature:
+
+> **A rule's identity survives an edit of its content.**
+
+`rule.key` is the row UUID for a firm rule and a stable catalogue literal for a built-in one, so nothing
+about the key changes when a period, a jurisdiction or the rule's text is corrected. Three separate surfaces
+were built on the assumption that it would:
+
+- the calculator readout kept a date computed from the OLD period, under a badge showing the new one;
+- the deadline `source_key` collided on re-attach, so the corrected date never reached the case — and the
+  duplicate branch **announced success** while it happened;
+- the history snapshot recorded the title as of the moment it ran, which is correct, but the page treated
+  that as though it were still the rule.
+
+Any fix that only patched the calculator would have left the stored deadline wrong. The rule to carry
+forward is the §5 canon in a new costume: **one identity, derived from the content that makes the answer.**
+
+### The four highest
+
+1. **`court-rules.ts` — an hours-based period rounded UP.** `Math.ceil(value / 24)` returns a date LATER
+   than the true limit for any value that is not a whole multiple of 24: a 6-hour limit on the 5th was shown
+   as due the 6th, when it expired on the 5th for any event before 18:00. The comment above it claimed the
+   rounding "never shows a later date than the true limit", which is the opposite of what it did. Now rounds
+   **down** — showing a date before the real limit costs an early filing, showing one after costs the
+   filing. The only test used 48 hours, a multiple of 24, which is exactly where the two directions agree.
+2. **Re-applying `00031` resurrected the bug `00032` exists to kill.** Its `IF NOT EXISTS` guard tests for
+   ABSENCE, and 00032 makes the constraint absent — so a re-run put it straight back, while the same file's
+   `CREATE OR REPLACE court_rules_migrations_ok()` simultaneously replaced the probe that would have
+   reported it. `/api/health` stayed green while firm-rule deletion was broken. The constraint block is gone
+   from 00031, and the probe now has exactly one owner: `00033`, the last file in the chain.
+3. **An Arabic-only rule corrupted its English column.** `title: titleEn || titleAr` stored the Arabic text
+   in both columns; the read-back mapped `titleEn: r.title`, so Edit pre-filled the English box with Arabic
+   and correcting only the Arabic left the superseded text in `title` — which is what `/en` renders and what
+   history snapshots. `title` now holds English or nothing, and the fallback happens at render time.
+4. **The calculator kept a stale result under a new period badge.** `onSaved` now discards the result when
+   the edited rule is the selected one, rather than recomputing it: the lawyer asked for a date from the old
+   rule, and silently swapping in a different one under the same readout is the same failure again.
+
+### Deliberately not fixed
+
+- **`case_deadlines` has no `title_ar`.** The stored deadline title is a single-language snapshot, so a
+  deadline attached from `/ar` shows Arabic on `/en` and vice versa (the *direction* is now correct either
+  way — see `BidiText` — but the language is the adder's). Fixing it properly means a column-adding
+  migration, and an un-applied column-adding migration breaks the tab outright rather than degrading it.
+  The sibling `court_rule_calcs` carries both `rule_title` and `rule_title_ar`, so the pattern is there when
+  it is worth a migration.
+- **A calculation-history entry still cannot be deleted from the page.** Unchanged from the original
+  decision recorded above: history is a record of what was computed rather than live state, it carries no
+  PII beyond a rule title and two dates, and `prune_court_rule_calcs` trims it on a schedule. The one thing
+  that argues the other way is that each row renders an urgency badge, which makes a log line read a little
+  like a live obligation.

@@ -521,15 +521,24 @@ export async function getOnboardingTemplateSteps(
 
 // One unbroken literal, for the reason ONBOARDING_COLS is: supabase-js parses the select list at the TYPE
 // level, and a concatenated string degrades the row type to GenericStringError.
-const COURT_RULE_COLS =
-  "id, title, title_ar, description, description_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_at";
+/** Exported (like ONBOARDING_COLS) because the rule editor selects the SAME columns back after a write and
+ *  splices the row straight into state with no refetch. Keeping a second copy of this list in the page meant
+ *  a column added to `CourtRuleRow` with only this file updated would render the just-saved card with an
+ *  undefined field until a full reload — and the supabase client is untyped here, so nothing would catch it. */
+export const COURT_RULE_COLS =
+  "id, title, title_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_at";
 
 /**
- * The firm's OWN court rules (`is_official = false` rows it authored).
+ * The firm's OWN court rules — `is_official = false` rows it authored.
+ *
+ * The filter is not decorative. `is_official` DEFAULTs TRUE, and 00031 F names a direct PostgREST insert as
+ * this app's threat model, so a row created out of band (an import, a future official-corpus seed) would
+ * otherwise render with the "Firm rule" badge, no verification caveat, and working Edit and Delete buttons.
+ * The docstring claimed this filter for a query that did not have it.
  *
  * The official corpus is a BUILT-IN defined in src/lib/court-rules-catalogue.ts, not a seed, so this read
  * returning nothing is the normal state for a firm that has added none — it is emptiness, not failure, and
- * the page still has 51 rules to show.
+ * the page still has the 46 built-in rules to show.
  *
  * TOLERANT READ (the project's hand-applied-migration rule): jurisdiction / category / period_unit are added
  * by 00031, and `period_days` is renamed to `period_value` there, so before it is applied every column in
@@ -545,8 +554,13 @@ export async function getFirmCourtRules(
   const { data, error } = await supabase
     .from("court_rules")
     .select(COURT_RULE_COLS)
+    .eq("is_official", false)
     .order("created_at", { ascending: false })
-    .limit(limit);
+    // Read ONE past the limit. `rows.length >= limit` cannot tell a full page from a truncated one, and here
+    // it was strictly wrong: FIRM_RULES_FETCH_LIMIT equalled MAX_FIRM_RULES, so the only way to trip it was
+    // to sit exactly at the cap — where nothing is hidden — while a genuine 501st row the flag exists to
+    // report is refused by the cap trigger and can never occur. The banner could only ever be a false alarm.
+    .limit(limit + 1);
   if (error) {
     // Missing column (42703 / PGRST204) = 00031 not applied. Missing table/view (PGRST205 / 42P01) and a
     // missing GRANT (42501) mean the table is not usable here at all — all recoverable, because the feature's
@@ -562,8 +576,12 @@ export async function getFirmCourtRules(
     }
     throw error;
   }
-  const rows = (data ?? []) as CourtRuleRow[];
-  return { rows, migrationRequired: false, truncated: rows.length >= limit };
+  const fetched = (data ?? []) as CourtRuleRow[];
+  return {
+    rows: fetched.slice(0, limit),
+    migrationRequired: false,
+    truncated: fetched.length > limit,
+  };
 }
 
 /** This firm's stored deadline calculations, newest first. Bounded explicitly — an unbounded select
@@ -578,7 +596,8 @@ export async function getCourtRuleCalcs(
       "id, rule_id, builtin_rule_key, rule_title, rule_title_ar, jurisdiction, event_date, due_date, period_value, period_unit, holidays_complete, created_at"
     )
     .order("created_at", { ascending: false })
-    .limit(limit);
+    // One past the limit, so a full page and a truncated one are distinguishable. See getFirmCourtRules.
+    .limit(limit + 1);
   if (error) {
     // The whole TABLE is new in 00031, so PGRST205/42P01 is the expected pre-migration state here (not
     // 42703). History degrades to empty; nothing else in the feature depends on it.
@@ -587,8 +606,12 @@ export async function getCourtRuleCalcs(
     }
     throw error;
   }
-  const rows = (data ?? []) as CourtRuleCalcRow[];
-  return { rows, migrationRequired: false, truncated: rows.length >= limit };
+  const fetched = (data ?? []) as CourtRuleCalcRow[];
+  return {
+    rows: fetched.slice(0, limit),
+    migrationRequired: false,
+    truncated: fetched.length > limit,
+  };
 }
 
 /** One case's deadlines, soonest first. Read by the case detail page's Deadlines tab — the surface that
@@ -603,10 +626,13 @@ export async function getCaseDeadlines(
     .select("id, case_id, title, description, due_date, deadline_type, source, status, created_at")
     .eq("case_id", caseId)
     .order("due_date", { ascending: true })
-    .limit(limit);
+    // One past the limit. Ordered by due date ascending, so the rows a truncation drops are the FURTHEST-OUT
+    // filing windows — the ones a lawyer scrolling to the bottom would most reasonably read as "nothing after
+    // this". See getFirmCourtRules.
+    .limit(limit + 1);
   if (error) throw error;
-  const rows = (data ?? []) as CaseDeadlineRow[];
-  return { rows, truncated: rows.length >= limit };
+  const fetched = (data ?? []) as CaseDeadlineRow[];
+  return { rows: fetched.slice(0, limit), truncated: fetched.length > limit };
 }
 
 export interface LawyerMatch {

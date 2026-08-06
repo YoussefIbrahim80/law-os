@@ -21,31 +21,17 @@
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { log, newRequestId } from "@/lib/log";
+import { ERROR_ACTIONS, ERROR_FEATURES } from "@/lib/ui/report-error";
 
 export const runtime = "nodejs";
 
-/** Only these may appear as `feature`/`action` — the fields a dashboard groups by. */
-// ⚠️ These two sets are the server half of the union in src/lib/ui/report-error.ts. A value present in only
-// one place is rejected with 400 and the failure it was reporting is lost silently, so widen BOTH together.
-const FEATURES = new Set(["onboarding", "onboarding_templates", "court_rules"]);
-const ACTIONS = new Set([
-  "load",
-  "create",
-  "toggle_step",
-  "save_step",
-  "delete_step",
-  "move_step",
-  "delete",
-  "set_default",
-  "duplicate",
-  // §3 court rules
-  "calculate",
-  "attach_deadline",
-  "create_rule",
-  "save_rule",
-  "delete_rule",
-  "delete_deadline",
-]);
+/** Only these may appear as `feature`/`action` — the fields a dashboard groups by.
+ *
+ *  Built from the SAME arrays the client's union is derived from, so the two halves cannot drift. They used
+ *  to be a second hand-maintained copy: widening the union alone compiled fine and then 400'd at runtime,
+ *  losing the report silently — see the note in report-error.ts. */
+const FEATURES: ReadonlySet<string> = new Set(ERROR_FEATURES);
+const ACTIONS: ReadonlySet<string> = new Set(ERROR_ACTIONS);
 const CODE_RE = /^[A-Za-z0-9_]{1,16}$/;
 const MAX_MESSAGE = 200;
 
