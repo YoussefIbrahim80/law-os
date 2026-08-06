@@ -213,16 +213,21 @@ CREATE TABLE IF NOT EXISTS public.court_rule_calcs (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- ⚠️ A `court_rule_calcs_rule_identified` CHECK used to be added here, requiring every history row to name
+-- its rule. It was REMOVED rather than left with a guard, because a guard would not have been enough.
+--
+-- The invariant was true of every INSERT but NOT of every ROW: `rule_id` is `ON DELETE SET NULL` by design
+-- (the snapshot is what preserves history), so deleting a firm rule that had ever been used in a calculation
+-- nulled the column, drove both sides of the CHECK false, and Postgres refused the PARENT delete with 23514.
+-- The rule became undeletable. 00032 drops it and re-states the invariant as a BEFORE INSERT trigger, which
+-- an FK-driven UPDATE cannot trip.
+--
+-- Leaving the block here under its `IF NOT EXISTS` guard was itself the bug: the guard tests for ABSENCE, and
+-- 00032 makes it absent — so re-running this file on an already-fixed database (which the RUNBOOK calls safe,
+-- and which this project has done before with 00007) put the constraint straight back. Enforcement of this
+-- invariant now lives in exactly one file: 00032.
 DO $$
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-     WHERE conname = 'court_rule_calcs_rule_identified' AND conrelid = 'public.court_rule_calcs'::regclass
-  ) THEN
-    ALTER TABLE public.court_rule_calcs
-      ADD CONSTRAINT court_rule_calcs_rule_identified
-      CHECK (rule_id IS NOT NULL OR btrim(coalesce(builtin_rule_key, '')) <> '') NOT VALID;
-  END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
      WHERE conname = 'court_rule_calcs_unit_check' AND conrelid = 'public.court_rule_calcs'::regclass
@@ -263,7 +268,13 @@ DROP TRIGGER IF EXISTS set_tenant_id ON public.court_rule_calcs;
 CREATE TRIGGER set_tenant_id BEFORE INSERT ON public.court_rule_calcs
   FOR EACH ROW EXECUTE FUNCTION public.set_tenant_id();
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.court_rule_calcs TO authenticated;
+-- SELECT and INSERT only. This table is the record of what the product TOLD the lawyer — which is why it
+-- snapshots `rule_title` instead of joining, and why `holidays_complete` is stored rather than recomputed.
+-- Handing `authenticated` UPDATE and DELETE let any tenant member PATCH a history row through PostgREST to
+-- rewrite a due date or flip `holidays_complete` to true, which makes the record worth less than not keeping
+-- one. The house form for an audit table is SELECT + a controlled writer (00016). 00033 revokes the two
+-- verbs on databases where this file already ran.
+GRANT SELECT, INSERT ON public.court_rule_calcs TO authenticated;
 
 -- ============================================================
 -- D. Provenance + the duplicate guard on case_deadlines.
@@ -393,39 +404,19 @@ REVOKE ALL ON FUNCTION public.prune_court_rule_calcs(INTERVAL) FROM PUBLIC, anon
 GRANT EXECUTE ON FUNCTION public.prune_court_rule_calcs(INTERVAL) TO service_role;
 
 -- ============================================================
--- H. Health probe.
+-- H. Health probe — DEFINED IN THE LAST FILE OF THE CHAIN, NOT HERE.
 --
---    The same reason 00025 G.3 and 00029 E exist: the constraints, the trigger and the unique index this
---    migration adds are invisible to a column head-count, and /api/health reporting green while the duplicate
---    guard is absent is worse than not probing at all.
+--    `public.court_rules_migrations_ok()` used to be defined in this file with CREATE OR REPLACE, and again
+--    in 00032 with the same signature. That is one function with two owners, and the later owner loses:
+--    re-running 00031 on a database already at 00032 silently replaced the probe with the older body, which
+--    does not assert 00032's objects. The probe built to catch a regression was erased BY the regression's
+--    own cause, and /api/health went on reporting green.
 --
---    Asserts BOTH directions of the lockdown, per 00025 G.3 — the internal functions are NOT callable by
---    `authenticated`, so a too-narrow REVOKE is caught as well as a missing one.
+--    A probe must be defined exactly once, by the migration that knows the most — the last one. It now lives
+--    in 00033, asserting the objects from all three files. Applying 00031 alone therefore leaves
+--    `court_rules_behaviour_00031` false, which is correct: the chain is not complete.
+--
+--    What the probe asserts and why is unchanged, including both directions of the lockdown per 00025 G.3 —
+--    the internal functions must NOT be callable by `authenticated`, so a too-narrow REVOKE is caught as
+--    well as a missing one.
 -- ============================================================
-CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-BEGIN
-  RETURN to_regprocedure('public.enforce_court_rule_cap()') IS NOT NULL
-     AND to_regprocedure('public.enforce_court_rule_calc_cap()') IS NOT NULL
-     AND to_regprocedure('public.prune_court_rule_calcs(interval)') IS NOT NULL
-     -- Statement-level triggers, both attached.
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rules_cap' AND NOT tgisinternal)
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)
-     -- The duplicate guard on Add-to-Case.
-     AND EXISTS (SELECT 1 FROM pg_indexes
-                  WHERE schemaname = 'public' AND indexname = 'case_deadlines_source_unique')
-     -- The constraints that make a deadline reachable and a link safe.
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_deadlines_case_required')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_source_url_scheme')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_period_paired')
-     -- The rename in B.1 actually happened (a database still on 00002 has period_days).
-     AND EXISTS (SELECT 1 FROM information_schema.columns
-                  WHERE table_schema = 'public' AND table_name = 'court_rules'
-                    AND column_name = 'period_unit')
-     -- The lockdown held: the internal trigger functions must NOT be reachable from a user session.
-     AND has_function_privilege('authenticated', 'public.enforce_court_rule_cap()', 'EXECUTE') = FALSE
-     AND has_function_privilege('authenticated', 'public.prune_court_rule_calcs(interval)', 'EXECUTE') = FALSE;
-END;
-$$;
-REVOKE ALL ON FUNCTION public.court_rules_migrations_ok() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.court_rules_migrations_ok() TO service_role;

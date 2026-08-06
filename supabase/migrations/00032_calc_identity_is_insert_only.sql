@@ -53,31 +53,14 @@ CREATE TRIGGER court_rule_calcs_identify
   BEFORE INSERT ON public.court_rule_calcs
   FOR EACH ROW EXECUTE FUNCTION public.court_rule_calc_identifies_rule();
 
--- Extend the readiness probe: assert the trigger is attached AND the CHECK is genuinely gone, so a database
--- still carrying 00031's version does not report green while firm-rule deletion is broken on it.
-CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-BEGIN
-  RETURN to_regprocedure('public.enforce_court_rule_cap()') IS NOT NULL
-     AND to_regprocedure('public.enforce_court_rule_calc_cap()') IS NOT NULL
-     AND to_regprocedure('public.prune_court_rule_calcs(interval)') IS NOT NULL
-     AND to_regprocedure('public.court_rule_calc_identifies_rule()') IS NOT NULL
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rules_cap' AND NOT tgisinternal)
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_identify' AND NOT tgisinternal)
-     -- 00032: the CHECK that blocked deleting a used firm rule must be GONE.
-     AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rule_calcs_rule_identified')
-     AND EXISTS (SELECT 1 FROM pg_indexes
-                  WHERE schemaname = 'public' AND indexname = 'case_deadlines_source_unique')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_deadlines_case_required')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_source_url_scheme')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_period_paired')
-     AND EXISTS (SELECT 1 FROM information_schema.columns
-                  WHERE table_schema = 'public' AND table_name = 'court_rules'
-                    AND column_name = 'period_unit')
-     AND has_function_privilege('authenticated', 'public.enforce_court_rule_cap()', 'EXECUTE') = FALSE
-     AND has_function_privilege('authenticated', 'public.prune_court_rule_calcs(interval)', 'EXECUTE') = FALSE;
-END;
-$$;
-REVOKE ALL ON FUNCTION public.court_rules_migrations_ok() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.court_rules_migrations_ok() TO service_role;
+-- The readiness probe is NOT defined here.
+--
+-- It used to be — this file carried a `CREATE OR REPLACE public.court_rules_migrations_ok()` and so did
+-- 00031, with the same signature. Two files owning one function means whichever runs LAST wins, and the
+-- RUNBOOK invites re-running a single file. Re-applying 00031 on a database already at 00032 therefore
+-- replaced this probe with 00031's older body, which asserts nothing about the objects above — so the
+-- resurrected CHECK broke firm-rule deletion while /api/health reported `court_rules_behaviour_00031: true`.
+--
+-- One function, one owner: the LAST file in the chain, which is the only one that knows every object that
+-- should exist. That is 00033, and it asserts this file's trigger and the absence of the dropped CHECK
+-- alongside 00031's and its own.

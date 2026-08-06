@@ -3,6 +3,14 @@
 All SQL is applied by hand in the Supabase **SQL Editor** (there is no migration runner yet). Files are
 idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Apply in the order below.
 
+> ⚠️ **"Re-applying is safe" means re-applying the CHAIN, not one file out of it.** Re-running a single
+> earlier file can undo a later one: an `IF NOT EXISTS` guard tests for absence, and a later migration that
+> deliberately DROPPED something makes that guard pass. This bit for real — re-running `00031` alone put back
+> the CHECK `00032` exists to drop, and its `CREATE OR REPLACE` of the shared health probe simultaneously
+> replaced the check that would have reported it. Both are fixed (`00031` no longer creates that constraint,
+> and the probe now has one owner, `00033`), but the general rule stands: if you need to re-apply, re-apply
+> from that file forward to the end of the chain.
+
 ## Fresh database (from empty)
 
 1. `migrations/00001_initial_schema.sql`  — base schema + RLS
@@ -31,6 +39,7 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
 24. `migrations/00031_court_rules.sql`                           (§3 court rules + case deadlines)
 25. `migrations/00032_calc_identity_is_insert_only.sql`          (§3 fix: could not delete a used rule)
+26. `migrations/00033_court_rules_review_fixes.sql`              (§3 code review: grants, caps, index, probe)
 
 > **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
 > not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
@@ -38,13 +47,25 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 
 ## Incremental (this branch adds §3 court rules)
 
-The base of this branch is §5 (client onboarding), so an existing DB should already be at `00030`. Apply one
-file:
+The base of this branch is §5 (client onboarding), so an existing DB should already be at `00030`. Apply
+these three files, in order:
 
 ```
 00031_court_rules.sql
 00032_calc_identity_is_insert_only.sql
+00033_court_rules_review_fixes.sql
 ```
+
+**All three, in order.** `00031` alone leaves a defect `00032` fixes, and leaves
+`court_rules_migrations_ok()` undefined — `00033` owns it — so `/api/health` will report
+`court_rules_behaviour_00031: false` until the chain is complete. That is accurate rather than alarming.
+
+**`00033` is the database half of the §3 code review.** It revokes `UPDATE`/`DELETE` on the append-only
+`court_rule_calcs` from `authenticated` (any tenant member could otherwise PATCH a stored due date), turns the
+5000-row history cap into a ring buffer (it previously wedged: once hit, every calculation failed to save
+forever, and the only relief was a service_role prune that deletes by AGE), adds the missing per-case cap on
+`case_deadlines`, replaces an index built for a predicate the feature never sends, and takes sole ownership of
+the health probe.
 
 **`00032` fixes a defect in `00031` and must be applied with it.** `00031` gave `court_rule_calcs` a CHECK
 requiring every history row to name its rule (`rule_id IS NOT NULL OR builtin_rule_key <> ''`). That is right
@@ -81,7 +102,8 @@ Three things in `00031` are worth knowing before you hand-edit it:
 
 ## Incremental (§5 client onboarding)
 
-The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply one file:
+The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply these
+files, in order:
 
 ```
 00025_client_onboarding.sql
