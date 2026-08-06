@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel, Trash2, CheckCircle2 } from "lucide-react";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import { useAnnouncer } from "@/lib/ui/announcer";
 import { reportClientError } from "@/lib/ui/report-error";
@@ -38,6 +38,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { BidiText } from "@/components/shared/bidi-text";
 import {
   Select,
   SelectContent,
@@ -103,6 +104,12 @@ export default function CaseDetailPage() {
    *  empty list must not stand in for a failed one — "no deadlines" and "we could not tell you" are
    *  different claims about a matter with a filing window running. */
   const [deadlinesFailed, setDeadlinesFailed] = useState(false);
+  /** The read hit its row cap, so this list is not all of them. `getCaseDeadlines` computes this flag for a
+   *  stated reason — an unbounded read truncates SILENTLY at PostgREST's db-max-rows — and the call site was
+   *  discarding it, which reproduced the exact failure the bound exists to avoid. Ordered by due date
+   *  ascending, so the rows dropped are the FURTHEST-OUT filing windows: precisely the ones a lawyer
+   *  scrolling to the bottom would read as "nothing after this". */
+  const [deadlinesTruncated, setDeadlinesTruncated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -143,8 +150,17 @@ export default function CaseDetailPage() {
           // Promise.all sits inside the page's blanket try/catch, so an unwrapped rejection would blank an
           // otherwise healthy case page over one secondary tab. The tab reports its own failure instead.
           getCaseDeadlines(supabase, id, CASE_DEADLINES_FETCH_LIMIT)
-            .then((r) => ({ ok: true as const, rows: r.rows }))
-            .catch(() => ({ ok: false as const, rows: [] as CaseDeadlineRow[] })),
+            .then((r) => ({ ok: true as const, rows: r.rows, truncated: r.truncated }))
+            // BIND the error. The catch took no parameter at all, so the PostgREST code and message were
+            // gone at this point — no beacon could be sent, and a permanent fault (a revoked grant, an RLS
+            // change, a schema-cache miss after 00031) was indistinguishable from a transient one. Every
+            // user of an affected firm would see the red line on every case while /api/log/client-error
+            // recorded ZERO events. /api/health does not cover it either: it reads with the service client,
+            // which bypasses both the `authenticated` grants and RLS.
+            .catch((err) => {
+              reportClientError("court_rules", "load", err as { code?: string; message?: string });
+              return { ok: false as const, rows: [] as CaseDeadlineRow[], truncated: false };
+            }),
         ]);
 
       const clientById = new Map(clientList.map((cl) => [cl.id, cl]));
@@ -193,6 +209,7 @@ export default function CaseDetailPage() {
         invoices: invData ?? [],
         deadlines: deadlineResult.rows,
         deadlinesFailed: !deadlineResult.ok,
+        deadlinesTruncated: deadlineResult.truncated,
       };
   }, [supabase, id, locale]);
 
@@ -205,6 +222,7 @@ export default function CaseDetailPage() {
     setInvoices(d.invoices);
     setDeadlines(d.deadlines);
     setDeadlinesFailed(d.deadlinesFailed);
+    setDeadlinesTruncated(d.deadlinesTruncated);
     // Cleared on SUCCESS rather than in a prologue: the mount path has no prologue, so without this a failed
     // first load would keep its message over a case that has since loaded fine.
     setError(null);
@@ -274,6 +292,41 @@ export default function CaseDetailPage() {
       });
     },
     [supabase, tCourtRules, tCommon, announce]
+  );
+
+  /**
+   * Mark a deadline done, or put it back to pending.
+   *
+   * `case_deadlines.status` is CHECK-constrained to pending/done/cancelled, but the product only ever wrote
+   * the literal 'pending' and there was no `.update(` on the table anywhere — so a deadline the lawyer had
+   * actually MET went on counting down and then sat red and overdue on the matter permanently. The only
+   * available action was Delete, which destroys the record that the obligation existed and was satisfied:
+   * the opposite of what a completed filing should leave behind.
+   *
+   * Reversible on purpose. Marking something done by mistake must not be a one-way door when the only other
+   * way back is deletion.
+   */
+  const toggleDeadlineDone = useCallback(
+    async (d: CaseDeadlineRow) => {
+      const next = d.status === "done" ? "pending" : "done";
+      setDeadlineError(null);
+      const { error: upErr } = await supabase
+        .from("case_deadlines")
+        .update({ status: next })
+        .eq("id", d.id);
+      if (upErr) {
+        setDeadlineError(tCourtRules("errorSave"));
+        reportClientError("court_rules", "update_deadline", upErr);
+        return;
+      }
+      setDeadlines((prev) => prev.map((r) => (r.id === d.id ? { ...r, status: next } : r)));
+      announce(
+        next === "done"
+          ? tCourtRules("announceDeadlineDone")
+          : tCourtRules("announceDeadlineReopened")
+      );
+    },
+    [supabase, tCourtRules, announce]
   );
 
   const openEdit = () => {
@@ -472,10 +525,21 @@ export default function CaseDetailPage() {
           <Card><CardContent className="p-6">
             {deadlinesFailed ? (
               /* A failed read must never render as "none" — presenting a missing filing window as an empty
-                 one is the most expensive wrong output this page can produce. */
-              <p className="text-red-600 dark:text-red-400 text-center py-8 text-sm" role="alert">
-                {tCommon("loadError")}
-              </p>
+                 one is the most expensive wrong output this page can produce.
+
+                 The copy is deadline-specific and offers a retry. It used to render the generic
+                 `common.loadError`, whose text is "Failed to load form data" (AR: "تعذر تحميل بيانات
+                 النموذج") — a string written for /cases/new's dropdown fetch. A tab listing filing windows
+                 telling the lawyer that a FORM failed is a message about the wrong thing entirely, on the
+                 one surface where being unclear costs the most. */
+              <div className="text-center py-8 space-y-3">
+                <p className="text-red-600 dark:text-red-400 text-sm" role="alert">
+                  {tCourtRules("errorDeadlinesUnavailable")}
+                </p>
+                <Button variant="outline" size="sm" onClick={() => void load()}>
+                  {tCommon("retry")}
+                </Button>
+              </div>
             ) : deadlines.length === 0 ? (
               <p className="text-gray-500 text-center py-8 text-sm">{t("noDeadlines")}</p>
             ) : (
@@ -483,20 +547,62 @@ export default function CaseDetailPage() {
                 {deadlineError && (
                   <p className="text-sm text-red-600 dark:text-red-400" role="alert">{deadlineError}</p>
                 )}
+                {deadlinesTruncated && (
+                  /* The notice the sibling lists on /court-rules already carry. Without it a matter past the
+                     cap renders a complete-LOOKING list that is missing its furthest-out obligations. */
+                  <p className="text-xs text-amber-800 dark:text-amber-300">
+                    {tCourtRules("caseDeadlinesTruncated", { limit: CASE_DEADLINES_FETCH_LIMIT })}
+                  </p>
+                )}
                 {deadlines.map((d) => {
                   const remaining = daysUntil(d.due_date);
+                  // A met obligation is not an urgent one. The badge was derived from the date ALONE and
+                  // ignored `status` entirely, so a filing made inside the window still went red and stayed
+                  // there. Status wins where it is set; urgency describes what is still outstanding.
+                  const done = d.status === "done";
                   const urgency = urgencyOf(remaining);
                   return (
                     <div key={d.id} className="flex items-start justify-between gap-3 border-b pb-2 text-sm">
                       <div className="min-w-0">
-                        <p className="font-medium text-foreground">{d.title}</p>
-                        {d.source && <p className="text-xs text-gray-500">{d.source}</p>}
+                        {/* BIDI, both strings. The stored title is in whichever language the person who
+                            attached it was working in, and the citation is always Latin-script English — so
+                            on /ar the citation is guaranteed to be the wrong way round, and on /en any
+                            Arabic-attached deadline is. Rendering them bare let the page's own direction win
+                            over the text's, which puts trailing punctuation and bracketed article numbers at
+                            the wrong end and keeps a screen reader on the page-locale voice (WCAG 3.1.2).
+                            /court-rules routes these same two strings through BidiText. */}
+                        <BidiText className="font-medium text-foreground" text={d.title} />
+                        {d.source && <BidiText className="text-xs text-gray-500" text={d.source} />}
+                        {d.description && (
+                          <BidiText className="text-xs text-amber-800 dark:text-amber-300" text={d.description} />
+                        )}
                       </div>
                       <span className="flex items-center gap-2 shrink-0">
                         <span className="text-gray-500">{formatIsoDay(d.due_date, locale)}</span>
-                        <Badge variant="outline" className={`text-xs ${urgencyClasses(urgency)}`}>
-                          {tCourtRules(`urgency.${urgency}`, { days: Math.abs(remaining) })}
+                        <Badge
+                          variant="outline"
+                          className={`text-xs ${
+                            done
+                              ? "text-green-900 bg-green-50 border-green-300 dark:text-green-200 dark:bg-green-950/50 dark:border-green-900"
+                              : urgencyClasses(urgency)
+                          }`}
+                        >
+                          {done
+                            ? tCourtRules("deadlineDone")
+                            : remaining === null
+                              ? tCourtRules("urgency.unknown")
+                              : tCourtRules(`urgency.${urgency}`, { days: Math.abs(remaining) })}
                         </Badge>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7"
+                          onClick={() => void toggleDeadlineDone(d)}
+                          aria-label={`${done ? tCourtRules("markPending") : tCourtRules("markDone")}: ${d.title}`}
+                          title={done ? tCourtRules("markPending") : tCourtRules("markDone")}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </Button>
                         <Button
                           variant="ghost"
                           size="sm"

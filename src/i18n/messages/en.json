@@ -1057,7 +1057,8 @@
       "today": "Due today",
       "soon": "{days, plural, one {1 day} other {# days}} remaining",
       "near": "{days, plural, one {1 day} other {# days}} remaining",
-      "later": "{days, plural, one {1 day} other {# days}} remaining"
+      "later": "{days, plural, one {1 day} other {# days}} remaining",
+      "unknown": "Date unreadable"
     },
     "caveat_hours_from_event_time": "This limit runs in hours from the moment of the event, so the exact deadline depends on the time it occurred. The date shown is rounded up to whole days.",
     "caveat_holidays_unknown": "No published public-holiday list for part of this period, so holidays in that stretch were not skipped.",
@@ -1129,6 +1130,18 @@
     "errorInvalid": "Something in that rule is not valid. Check what you entered.",
     "errorDuplicate": "That deadline is already on this case.",
     "errorRetry": "That did not go through. Try again.",
-    "errorMigrationRequired": "Part of this feature needs a database update that has not been applied. Contact your administrator."
+    "errorMigrationRequired": "Part of this feature needs a database update that has not been applied. Contact your administrator.",
+    "errorNotPermitted": "You do not have permission to do that. This will not resolve on its own, so contact your administrator.",
+    "errorTooManyDeadlines": "This case has reached the maximum number of attached deadlines.",
+    "errorHistoryUnavailable": "Your calculation history could not be loaded. Calculations still work and will be saved.",
+    "errorDeadlinesUnavailable": "The deadlines for this case could not be loaded. This does not mean there are none.",
+    "caseDeadlinesTruncated": "Showing the {limit} soonest deadlines. Later ones are not in this list.",
+    "caseSearchTruncated": "Showing the first {limit} matches. Narrow your search to see others.",
+    "announceDeadlineUpdated": "That deadline was already on this case with a different date. Updated to {date}.",
+    "deadlineDone": "Done",
+    "markDone": "Mark done",
+    "markPending": "Mark not done",
+    "announceDeadlineDone": "Deadline marked done.",
+    "announceDeadlineReopened": "Deadline marked not done."
   }
 }

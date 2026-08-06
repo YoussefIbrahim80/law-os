@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
+  COURT_RULE_COLS,
   getCourtRuleCalcs,
   getFirmCourtRules,
   searchCases,
@@ -42,6 +43,7 @@ import {
   friendlyRuleError,
   isSafeSourceUrl,
   localizedRuleTitle,
+  normalizeSourceUrl,
   urgencyClasses,
   urgencyOf,
   type CourtRuleCalcRow,
@@ -52,10 +54,10 @@ import {
   type PeriodUnit,
   type RuleCategory,
 } from "@/lib/court-rules";
-import { contentDir, contentLang } from "@/lib/ai/bidi";
 import { formatIsoDay, todayIsoDay } from "@/lib/format-date";
 import { useAnnouncer } from "@/lib/ui/announcer";
 import { reportClientError } from "@/lib/ui/report-error";
+import { BidiText } from "@/components/shared/bidi-text";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -117,7 +119,20 @@ export default function CourtRulesPage() {
   const [calcs, setCalcs] = useState<CourtRuleCalcRow[]>([]);
   const [calcsLoaded, setCalcsLoaded] = useState(false);
   const [calcsTruncated, setCalcsTruncated] = useState(false);
-  const [migrationRequired, setMigrationRequired] = useState(false);
+  /** Whether the history read FAILED, as distinct from returning nothing. `calcsLoaded` says the read
+   *  finished; this says how. Without it a failed read is indistinguishable from an empty history. */
+  const [calcsFailed, setCalcsFailed] = useState(false);
+  /**
+   * Two reads, two flags. These were ONE piece of state ORed together, which meant a problem with the
+   * history table alone — a missing grant on it, or PGRST205 while the schema cache catches up, both of
+   * which `getCourtRuleCalcs` tolerates on purpose — blanked the "Your firm's rules" card to "—" while the
+   * firm's rules were rendering perfectly well underneath it. Worse, `atRuleCap` is derived from that count,
+   * so it silently disengaged and "Add rule" stayed enabled at the cap.
+   *
+   * Both reads already return their own flag; the page just threw the distinction away.
+   */
+  const [rulesMigrationRequired, setRulesMigrationRequired] = useState(false);
+  const [calcsMigrationRequired, setCalcsMigrationRequired] = useState(false);
   const [loading, setLoading] = useState(true);
   /** Non-blocking — see (1) in the header comment. */
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -135,7 +150,17 @@ export default function CourtRulesPage() {
    *  (the §5 "tag an async result with its identity" rule, applied to a synchronous one for the same
    *  reason: the readout must not outlive the inputs that produced it). */
   const [result, setResult] = useState<{ key: string; eventDate: string; value: DeadlineResult } | null>(null);
-  const [saveFailed, setSaveFailed] = useState(false);
+  /**
+   * The message shown when the RESULT was computed but its history row could not be written — null when
+   * there is nothing to say.
+   *
+   * This was a boolean rendering one fixed string, and it was the only write on the page that skipped
+   * `friendlyRuleError`. Every distinct cause therefore collapsed into "This result was calculated but could
+   * not be saved to your history." — wording that reads as a transient glitch. A firm at the history cap got
+   * that, forever, while the copy that would have explained it sat in both locales with no reachable call
+   * site. Holding the mapped message instead makes every arm of `courtRuleErrorKey` reachable from here.
+   */
+  const [saveFailed, setSaveFailed] = useState<string | null>(null);
   const [calculating, setCalculating] = useState(false);
 
   // ---- dialogs ------------------------------------------------------------------------------
@@ -167,7 +192,9 @@ export default function CourtRulesPage() {
     setCalcs(d.history.rows);
     setCalcsTruncated(d.history.truncated);
     setCalcsLoaded(true);
-    setMigrationRequired(d.rules.migrationRequired || d.history.migrationRequired);
+    setCalcsFailed(false);
+    setRulesMigrationRequired(d.rules.migrationRequired);
+    setCalcsMigrationRequired(d.history.migrationRequired);
     // Cleared on SUCCESS, not in a prologue: the mount path has no prologue, so without this a failed first
     // load would keep its banner over rows that have since loaded fine.
     setLoadError(null);
@@ -179,6 +206,17 @@ export default function CourtRulesPage() {
       const err = e as { code?: string; message?: string };
       setLoadError(friendlyRuleError(err, t, "errorLoad"));
       setLoading(false);
+      // The history card has to be told the read is OVER, not just that it failed. `setCalcsLoaded(true)`
+      // lived only in the success applier, so any rejection outside the tolerated PostgREST code list — a
+      // dropped connection, a 5xx, an expired JWT, a statement timeout — left the card rendering "Loading…"
+      // inside a role="status" live region, permanently. A screen-reader user was told the panel was still
+      // loading forever, and a sighted user was never told the history read had failed at all, because the
+      // only banner on screen is worded about firm rules.
+      //
+      // It also hid later successes: a calculation made afterwards IS prepended to `calcs`, but only a
+      // successful applyAll ever flipped the flag, so the new row stayed invisible.
+      setCalcsLoaded(true);
+      setCalcsFailed(true);
       // BOTH the mount path and the retry path report. The mount read is the one most likely to fail and
       // least likely to be retried — the omission fixed in d66e7c7 on the §5 page.
       reportClientError(FEATURE, "load", err);
@@ -245,35 +283,51 @@ export default function CourtRulesPage() {
     return [...builtIn, ...firm];
   }, [firmRules]);
 
+  /** The query normalised ONCE per keystroke rather than once per rule. `trim()`/`toLowerCase()` inside the
+   *  predicate ran ~1,100 times per keystroke at the cap, across two full passes of the merged set. */
+  const normalizedQuery = useMemo(() => {
+    const raw = query.trim();
+    return raw ? { raw, lower: raw.toLowerCase() } : null;
+  }, [query]);
+
   const matchesQuery = useCallback(
     (r: DisplayRule) => {
-      const raw = query.trim();
-      if (!raw) return true;
-      const q = raw.toLowerCase();
+      if (!normalizedQuery) return true;
+      const { raw, lower } = normalizedQuery;
       // Both languages are searched whatever the page locale: a firm working in Arabic still cites
       // instruments by their English names, and vice versa. The Arabic side is matched without case-folding
       // because Arabic has no case, and toLowerCase() on it is a no-op that only costs an allocation.
-      return r.titleEn.toLowerCase().includes(q) || r.titleAr.includes(raw) || r.citation.toLowerCase().includes(q);
+      return (
+        r.titleEn.toLowerCase().includes(lower) ||
+        r.titleAr.includes(raw) ||
+        r.citation.toLowerCase().includes(lower)
+      );
     },
-    [query]
-  );
-
-  const visible = useMemo(
-    () => allRules.filter((r) => r.jurisdiction === jurisdiction && matchesQuery(r)),
-    [allRules, jurisdiction, matchesQuery]
+    [normalizedQuery]
   );
 
   /**
-   * How many rules the current search matches in the OTHER jurisdictions.
-   *
-   * The tabs scope the search, so without this a lawyer searching "cassation" on the DIFC tab is told
-   * "no rules found" while matches sit one tab away — the §5 lesson about a search reporting no match with
-   * no caveat, in a different costume.
+   * ONE pass, partitioned: the rules matching the search in the active jurisdiction, and a count of those
+   * matching it elsewhere. These were two independent `filter` calls over the same array computing
+   * complementary halves of the same partition.
    */
-  const elsewhere = useMemo(() => {
-    if (!query.trim()) return 0;
-    return allRules.filter((r) => r.jurisdiction !== jurisdiction && matchesQuery(r)).length;
-  }, [allRules, jurisdiction, matchesQuery, query]);
+  const { visible, elsewhere } = useMemo(() => {
+    const inTab: DisplayRule[] = [];
+    let other = 0;
+    for (const r of allRules) {
+      if (!matchesQuery(r)) continue;
+      if (r.jurisdiction === jurisdiction) inTab.push(r);
+      else other++;
+    }
+    // With no query every rule "matches", so a count of the other jurisdictions' rules would be a number
+    // about nothing — the notice it feeds only makes sense as "your SEARCH also matched elsewhere".
+    return { visible: inTab, elsewhere: normalizedQuery ? other : 0 };
+  }, [allRules, jurisdiction, matchesQuery, normalizedQuery]);
+
+  // `elsewhere` above is how many rules the current search matches in the OTHER jurisdictions. The tabs
+  // scope the search, so without it a lawyer searching "cassation" on the DIFC tab is told "no rules found"
+  // while matches sit one tab away — the §5 lesson about a search reporting no match with no caveat, in a
+  // different costume.
 
   const selectedRule = useMemo(
     () => allRules.find((r) => r.key === selectedKey) ?? null,
@@ -287,7 +341,7 @@ export default function CourtRulesPage() {
     if (!selectedRule?.period || !eventDate || calculating) return;
     setCalculating(true);
     setActionError(null);
-    setSaveFailed(false);
+    setSaveFailed(null);
 
     const computed = computeDeadline({
       eventDate,
@@ -309,7 +363,9 @@ export default function CourtRulesPage() {
       .from("court_rule_calcs")
       .insert({
         rule_id: selectedRule.rowId,
-        // Exactly one of these is set; 00031 C's CHECK enforces that at least one is.
+        // Exactly one of these is set. The database enforces that at least one is via 00032's BEFORE INSERT
+        // trigger (CR003) — NOT a CHECK, which is what 00031 used and what made a used firm rule
+        // undeletable, because the FK's later ON DELETE SET NULL re-evaluated it.
         builtin_rule_key: selectedRule.rowId ? null : selectedRule.key,
         rule_title: selectedRule.titleEn || selectedRule.titleAr,
         rule_title_ar: selectedRule.titleAr || null,
@@ -326,7 +382,9 @@ export default function CourtRulesPage() {
       .single();
 
     if (error) {
-      setSaveFailed(true);
+      // `calcNotSaved` is the FALLBACK now, not the only outcome: it still describes the situation (the
+      // answer stands, the history row does not), but a recognised code gets its own specific copy.
+      setSaveFailed(friendlyRuleError(error, t, "calcNotSaved"));
       reportClientError(FEATURE, "calculate", error);
     } else if (data) {
       setCalcs((prev) => [data as CourtRuleCalcRow, ...prev].slice(0, CALCS_FETCH_LIMIT));
@@ -338,14 +396,14 @@ export default function CourtRulesPage() {
     setSelectedKey(null);
     setEventDate("");
     setResult(null);
-    setSaveFailed(false);
+    setSaveFailed(null);
   }, []);
 
   const selectRuleForCalculator = useCallback(
     (rule: DisplayRule) => {
       setSelectedKey(rule.key);
       setResult(null);
-      setSaveFailed(false);
+      setSaveFailed(null);
       setEventDate((prev) => prev || todayIsoDay());
     },
     []
@@ -392,7 +450,9 @@ export default function CourtRulesPage() {
   // leaves us not knowing whether the firm has none or whether we could not see them, and rendering 0 for
   // the second would be a fabricated fact about their data. There is deliberately no combined "total": a
   // number labelled Total must not be missing an addend it cannot see.
-  const firmCount = firmRules === null || migrationRequired || loadError ? null : firmRules.length;
+  // Derived from the RULES read only. The history read's health says nothing about how many rules the firm
+  // has, and folding it in here is what blanked this card while the rules were on screen.
+  const firmCount = firmRules === null || rulesMigrationRequired || loadError ? null : firmRules.length;
   const atRuleCap = firmCount !== null && firmCount >= MAX_FIRM_RULES;
 
   const byCategory = useMemo(() => {
@@ -434,7 +494,7 @@ export default function CourtRulesPage() {
         </div>
       </div>
 
-      {migrationRequired && (
+      {(rulesMigrationRequired || calcsMigrationRequired) && (
         <Banner tone="warning" icon={ShieldAlert}>
           {t("errorMigrationRequired")}
         </Banner>
@@ -474,6 +534,17 @@ export default function CourtRulesPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
+          {/* ONE heading, outside the panels, holding the ONE ref.
+              It used to live inside `TabsContent` — so all six panels rendered an <h2> carrying the SAME
+              `listHeadingRef`. On a tab switch the outgoing panel stays mounted a frame longer than the
+              incoming one takes to attach, and React's ref detach for the unmounting node then runs AFTER
+              that attach and blanks it. The ref was never restored, so `listHeadingRef.current?.focus()`
+              after deleting a rule became a silent no-op and dropped the user to <body> — exactly what the
+              comment on that call says it prevents. A ref that six elements share has no owner; hoisting it
+              out gives it one. */}
+          <h2 ref={listHeadingRef} tabIndex={-1} className="sr-only focus-visible:ring-2">
+            {t("rulesFor", { jurisdiction: jurisdictionLabel(jurisdiction) })}
+          </h2>
           <Tabs value={jurisdiction} onValueChange={(v) => setJurisdiction((v as Jurisdiction) ?? "dubai")}>
             <TabsList>
               {JURISDICTIONS.map((j) => (
@@ -485,13 +556,16 @@ export default function CourtRulesPage() {
 
             {JURISDICTIONS.map((j) => (
               <TabsContent key={j} value={j} className="space-y-6 mt-4">
-                {/* Each panel renders ITS OWN jurisdiction. The mock mapped over the six courts but every
-                    panel rendered lists derived from `selectedCourt`, so five of the six were wrong — latent
-                    only because Base UI unmounts hidden panels (TabsPanel keepMounted defaults to false). */}
-                <h2 ref={listHeadingRef} tabIndex={-1} className="sr-only focus-visible:ring-2">
-                  {t("rulesFor", { jurisdiction: jurisdictionLabel(j) })}
-                </h2>
-
+                {/* Rendered only for the ACTIVE jurisdiction, and stated as such.
+                    The comment here used to claim "each panel renders ITS OWN jurisdiction" while the body
+                    below rendered `visible`/`byCategory`, both filtered by the `jurisdiction` STATE — the
+                    mock's structure, not the fix for it. It happens to look right today only because Base UI
+                    unmounts hidden panels (TabsPanel keepMounted defaults to false), so the one panel that
+                    renders is the one whose `j` equals the state. That is an accident of a library default
+                    holding up a claim the code does not make: turn keepMounted on and five of six panels are
+                    wrong again. The guard makes the dependency explicit instead of implied. */}
+                {j !== jurisdiction ? null : (
+                <>
                 {firmTruncated && (
                   /* ABOVE the no-results branch, never inside the has-results one: a search that finds
                      nothing BECAUSE the match is past the cap is the single case this notice exists for, and
@@ -546,6 +620,8 @@ export default function CourtRulesPage() {
                     );
                   })
                 )}
+                </>
+                )}
               </TabsContent>
             ))}
           </Tabs>
@@ -579,7 +655,7 @@ export default function CourtRulesPage() {
                       onChange={(e) => {
                         setEventDate(e.target.value);
                         setResult(null);
-                        setSaveFailed(false);
+                        setSaveFailed(null);
                       }}
                     />
                     <p className="text-xs text-muted-foreground">{t("eventDateHint")}</p>
@@ -628,6 +704,15 @@ export default function CourtRulesPage() {
                 <p className="text-xs text-muted-foreground" role="status">
                   {tCommon("loading")}
                 </p>
+              ) : calcsFailed ? (
+                /* Its OWN failure branch. Without one, a failed history read rendered the "Loading…" line
+                   above forever — inside a live region, so a screen reader was told the panel was still
+                   loading indefinitely — while the only banner on screen talked about firm rules. Saying
+                   nothing about a list that failed is how an empty list and a broken one become the same
+                   thing on screen. */
+                <p className="text-xs text-amber-800 dark:text-amber-300" role="alert">
+                  {t("errorHistoryUnavailable")}
+                </p>
               ) : calcs.length === 0 ? (
                 <p className="text-xs text-muted-foreground text-center py-3">{t("noCalculations")}</p>
               ) : (
@@ -673,6 +758,18 @@ export default function CourtRulesPage() {
                 ? [row, ...(prev ?? [])]
                 : (prev ?? []).map((r) => (r.id === row.id ? row : r))
             );
+            // A rule's IDENTITY survives an edit of its content — `key` is the row id — so the calculator's
+            // staleness guard (`result.key === selectedRule.key && result.eventDate === eventDate`) does not
+            // notice that the period underneath it just changed. Editing "30 calendar days" to 60 re-rendered
+            // the badge as "60 calendar days" directly above a date computed from the discarded 30, and a
+            // jurisdiction change did the same silently, since the panel does not show jurisdiction at all.
+            //
+            // Discard the result rather than recompute it: the lawyer asked for a date from the OLD rule, and
+            // quietly swapping in a different one under the same readout is the failure in another costume.
+            if (result?.key === row.id) {
+              setResult(null);
+              setSaveFailed(null);
+            }
             announce(savedMode === "create" ? t("announceRuleAdded") : t("announceRuleSaved"));
           }}
           onError={(msg, err, failedMode) => {
@@ -838,7 +935,7 @@ function VerificationNote({ verification }: { verification: DisplayRule["verific
 // Calculator readout
 // -----------------------------------------------------------------------------------------------
 
-function DeadlineReadout({ result, saveFailed }: { result: DeadlineResult; saveFailed: boolean }) {
+function DeadlineReadout({ result, saveFailed }: { result: DeadlineResult; saveFailed: string | null }) {
   const t = useTranslations("courtRules");
   const locale = useLocale();
   const urgency = urgencyOf(result.daysRemaining);
@@ -877,7 +974,7 @@ function DeadlineReadout({ result, saveFailed }: { result: DeadlineResult; saveF
       {saveFailed && (
         <p className="text-xs text-amber-800 dark:text-amber-300 flex items-start gap-1" role="alert">
           <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
-          {t("calcNotSaved")}
+          {saveFailed}
         </p>
       )}
 
@@ -910,7 +1007,10 @@ function CalcRow({ calc }: { calc: CourtRuleCalcRow }) {
         )}
       </div>
       <Badge variant="outline" className={`text-xs shrink-0 ${urgencyClasses(urgency)}`}>
-        {t(`urgency.${urgency}`, { days: Math.abs(remaining) })}
+        {/* `remaining` is null when the stored date cannot be parsed, and that case has no day count to
+            interpolate. It used to come back as 0 — the value that means "due today" — so a corrupt row
+            rendered a red "Due today" badge: an urgent deadline invented by a bug. */}
+        {remaining === null ? t("urgency.unknown") : t(`urgency.${urgency}`, { days: Math.abs(remaining) })}
       </Badge>
     </div>
   );
@@ -987,26 +1087,36 @@ function AttachToCaseDialog({
   const [caseQuery, setCaseQuery] = useState("");
   const [cases, setCases] = useState<CaseListItem[]>([]);
   const [caseId, setCaseId] = useState("");
+  /** The case actually chosen, kept whole. The search result set is replaced on every keystroke, so the id
+   *  alone is not enough to keep rendering a label for it — see `pickerCases`. */
+  const [selectedCase, setSelectedCase] = useState<CaseListItem | null>(null);
   const [eventDate, setEventDate] = useState(defaultEventDate);
   const [searchFailed, setSearchFailed] = useState(false);
+  /** Has the first search come back yet? Three states, not two — see the render branch below. */
+  const [searched, setSearched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const CASE_SEARCH_LIMIT = 25;
 
   // Debounced server-side case search, so a firm past the flat-dropdown cap can still reach any case.
   useEffect(() => {
     let cancelled = false;
     const handle = setTimeout(() => {
-      searchCases(supabase, caseQuery, 25)
+      // Ask for one past the display limit, so "there are more" is distinguishable from "that is all".
+      searchCases(supabase, caseQuery, CASE_SEARCH_LIMIT + 1)
         .then((rows) => {
           if (cancelled) return;
           setCases(rows);
           setSearchFailed(false);
+          setSearched(true);
         })
         .catch(() => {
           if (cancelled) return;
           // A FAILED search must never render as "no matching cases" — that presents a wrong output as fact.
           setCases([]);
           setSearchFailed(true);
+          setSearched(true);
         });
     }, 250);
     return () => {
@@ -1028,7 +1138,31 @@ function AttachToCaseDialog({
     [rule, eventDate]
   );
 
-  const caseItems = Object.fromEntries(cases.map((c) => [c.id, `${c.file_number} — ${c.subject}`]));
+  /** Whether the search came back saturated — i.e. there are more matches than the dropdown is showing. */
+  const caseSearchTruncated = cases.length > CASE_SEARCH_LIMIT;
+  const shownCases = caseSearchTruncated ? cases.slice(0, CASE_SEARCH_LIMIT) : cases;
+
+  /**
+   * The options: the current search results PLUS the case already chosen, even when the search has moved on.
+   *
+   * Both the option list and the label map were built from the search results alone, and `caseId` was never
+   * cleared when those results were replaced. So: pick "2026/501", then edit the search box to check another
+   * file number, and the chosen case leaves both — Base UI's `resolveSelectedLabel` falls back to
+   * `stringifyAsLabel(value)`, so the trigger renders a bare UUID, the case is no longer in the dropdown to
+   * re-select or verify, and "Add to case" still writes the deadline onto that original matter. A procedural
+   * deadline attached to a case the screen will not name is the kind of wrong that is only found later.
+   *
+   * The sibling picker in ai/case-classification does exactly this re-injection, with a comment saying why.
+   */
+  const pickerCases = useMemo(() => {
+    if (!selectedCase || shownCases.some((c) => c.id === selectedCase.id)) return shownCases;
+    return [selectedCase, ...shownCases];
+  }, [shownCases, selectedCase]);
+
+  const caseItems = useMemo(
+    () => Object.fromEntries(pickerCases.map((c) => [c.id, `${c.file_number} — ${c.subject}`])),
+    [pickerCases]
+  );
 
   const handleSave = async () => {
     if (saving) return;
@@ -1044,29 +1178,82 @@ function AttachToCaseDialog({
     setFormError(null);
 
     const title = localizedRuleTitle(rule, locale) || rule.titleEn || rule.titleAr;
+    const sourceKey = deadlineSourceKey(rule.key, eventDate);
+    // The caveats travel with the deadline. `case_deadlines` stores a bare date, and a date cannot say that
+    // the limit runs from the TIME of the event, or that it expires at midday because the court's Friday
+    // counter shuts early. The dialog warns about both; the durable row a colleague reads weeks later did
+    // not, so the least certain results reached the case tab looking exactly like the most certain ones.
+    // The sibling history table stores `holidays_complete` for precisely this reason.
+    const caveatText = computed.caveats
+      .map((c) =>
+        c === "rolled_forward"
+          ? t("caveatRolledForward", { raw: formatIsoDay(computed.rawDueDate, locale) })
+          : t(`caveat_${c}`)
+      )
+      .join(" ");
+    const description = [
+      t("deadlineDescription", { rule: rule.titleEn || rule.titleAr, event: eventDate }),
+      caveatText,
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     const { error } = await supabase.from("case_deadlines").insert({
       case_id: caseId,
       title,
-      description: t("deadlineDescription", {
-        rule: rule.titleEn || rule.titleAr,
-        event: eventDate,
-      }),
+      description,
       due_date: computed.dueDate,
       deadline_type: rule.category,
       source: rule.citation || null,
       status: "pending",
       source_feature: DEADLINE_SOURCE_FEATURE,
-      source_key: deadlineSourceKey(rule.key, eventDate),
+      source_key: sourceKey,
     });
 
     if (error) {
-      setSaving(false);
-      // 23505 is the 00031 D duplicate guard. From the lawyer's point of view nothing failed: the deadline
-      // they asked for is on the case. Reporting an error here would teach them to distrust a correct result.
+      // 23505 is the 00031 D duplicate guard: a row for this rule and this event date is already on this
+      // case. USUALLY that means a double-click, and reporting an error would teach the lawyer to distrust a
+      // correct result — but "usually" was doing far too much work here.
+      //
+      // A rule's identity survives an edit of its CONTENT (`rule.key` is the row UUID, or a catalogue
+      // literal that a corrected period ships unchanged). So the other way to reach this branch is: the rule
+      // was wrong, someone fixed it from 30 days to 60, and they are re-attaching it to put the corrected
+      // date on the matter. The insert collided, the dialog announced "That deadline is already on this
+      // case", and the case kept the date computed from the period that was WRONG — affirmatively confirmed
+      // to the person who had just corrected it. There is no other UPDATE path to this table, so nothing
+      // ever repaired it.
+      //
+      // Read the stored row and compare. Same date: it really was a duplicate, say so. Different date: the
+      // obligation moved, so update it and say THAT instead. Two round trips only on the collision path.
       if (error.code === "23505") {
+        const { data: existing, error: readErr } = await supabase
+          .from("case_deadlines")
+          .select("id, due_date")
+          .eq("case_id", caseId)
+          .eq("source_feature", DEADLINE_SOURCE_FEATURE)
+          .eq("source_key", sourceKey)
+          .maybeSingle();
+
+        if (!readErr && existing && existing.due_date !== computed.dueDate) {
+          const { error: updErr } = await supabase
+            .from("case_deadlines")
+            .update({ title, description, due_date: computed.dueDate, source: rule.citation || null })
+            .eq("id", existing.id);
+          setSaving(false);
+          if (updErr) {
+            const msg = friendlyRuleError(updErr, t);
+            setFormError(msg);
+            onError(msg, updErr);
+            return;
+          }
+          onDone(t("announceDeadlineUpdated", { date: formatIsoDay(computed.dueDate, locale) }));
+          return;
+        }
+        setSaving(false);
         onDone(t("announceDeadlineAlreadyThere"));
         return;
       }
+      setSaving(false);
       const msg = friendlyRuleError(error, t);
       setFormError(msg);
       onError(msg, error);
@@ -1096,12 +1283,28 @@ function AttachToCaseDialog({
               onChange={(e) => setCaseQuery(e.target.value)}
               placeholder={t("caseSearchPlaceholder")}
             />
+            {/* THREE states, not two. `searchFailed` already separated failure from empty, but nothing
+                separated NOT-YET-LOADED from empty: `cases` starts [] and the search is debounced 250ms, so
+                every open of this dialog stated as fact — for the debounce plus a round trip, longer on a
+                slow connection — that the firm has no matching cases. A definite claim about someone's data,
+                made before any of it was read. */}
             {searchFailed ? (
               <p className="text-xs text-red-700 dark:text-red-300" role="alert">
                 {t("errorCaseSearch")}
               </p>
+            ) : !searched ? (
+              <p className="text-xs text-muted-foreground" role="status">
+                {tCommon("loading")}
+              </p>
             ) : cases.length === 0 ? (
               <p className="text-xs text-muted-foreground">{t("noCases")}</p>
+            ) : caseSearchTruncated ? (
+              /* The third capped list in this feature, and the only one that had no notice — while the two
+                 beside it (firm rules, history) both carry one. A saturated result set looked identical to a
+                 complete one. */
+              <p className="text-xs text-muted-foreground">
+                {t("caseSearchTruncated", { limit: CASE_SEARCH_LIMIT })}
+              </p>
             ) : null}
           </div>
 
@@ -1109,12 +1312,22 @@ function AttachToCaseDialog({
             <Label htmlFor="cr-case">{t("caseLabel")}</Label>
             {/* Base UI <SelectValue> renders the raw VALUE unless the root is given an items map — our
                 values are UUIDs, so without it the trigger shows a UUID. */}
-            <Select items={caseItems} value={caseId} onValueChange={(v) => setCaseId(v ?? "")}>
+            <Select
+              items={caseItems}
+              value={caseId}
+              onValueChange={(v) => {
+                const id = v ?? "";
+                setCaseId(id);
+                // Remember the whole case, not just its id: the search results it came from are replaced on
+                // the next keystroke, and the label has to survive that.
+                setSelectedCase(pickerCases.find((c) => c.id === id) ?? null);
+              }}
+            >
               <SelectTrigger id="cr-case">
                 <SelectValue placeholder={t("casePlaceholder")} />
               </SelectTrigger>
               <SelectContent>
-                {cases.map((c) => (
+                {pickerCases.map((c) => (
                   <SelectItem key={c.id} value={c.id}>
                     {c.file_number} — {c.subject}
                   </SelectItem>
@@ -1182,9 +1395,6 @@ function AttachToCaseDialog({
 // Firm rule editor
 // -----------------------------------------------------------------------------------------------
 
-const RULE_SELECT_COLS =
-  "id, title, title_ar, description, description_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_at";
-
 const PERIOD_UNITS: readonly PeriodUnit[] = [
   "calendar_days",
   "working_days",
@@ -1239,7 +1449,15 @@ function RuleEditorDialog({
       setFormError(t("errorTitleRequired"));
       return;
     }
-    if (sourceUrl.trim() && !isSafeSourceUrl(sourceUrl.trim())) {
+    // Normalise rather than merely accept/reject. The database's CHECK is `~ '^https?://[^[:space:]]+$'`,
+    // and Postgres `~` is case-SENSITIVE and rejects whitespace — while `new URL()` lowercases the scheme
+    // and percent-encodes spaces. So `HTTPS://www.difccourts.ae/rules`, which is what copying a link out of
+    // several browsers gives you, passed the client check and was then refused by the database with 23514,
+    // surfacing as the field-less "Something in that rule is not valid." — and `errorBadUrl`, the message
+    // written for exactly this, could never fire. Storing the PARSED form makes the two agree by
+    // construction instead of by two validators being kept in step by hand.
+    const normalizedUrl = sourceUrl.trim() ? normalizeSourceUrl(sourceUrl) : null;
+    if (sourceUrl.trim() && !normalizedUrl) {
       setFormError(t("errorBadUrl"));
       return;
     }
@@ -1258,10 +1476,25 @@ function RuleEditorDialog({
     setFormError(null);
 
     const payload = {
-      title: titleEn.trim() || titleAr.trim(),
+      // `title` is the ENGLISH column, and it holds English or it holds nothing.
+      //
+      // It used to be `titleEn.trim() || titleAr.trim()`, which copied the Arabic text into it for an
+      // Arabic-only rule. That is not merely untidy: the read-back maps `titleEn: r.title`, so re-opening
+      // Edit pre-filled the LTR "Rule text (English)" box with Arabic, and a lawyer who then corrected only
+      // the Arabic box saved with `titleEn` still holding the SUPERSEDED text — rewriting `title` to it.
+      // From that point /en rendered the old wording of the rule, /ar rendered the new one, the card printed
+      // both as primary and secondary lines, a deadline attached from /en was titled with the stale text,
+      // and `rule_title` snapshotted it into history. For a rule whose text carries the period ("appeal
+      // within 60 days"), that is a wrong procedural statement on the English surface with nothing to
+      // signal it.
+      //
+      // `title` is NOT NULL but '' is storable, and 00031's CHECK only requires text in ONE language, so an
+      // empty English column is a legal row. The cross-language fallback belongs at RENDER time, where
+      // `localizedRuleTitle` already does it, not baked into storage where it cannot be undone.
+      title: titleEn.trim(),
       title_ar: titleAr.trim() || null,
       citation: citation.trim() || null,
-      source_url: sourceUrl.trim() || null,
+      source_url: normalizedUrl,
       jurisdiction,
       category,
       period_value: value,
@@ -1273,8 +1506,8 @@ function RuleEditorDialog({
 
     const q =
       mode === "create"
-        ? supabase.from("court_rules").insert(payload).select(RULE_SELECT_COLS).single()
-        : supabase.from("court_rules").update(payload).eq("id", rule!.rowId!).select(RULE_SELECT_COLS).single();
+        ? supabase.from("court_rules").insert(payload).select(COURT_RULE_COLS).single()
+        : supabase.from("court_rules").update(payload).eq("id", rule!.rowId!).select(COURT_RULE_COLS).single();
 
     const { data, error } = await q;
     setSaving(false);
@@ -1455,24 +1688,6 @@ function RuleEditorDialog({
  * `contentLang` switches the screen reader's speech engine with it (WCAG 3.1.2). Applied ONLY to rule
  * content — labels, headings and counts are page-locale commentary and inherit the page.
  */
-function BidiText({
-  text,
-  className,
-  as: As = "p",
-  title,
-}: {
-  text: string;
-  className?: string;
-  as?: "p" | "span";
-  title?: string;
-}) {
-  if (!text) return null;
-  return (
-    <As className={className} dir={contentDir(text)} lang={contentLang(text)} title={title}>
-      {text}
-    </As>
-  );
-}
 
 /** A KPI tile. Renders an em dash — never 0 — for a value that has not been read: "we do not know yet" and
  *  "the firm has none" are different claims, and a fabricated zero is the more alarming of the two. */
