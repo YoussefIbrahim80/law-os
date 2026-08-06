@@ -156,26 +156,74 @@ the catalogue rests on the statutory text read directly.
 **The Arabic rule text in the catalogue was written for this codebase**, not lifted from an official Arabic
 gazette, and needs a native review before the feature is demoed to a firm.
 
-### ⚠️ Open item: the text vintage
+## The instrument currency audit
 
-Most onshore entries cite Federal Decree-Law No. 42 of 2022, and those articles were read from the **2023
-edition**. That law has since been amended by **Federal Decree-Law No. 22 of 2025, in force 1 January 2026**,
-and nobody has read the amending text — the official portals were unreachable throughout
-(`uaelegislation.gov.ae` 403s behind Cloudflare, `elaws.moj.gov.ae` refuses connections).
+A second research pass (6 Aug 2026, ten agents) asked a different question of the corpus: not "is this
+citation right?" but **"is this instrument still in force, and can an official source for it actually be
+fetched?"** — under a hard rule that anything unsourceable is removed from the product.
 
-Three independent law-firm commentaries agree 22/2025 amended Arts. 32, 164, 175 and 176, none of which this
-corpus cites, so the expected impact is nil. But "no commentary mentions it" is weaker evidence than reading
-the amending text, and the articles at stake are the load-bearing ones — **5, 8, 9, 10, 12, 46, 48, 101, 102,
-153, 161, 172, 178, 209, 233** — with Art. 12 the most important of all, since every date this product
-computes derives from it.
+**Nothing had to be removed.** Every one of the 46 rules now carries a source that was genuinely fetched:
 
-This is the same failure the corpus was rebuilt to fix, one generation later. The mock cited Law 11/1992,
-repealed by 42/2022. If 42/2022 has itself moved and we are reading the prior edition, a rule ships a stale
-number **while carrying a "read against the instrument's own text" badge** — confidently wrong, which is
-worse than visibly uncertain, and the reason the verification field exists at all.
+| | before the audit | after |
+|---|---|---|
+| `primary` | 35 | 35 |
+| `secondary` | 7 | 11 |
+| `unverified` | 4 | **0** |
+| no source URL at all | 1 | **0** |
 
-**To close it:** read Decree-Law 22/2025's list of amended articles (LexisMiddleEast, the Official Gazette,
-or a UAE-qualified lawyer) and confirm none of the fifteen above appears. One lookup, not a research task.
+43 of 46 point at an official government or court domain (`moj.gov.ae`, `u.ae`, `difccourts.ae`,
+`assets.adgm.com`, `dlp.dubai.gov.ae`, `moet.gov.ae`). The remaining three rest on a major law firm or an
+academic constitutional archive and are labelled `secondary` accordingly.
+
+### The text-vintage question is closed
+
+**Federal Decree-Law No. 22 of 2025** replaces the texts of **Arts. 32, 164, 175 and 176** of the Civil
+Procedure Law. **None** of the fifteen articles this corpus relies on is among them, and **Art. 12** — the
+one every computed date derives from — was separately confirmed intact against its current official text.
+
+One residual, stated rather than buried: the amended-article list came from a commercial legal database and
+the official announcement, not from the gazette text itself, because no official source for 22/2025 was
+fetchable. The announcement also mentions a change about courts engaging experts to prepare or review expert
+reports, which does not obviously map to those four articles — so `dubai/d4`, the expert-report rule, is the
+first thing to re-check if anyone gets paid database access.
+
+Separately, **Federal Decree-Law No. 32 of 2021** (Commercial Companies) turns out to have been amended by
+**Decree-Law No. 20 of 2025** — which the corpus did not know about. It replaces fifteen articles and inserts
+Art. 15 bis. Art. 13, the one `dubai/d18` cites, is untouched; the citation now says "as amended" regardless.
+
+### What the audit changed
+
+- **`federal/fe4` (foreign documents)** — the biggest rewrite. It previously asserted a four-step consular
+  legalisation chain with **no statutory citation at all**. There *is* a real hook — **Art. 52 of the
+  Evidence Law** — but it says something narrower: the court **may admit** a foreign document in evidence if
+  certified by the competent authorities in the issuing country *and* in the UAE, and it never uses the words
+  legalisation, attestation, consular, diplomatic or embassy (a grep over the full gazette text returned zero
+  hits for any of them). The rule now states the admissibility condition it can support and drops the chain
+  it could not. Its Hague Apostille claim is the **best-sourced fact in the corpus**: verified against the
+  depositary's own status table, current to 30 June 2026, with the UAE absent from the table entirely — not
+  present with a future-dated entry, which is how a pending accession would appear. That page is live, so it
+  needs a quarterly recheck; an accession would invert the advice overnight.
+- **`federal/fe2`** — the article that was "not independently verified" is **Art. 31** of Decree-Law 33/2022,
+  and referral is free of charge. Marked `secondary` because the article text was only reachable through a
+  text-extraction relay.
+- **`dubai/d9` (notary)** — gained a real Ministry of Justice source. Two claims were *removed* for lack of
+  one: the reference to Cabinet Decision No. 16 of 2024 (its only reachable source was a commercial database
+  whose own effective-date field is an unfilled placeholder) and the assertion that it replaced Federal Law
+  No. 4 of 2013 (the repeal article sits in an image-only scan and was never read).
+- **`abudhabi/a5`** — both instruments confirmed in force from official sources; upgraded from `unverified`.
+- **`federal/fe5`** — *downgraded* from `primary` to `secondary`. Art. 99's nine clauses check out across
+  four independent renderings, but the only text fetchable **directly** is an academic archive; the official
+  Cabinet text 403s. The clause numbering mattered: some translations split clause 2, which would shift every
+  later number by one.
+
+### A structural finding worth recording
+
+**There is no official English text of the federal instruments.** The Ministry of Justice publishes Arabic
+only, and its gazette PDFs are image-only scans — one was downloaded and confirmed to contain 88 JPEG streams,
+zero embedded fonts, and a text layer that extracts nothing but page numbers. So every English rule statement
+in this product is an unofficial rendering, and the Arabic beside it was written for this codebase rather than
+lifted from the gazette. That is now stated at the top of the catalogue. It also means **no automated
+citation-checking can be built against the official sources** — a human or a paid database is required.
 
 ## Data flow / privacy
 

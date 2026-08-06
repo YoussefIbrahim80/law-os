@@ -34,27 +34,33 @@
  * ⚠️ This corpus is a drafting aid, not legal advice, and the Arabic text was written for this codebase
  *    rather than taken from an official Arabic gazette. Both facts are surfaced in the UI.
  *
- * ⚠️ TEXT VINTAGE — THE ONE OPEN ITEM, AND THE FIRST THING TO CHECK WHEN REVISITING THIS FILE.
- *    Most onshore entries cite Federal Decree-Law No. 42 of 2022, and the articles below were read from the
- *    2023 edition of that law. It has since been amended by Federal Decree-Law No. 22 of 2025, in force
- *    1 January 2026 — which nobody has read, because the official portals were unreachable
- *    (uaelegislation.gov.ae 403s behind Cloudflare; elaws.moj.gov.ae refuses connections).
- *
- *    Three independent law-firm commentaries agree 22/2025 amended Arts. 32, 164, 175 and 176, none of which
- *    this corpus cites, so the expected impact is nil. But "no commentary mentions it" is weaker evidence
- *    than reading the amending text, and the articles at stake are the load-bearing ones:
+ * TEXT VINTAGE — checked 6 Aug 2026, and CLEAR, with one residual noted.
+ *    Most onshore entries cite Federal Decree-Law No. 42 of 2022, which has been amended by Federal
+ *    Decree-Law No. 22 of 2025 (in force 1 January 2026). That amendment replaces the texts of
+ *    **Arts. 32, 164, 175 and 176** — and NONE of the fifteen articles this corpus relies on:
  *
  *      5, 8, 9, 10, 12, 46, 48, 101, 102, 153, 161, 172, 178, 209, 233
  *
- *    Art. 12 matters most of all — every date this product computes derives from it.
+ *    Art. 12 matters most of all, because every date this product computes derives from it, and it was
+ *    separately confirmed intact against its current official text — its four rules (trigger day excluded,
+ *    calendar days by default, roll forward off a holiday, months = 30 days and years = 365) all still read
+ *    as this engine implements them.
  *
- *    This is the same failure the corpus was rebuilt to fix, one generation later: the mock cited Law
- *    11/1992, repealed by 42/2022. If 42/2022 has itself moved and we are reading the prior edition, a rule
- *    ships a stale number while carrying a "read against the instrument's own text" badge — confidently
- *    wrong, which is worse than visibly uncertain.
+ *    ⚠️ RESIDUAL, stated rather than buried: the amended-article list came from a commercial legal database
+ *    and the official announcement, NOT from the gazette text itself — no official source for 22/2025 was
+ *    fetchable (the MOJ index does not list it; uaelegislation.gov.ae is Cloudflare-403). The official
+ *    announcement also describes a change about courts engaging experts to prepare or review expert reports,
+ *    which is not obviously one of those four articles. That is worth a look by anyone with paid database
+ *    access, and it is the reason `dubai/d4` (the expert-report rule) is the one to re-check first.
  *
- *    TO CLOSE: read Decree-Law 22/2025's list of amended articles (LexisMiddleEast, the Official Gazette, or
- *    a UAE-qualified lawyer) and confirm none of the fifteen above appears. One lookup, not a research task.
+ *    Also amended, and likewise clear: Federal Decree-Law No. 32 of 2021 (Commercial Companies) was amended
+ *    by Federal Decree-Law No. 20 of 2025, which replaces Arts. 3, 5, 8, 9, 14, 17, 32, 76, 78, 85, 105,
+ *    118, 208, 266 and 275 and inserts Art. 15 bis. Art. 13 — the one `dubai/d18` cites — is untouched.
+ *
+ * ⚠️ NO OFFICIAL ENGLISH TEXT EXISTS for the federal instruments. The Ministry of Justice publishes Arabic
+ *    only, and its gazette PDFs are image-only scans with no text layer. Every English rule statement below
+ *    is therefore an unofficial rendering, and the Arabic beside it was written for this codebase rather
+ *    than lifted from the gazette. Neither is a substitute for reading the article.
  */
 
 export type Jurisdiction = "dubai" | "abudhabi" | "difc" | "adgm" | "sharjah" | "federal";
@@ -225,11 +231,17 @@ const DUBAI: readonly BuiltInRule[] = [
       "There is no general rule that every document must be notarised — which instruments require it depends on the transaction, under the notary framework now in Federal Decree-Law No. 20 of 2022",
     titleAr:
       "لا توجد قاعدة عامة توجب توثيق كل مستند، وإنما يتوقف ذلك على طبيعة التصرف، وفقًا لإطار التوثيق المنظَّم حاليًا بالمرسوم بقانون اتحادي رقم 20 لسنة 2022",
-    citation:
-      "Federal Decree-Law No. 20 of 2022 on Regulating the Profession of Notary Public, with Cabinet Decision No. 16 of 2024 (replacing Federal Law No. 4 of 2013)",
-    sourceUrl: null,
+    // Cabinet Decision No. 16 of 2024 (the executive regulation) is deliberately NOT cited: its only
+    // reachable source was a commercial legal-database page whose own effective-date field is an unfilled
+    // placeholder, and no official source for it exists. Likewise the "replaced Federal Law No. 4 of 2013"
+    // claim is dropped — the repeal article sits in an image-only scan and was never read.
+    citation: "Federal Decree-Law No. 20 of 2022 on Regulating the Profession of Notary Public",
+    sourceUrl:
+      "https://www.moj.gov.ae/en/laws-and-legislation/legislative-framework-of-the-judicial-system-in-uae/notary-public-profession-legislations.aspx",
     period: null,
-    verification: "unverified",
+    // Currency rests on the Ministry of Justice presenting it as the current notary law on a topic-specific
+    // index page — not on having read a commencement or repeal provision.
+    verification: "secondary",
   },
   {
     key: "dubai/d10",
@@ -323,10 +335,11 @@ const DUBAI: readonly BuiltInRule[] = [
       "A company must keep a registered address in the State for notices; it is served at its branch, or at its head office through its legal representative or a partner",
     titleAr:
       "يجب أن يكون لكل شركة عنوان مسجَّل في الدولة تُرسل إليه الإخطارات والمراسلات، ويتم إعلانها في فرعها أو في مركزها الرئيسي بتسليم الصورة إلى ممثلها القانوني أو أحد الشركاء",
+    // Art. 13 survived the 2025 overhaul: Decree-Law 20/2025 replaces Arts. 3, 5, 8, 9, 14, 17, 32, 76, 78,
+    // 85, 105, 118, 208, 266 and 275 and inserts Art. 15 bis — 13 is not among them.
     citation:
-      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 10(2); Federal Decree-Law No. 32 of 2021 on Commercial Companies, Art. 13(1)",
-    sourceUrl:
-      "https://www.moet.gov.ae/documents/20121/376326/Commercial+Companies.pdf/12d14f53-1a3e-47b4-8e70-fac3f672c403?t=1645596097819",
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 10(2); Federal Decree-Law No. 32 of 2021 on Commercial Companies, Art. 13(1) (as amended by Federal Decree-Law No. 20 of 2025)",
+    sourceUrl: "https://www.moet.gov.ae/companies-legislations",
     period: null,
     verification: "primary",
   },
@@ -627,11 +640,13 @@ const ABU_DHABI: readonly BuiltInRule[] = [
     titleAr:
       "يجب عرض معظم الدعاوى المدنية والتجارية على مركز التسوية والوساطة قبل رفعها، ولا تُقبل صحيفة الدعوى دون شهادة بعدم الصلح",
     citation:
-      "Abu Dhabi Law No. 23 of 2006 reorganising the Judicial Department (as amended), read with Federal Decree-Law No. 40 of 2023 on Mediation and Conciliation in Civil and Commercial Disputes",
+      "Abu Dhabi Law No. 23 of 2006 reorganising the Judicial Department, read with Federal Decree-Law No. 40 of 2023 on Mediation and Conciliation in Civil and Commercial Disputes",
+    // Both instruments confirmed in force from official sources (the ADJD's own site and u.ae); the
+    // pre-filing requirement itself is described by u.ae rather than read from either statute.
     sourceUrl:
-      "https://u.ae/en/information-and-services/justice-safety-and-the-law/litigation-procedures/civil-cases-",
+      "https://u.ae/en/information-and-services/justice-safety-and-the-law/litigation-procedures/mediation",
     period: null,
-    verification: "unverified",
+    verification: "secondary",
   },
   {
     key: "abudhabi/a7",
@@ -694,11 +709,15 @@ const FEDERAL: readonly BuiltInRule[] = [
       "A constitutional question is referred to the Federal Supreme Court by the court itself, in a reasoned decision signed by the president of the competent circuit",
     titleAr:
       "تُحال المسألة الدستورية إلى المحكمة الاتحادية العليا من المحكمة ذاتها بقرار مسبَّب يوقّعه رئيس الدائرة المختصة",
+    // The article the previous pass could not name is Art. 31, and referral is free of charge. Confidence
+    // stops short of "primary" because the article text was only reachable through a text-extraction relay
+    // (uaelegislation.gov.ae hard-403s), even though the English and Arabic pages were retrieved separately
+    // and agree. Art. 53 of the same decree-law expressly repeals Federal Law No. 10 of 1973.
     citation:
-      "UAE Constitution, Art. 99(3); Federal Decree-Law No. 33 of 2022 concerning the Supreme Federal Court (article number not independently verified)",
+      "UAE Constitution, Art. 99(3); Federal Decree-Law No. 33 of 2022 concerning the Supreme Federal Court, Art. 31",
     sourceUrl: "https://u.ae/en/about-the-uae/the-uae-government/the-federal-judiciary",
     period: null,
-    verification: "unverified",
+    verification: "secondary",
   },
   {
     key: "federal/fe3",
@@ -718,15 +737,26 @@ const FEDERAL: readonly BuiltInRule[] = [
     key: "federal/fe4",
     jurisdiction: "federal",
     category: "procedural",
+    // Rewritten to say only what a source supports. Art. 52 is PERMISSIVE ("the court may admit in
+    // evidence") and states an ADMISSIBILITY condition — dual certification, in the issuing country and in
+    // the UAE — not a blanket duty. It never uses the words legalisation, attestation, consular, diplomatic
+    // or embassy: a grep over the full gazette text returned zero hits for any of them. The four-step
+    // consular chain this rule used to describe is real practice with no fetchable statutory source, so it
+    // is gone rather than dressed in a citation that does not support it.
+    //
+    // The Hague claim is the best-sourced fact in the corpus: verified against the depositary's own status
+    // table, current to 30 June 2026, with the UAE absent from the table entirely (not present with a
+    // future-dated entry, which is how a pending accession would appear). ⚠️ That is a LIVE page and an
+    // accession would invert the practical advice overnight — recheck quarterly.
     titleEn:
-      "A public document issued abroad must be legalised through the consular chain before it can be relied on in the UAE; the UAE is not a party to the Hague Apostille Convention",
+      "A document issued abroad may be admitted in evidence only if certified by the competent authorities both in the issuing country and in the UAE, and provided it does not offend public order. The UAE is not a party to the Hague Apostille Convention, so an apostille alone does not suffice",
     titleAr:
-      "يجب تصديق المستند الرسمي الصادر خارج الدولة عبر السلسلة القنصلية قبل الاحتجاج به داخل الإمارات، والدولة ليست طرفًا في اتفاقية لاهاي بشأن الأبوستيل",
+      "لا يجوز قبول المستند الصادر خارج الدولة في الإثبات إلا إذا كان مصدقًا من الجهات المختصة في بلد إصداره ومن الجهات المختصة في الدولة، وبشرط ألا يخالف النظام العام. والدولة ليست طرفًا في اتفاقية لاهاي بشأن الأبوستيل، فلا يكفي ختم الأبوستيل وحده",
     citation:
-      "Administered by the Ministry of Foreign Affairs as an attestation procedure; no verified statutory citation. The mock's \"Federal Law No. 8/2006, Art. 4\" does not concern this subject.",
-    sourceUrl: "https://www.hcch.net/en/instruments/conventions/status-table/?cid=41",
+      "Federal Decree-Law No. 35 of 2022 promulgating the Law of Evidence in Civil and Commercial Transactions, Art. 52; Hague Apostille Convention status table (the UAE is not a Contracting Party as at 30 June 2026)",
+    sourceUrl: EVIDENCE_2022,
     period: null,
-    verification: "unverified",
+    verification: "primary",
   },
   {
     key: "federal/fe5",
@@ -736,10 +766,15 @@ const FEDERAL: readonly BuiltInRule[] = [
       "The Federal Supreme Court decides disputes between Emirates, and between an Emirate and the Federal Government, where remitted at the request of an interested party",
     titleAr:
       "تفصل المحكمة الاتحادية العليا في المنازعات بين الإمارات الأعضاء، وبين إحداها أو أكثر وحكومة الاتحاد، متى أُحيلت إليها بناءً على طلب أي طرف معني",
+    // Art. 99 has NINE clauses, and clause 3 and clause 8 are as cited — cross-checked across four
+    // independent renderings (Constitute, the official UAE Cabinet text, the official Arabic legislation
+    // portal, and a third PDF). That mattered: some translations in circulation split clause 2 into two
+    // limbs, which would shift every later number by one. Marked secondary, not primary, because the only
+    // source fetchable DIRECTLY is an academic one — the official uaecabinet.ae text 403s on a direct fetch.
     citation: "UAE Constitution, Art. 99(1) (conflicts of jurisdiction between Emirates: Art. 99(8))",
-    sourceUrl: "https://www.constituteproject.org/constitution/United_Arab_Emirates_2004",
+    sourceUrl: "https://www.constituteproject.org/constitution/United_Arab_Emirates_2009",
     period: null,
-    verification: "primary",
+    verification: "secondary",
   },
   {
     key: "federal/fe6",
