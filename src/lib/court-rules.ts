@@ -20,16 +20,17 @@
  * The verified rule corpus itself is in `./court-rules-catalogue`, kept separate only for length.
  */
 
+import { friendlyDbError, type Translator } from "./db-error";
 import type { Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
 
+export type { Translator } from "./db-error";
 export type { BuiltInRule, Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
-export {
-  BUILT_IN_RULES,
-  JURISDICTIONS,
-  RULE_CATEGORIES,
-  builtInRuleKey,
-  rulesForJurisdiction,
-} from "./court-rules-catalogue";
+// `builtInRuleKey` and `rulesForJurisdiction` used to be re-exported here and were never called from
+// anywhere — the catalogue writes literal keys ("dubai/d1") and the page filters by jurisdiction inline.
+// They are gone rather than kept "in case": an unused export reads as a supported way to do something, and
+// the invariant `builtInRuleKey` would have guaranteed structurally is asserted in court-rules.check.mts
+// instead ("every rule key is prefixed with its own jurisdiction").
+export { BUILT_IN_RULES, JURISDICTIONS, RULE_CATEGORIES } from "./court-rules-catalogue";
 
 // ---------------------------------------------------------------------------------------------
 // UTC calendar-day arithmetic
@@ -367,6 +368,12 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
 
   const caveats: DeadlineCaveat[] = [];
   let raw: Date;
+  // Did the arithmetic CONSULT the holiday table across the whole period, or only at the end? A working-day
+  // count reads it on every intervening day, so a gap anywhere in the span changes the answer. Every other
+  // unit counts days blind and touches the table only in the roll-forward at the bottom — so for those, a
+  // gap in the middle of the span cannot move the result and must not raise a caveat. See the
+  // `holidaysCoverRange` call below.
+  let countsHolidaysThroughout = false;
 
   switch (input.unit) {
     case "working_days": {
@@ -382,13 +389,23 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
         if (isWorkingDay(cursor, input.jurisdiction)) counted++;
       }
       raw = cursor;
+      countsHolidaysThroughout = true;
       break;
     }
     case "hours": {
-      // A period in hours runs from the MOMENT of the event, and the form collects a date. Rounding up to
-      // whole days is the safe direction for display (it never shows a later date than the true limit), but
-      // the honest thing is to say so — a 48-hour injunction window is not "two days from midnight".
-      raw = addDays(start, Math.ceil(input.value / 24));
+      // A period in hours runs from the MOMENT of the event, and the form collects only a date. So the true
+      // expiry is unknowable here: for an event at hour `t` it falls on day offset floor((t + value) / 24),
+      // which for any value that is not a whole multiple of 24 is one of TWO days.
+      //
+      // Round DOWN, to the earlier of the two. That is the safe direction for a deadline: showing a date
+      // earlier than the true limit costs an early filing, showing a later one costs the filing. The code
+      // here used `Math.ceil`, which always picks the LATER day — a 6-hour limit on the 5th was displayed
+      // as due the 6th, when it had in fact expired on the 5th for any event before 18:00. The comment
+      // claimed the opposite of what the arithmetic did, which is why it survived review.
+      //
+      // `hours_from_event_time` is not decoration: it is the part of the answer the date cannot carry. To
+      // remove the ambiguity rather than round it away, the form would have to collect an event TIME.
+      raw = addDays(start, Math.floor(input.value / 24));
       caveats.push("hours_from_event_time");
       break;
     }
@@ -415,6 +432,7 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
           if (isWorkingDay(cursor, input.jurisdiction)) counted++;
         }
         raw = cursor;
+        countsHolidaysThroughout = true;
       } else {
         raw = addDays(start, input.value);
       }
@@ -448,37 +466,63 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
   // A Friday deadline in a jurisdiction with a Friday half-day expires hours earlier than the date implies.
   if (due.getUTCDay() === 5 && COURT_CALENDARS[input.jurisdiction].fridayIsHalfDay) caveats.push("half_day");
 
-  if (!holidaysCoverRange(start, due)) caveats.push("holidays_unknown");
+  // Only warn about holiday coverage over the span the arithmetic actually READ. A working-day count
+  // consults the table on every intervening day, so it needs coverage from the event to the due date. Every
+  // other unit counts days blind and consults it only in the roll-forward above, so it needs coverage only
+  // over [raw, due] — the window where a holiday can still move the answer.
+  //
+  // Scanning the full span for every unit made the caveat fire on results it could not affect: a 60
+  // calendar-day period from 1 Aug 2026 lands on 30 Sep, nowhere near the 20–31 Aug pending window, yet the
+  // span brushed that window and the result was reported — and PERSISTED, via `holidays_complete` — as
+  // uncertain. 13 of the 24 period-bearing built-ins count calendar days, so the false warning was the
+  // common case, and a caveat list that cries wolf is one a lawyer learns to skim past.
+  if (!holidaysCoverRange(countsHolidaysThroughout ? start : raw, due)) caveats.push("holidays_unknown");
 
   return {
     dueDate: toIsoDay(due),
     rawDueDate: toIsoDay(raw),
-    daysRemaining: daysUntil(toIsoDay(due)),
+    daysRemaining: daysUntilDate(due),
     caveats,
     holidaysComplete: !caveats.includes("holidays_unknown"),
   };
 }
 
+/** Whole calendar days from today to a due date already known to be valid. Split out from `daysUntil` so the
+ *  engine, which builds its own date, never has to route through a parse that can fail. */
+function daysUntilDate(due: Date, now: Date = new Date()): number {
+  const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  return daysBetween(today, due);
+}
+
 /**
- * Whole calendar days from today until `isoDay`. 0 means "due today", negative means overdue.
+ * Whole calendar days from today until `isoDay`. 0 means "due today", negative means overdue, and NULL means
+ * the stored date could not be read at all.
  *
  * "Today" is the user's LOCAL calendar day, then compared as a calendar day — never as an instant. The mock
  * did `Math.ceil((utcMidnight - Date.now()) / 86400000)`, which crosses zero at 04:00 Gulf time on the due
  * date and printed OVERDUE for the whole working day the filing was actually due.
+ *
+ * The null matters. This returned 0 on a parse failure — the same value that means "due today" — so an
+ * unreadable date rendered as an urgent red "Due today" badge: a deadline fabricated out of a bug. Neither
+ * event-date input bounds the year, so a years-based rule on a far-future date produces `10005-12-31`, which
+ * the four-digit `ISO_DAY` pattern rejects. A sentinel that collides with a real, meaningful value is not a
+ * sentinel; callers must render the unknown case as unknown.
  */
-export function daysUntil(isoDay: string, now: Date = new Date()): number {
+export function daysUntil(isoDay: string, now: Date = new Date()): number | null {
   const due = parseIsoDay(isoDay);
-  if (!due) return 0;
-  const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-  return daysBetween(today, due);
+  if (!due) return null;
+  return daysUntilDate(due, now);
 }
 
 /** Urgency band for a due date, so the badge colour, the icon and the wording all come from one decision.
  *  `overdue` is its own band rather than a negative `soon`: a passed deadline is a different thing to say,
  *  not a more urgent shade of the same thing. */
-export type Urgency = "overdue" | "today" | "soon" | "near" | "later";
+export type Urgency = "overdue" | "today" | "soon" | "near" | "later" | "unknown";
 
-export function urgencyOf(daysRemaining: number): Urgency {
+export function urgencyOf(daysRemaining: number | null): Urgency {
+  // A date we could not read is its own band. It must never share one with "due today", which is what the
+  // old 0-sentinel made it — see `daysUntil`.
+  if (daysRemaining === null || !Number.isFinite(daysRemaining)) return "unknown";
   if (daysRemaining < 0) return "overdue";
   if (daysRemaining === 0) return "today";
   if (daysRemaining < 7) return "soon";
@@ -503,6 +547,10 @@ export function urgencyClasses(u: Urgency): string {
     case "soon":
     case "near":
       return "text-amber-900 bg-amber-50 border-amber-300 dark:text-amber-200 dark:bg-amber-950/50 dark:border-amber-900";
+    // Neutral, NOT the green default. Green on this page means "there is time", which is a claim — and the
+    // one thing an unreadable date cannot support.
+    case "unknown":
+      return "text-muted-foreground bg-muted border-border";
     default:
       return "text-green-900 bg-green-50 border-green-300 dark:text-green-200 dark:bg-green-950/50 dark:border-green-900";
   }
@@ -564,13 +612,18 @@ export function localizedRuleTitle(
   return rule.titleEn || rule.titleAr || "";
 }
 
-/** A firm rule row as the page selects it. */
+/** A firm rule row as the page selects it.
+ *
+ *  `description`/`description_ar` are NOT here, and are no longer selected. 00031 B added both columns
+ *  (2000 characters each) and nothing ever produced or consumed them: no editor field, no payload key, no
+ *  renderer, and `DisplayRule` has no description at all — yet every firm-rules load pulled them. Dropped
+ *  from the read rather than wired up, because a rule's text and its citation already carry the meaning and
+ *  a third free-text field with no UI is a schema promise the product does not keep. The columns remain in
+ *  the database; adding them back to a select is one line if a description field is ever designed. */
 export interface CourtRuleRow {
   id: string;
   title: string;
   title_ar: string | null;
-  description: string | null;
-  description_ar: string | null;
   citation: string | null;
   source_url: string | null;
   jurisdiction: string;
@@ -625,6 +678,21 @@ export interface CourtRuleCalcRow {
  */
 export const DEADLINE_SOURCE_FEATURE = "court_rules";
 
+/**
+ * ⚠️ The key deliberately does NOT include the period or the computed due date, and that has a consequence
+ * the caller must handle.
+ *
+ * A rule's identity survives an edit of its content: a firm rule's key is its row UUID, and a built-in's is
+ * a catalogue literal that a period correction ships unchanged. So when a rule is corrected from 30 days to
+ * 60 and re-attached to the same case with the same event date, the key is identical, the unique index
+ * refuses the insert with 23505, and the case keeps the OLD due date.
+ *
+ * Putting the due date in the key would make that a second row instead — two deadlines for one obligation,
+ * the stale one still wrong and now also unexplained. The obligation really is "this rule, from this event",
+ * so the key is right and the CALLER owes the repair: on 23505 it must compare the stored due date with the
+ * computed one and UPDATE when they differ, rather than reporting "already there". See the attach handler in
+ * court-rules/page.tsx.
+ */
 export function deadlineSourceKey(ruleKey: string, eventDate: string): string {
   return `${ruleKey}@${eventDate}`;
 }
@@ -638,8 +706,12 @@ export function deadlineSourceKey(ruleKey: string, eventDate: string): string {
 export const MAX_FIRM_RULES = 500;
 
 /** Explicit bound on the firm-rules read, for the reason every other list in this codebase carries one:
- *  without it PostgREST applies its own `db-max-rows` and truncates SILENTLY — no error, no flag. */
-export const FIRM_RULES_FETCH_LIMIT = 500;
+ *  without it PostgREST applies its own `db-max-rows` and truncates SILENTLY — no error, no flag.
+ *
+ *  Equal to MAX_FIRM_RULES on purpose: the cap means a complete list is at most this long. The readers ask
+ *  for one MORE than the limit they are given and slice, so "I received a full page" and "there is more"
+ *  stay distinguishable — comparing `rows.length >= limit` conflates them. */
+export const FIRM_RULES_FETCH_LIMIT = MAX_FIRM_RULES;
 
 /** Explicit bound on the calculation-history read. */
 export const CALCS_FETCH_LIMIT = 50;
@@ -652,9 +724,9 @@ export const CASE_DEADLINES_FETCH_LIMIT = 200;
 // ---------------------------------------------------------------------------------------------
 
 /**
- * SQLSTATEs raised by 00031's triggers. The CODE is the contract; the English message travelling with it is
- * for the server log, never the user — it cannot be localized, and a wording tweak in the migration must not
- * change what a lawyer reads.
+ * SQLSTATEs raised by this feature's triggers — CR001 and CR002 in 00031 F, CR003 in 00032. The CODE is the
+ * contract; the English message travelling with it is for the server log, never the user — it cannot be
+ * localized, and a wording tweak in the migration must not change what a lawyer reads.
  */
 export const COURT_RULE_ERROR_CODES = {
   tooManyRules: "CR001",
@@ -662,6 +734,8 @@ export const COURT_RULE_ERROR_CODES = {
   /** A calculation was inserted without naming the rule it came from (00032). Not reachable from the UI —
    *  the page always sends one of the two id columns — so this is a direct-API guard. */
   calcRuleMissing: "CR003",
+  /** One case has reached the maximum number of attached deadlines (00033 C, 500 per case). */
+  tooManyDeadlines: "CR004",
 } as const;
 
 /** Map a Postgres/PostgREST error code to a key in the `courtRules` namespace. Returns null when there is no
@@ -670,8 +744,13 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
   switch (code) {
     case COURT_RULE_ERROR_CODES.tooManyRules:
       return "errorTooManyRules";
+    // Kept mapped although 00033 B made the history cap self-relieving, so this is no longer raised by
+    // ordinary use. A code that stops being reachable is not a code that stops being possible: an older
+    // database still carries 00031's rejecting version of the trigger.
     case COURT_RULE_ERROR_CODES.tooManyCalcs:
       return "errorTooManyCalcs";
+    case COURT_RULE_ERROR_CODES.tooManyDeadlines:
+      return "errorTooManyDeadlines";
     case COURT_RULE_ERROR_CODES.calcRuleMissing:
       return "errorInvalid";
     // A CHECK constraint refused the row. The page validates the same rules first, so reaching this means
@@ -682,42 +761,27 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
     // deadline they asked for is on the case. The caller reports success and says it was already there.
     case "23505":
       return "errorDuplicate";
-    // The migration has not been applied: a missing column (42703 / PGRST204), table (PGRST205) or function
-    // (42883 / PGRST202). A PERMANENT operator fault — telling the user to "try again shortly" sends them
-    // into a retry loop over a schema that will never heal on its own (the §9 lesson).
-    case "42703":
-    case "PGRST204":
-    case "PGRST205":
-    case "42883":
-    case "PGRST202":
-      return "errorMigrationRequired";
-    // Transient and genuinely retryable, which is the opposite advice to the case above.
-    case "40P01":
-    case "40001":
-      return "errorRetry";
+    // Everything else falls through to `sharedDbErrorKey`: the migration-required codes (42703 / PGRST204 /
+    // PGRST205 / 42883 / PGRST202), the not-permitted one (42501) and the genuinely retryable ones (40P01 /
+    // 40001) mean the same thing in every feature, so they are stated once rather than copied here. This
+    // table is only for what is specific to court rules.
     default:
       return null;
   }
 }
 
-/** The minimum of next-intl's translator this module needs, typed structurally so it stays free of a
- *  React/next-intl import (the §5 pattern). */
-export type Translator = {
-  (key: string, values?: Record<string, string | number | Date>): string;
-  has: (key: string) => boolean;
-};
-
-/** Turn a Postgres/PostgREST error into copy a lawyer can act on. `t.has` guards the lookup so a namespace
- *  missing a key renders the fallback rather than next-intl's raw key path. */
+/** Turn a Postgres/PostgREST error into copy a lawyer can act on. The court-rules codes are mapped here;
+ *  everything shared with the rest of the app (migration-required, not-permitted, retryable) comes from
+ *  `sharedDbErrorKey`, so a gap in one feature's table cannot exist in only one feature. */
 export function friendlyRuleError(
   err: { code?: string | null; message?: string } | null | undefined,
   t: Translator,
-  fallbackKey: "errorSave" | "errorLoad" = "errorSave"
+  /** A key in the `courtRules` namespace. Not narrowed to the two generic ones: the calculate path's
+   *  fallback is `calcNotSaved`, which says the answer survived even though the history row did not — a
+   *  different and more useful thing than "could not save". */
+  fallbackKey: string = "errorSave"
 ): string {
-  const key = err ? courtRuleErrorKey(err.code) : null;
-  if (key && t.has(key)) return t(key);
-  if (t.has(fallbackKey)) return t(fallbackKey);
-  return err?.message ?? "";
+  return friendlyDbError(err, t, courtRuleErrorKey, fallbackKey);
 }
 
 /**
@@ -735,5 +799,40 @@ export function isSafeSourceUrl(url: string | null | undefined): boolean {
     return parsed.protocol === "https:" || parsed.protocol === "http:";
   } catch {
     return false;
+  }
+}
+
+/**
+ * The form of a source URL that the DATABASE will accept, or null if there is none.
+ *
+ * `isSafeSourceUrl` above answers a different question — "is this safe to render as a link?" — and it is
+ * deliberately more permissive, because it also judges rows written before 00031's constraint existed.
+ * This one is for the WRITE path, and it has to agree with 00031 B exactly:
+ *
+ *     source_url ~ '^https?://[^[:space:]]+$'
+ *
+ * Postgres `~` is CASE-SENSITIVE and rejects whitespace anywhere. `new URL()` is neither: it lowercases the
+ * scheme and percent-encodes spaces, so `HTTPS://www.difccourts.ae/rules` — the form you get from copying a
+ * link out of many browsers — passed the client check and was then refused by the database with 23514,
+ * surfacing as "Something in that rule is not valid. Check what you entered.", with no field named. The
+ * purpose-built `errorBadUrl` copy was the message that could never fire.
+ *
+ * Returning the PARSED form rather than a yes/no is what makes the two agree: the caller stores this string,
+ * so the scheme is already lowercased and the whitespace already encoded by the time Postgres sees it.
+ */
+export function normalizeSourceUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const normalized = parsed.toString();
+    // `new URL` encodes spaces in the path and query, but not every whitespace form in every position —
+    // check the finished string against the constraint's own condition rather than trusting the parser.
+    if (/\s/.test(normalized)) return null;
+    return normalized;
+  } catch {
+    return null;
   }
 }
