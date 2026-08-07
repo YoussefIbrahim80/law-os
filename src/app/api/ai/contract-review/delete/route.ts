@@ -4,16 +4,19 @@
 // uploaded file is no longer referenced by any other review — also removes the Storage object + documents
 // row, since Postgres FKs cannot reach Supabase Storage. RLS scopes every read/write to the caller's
 // tenant; the service-role client is used ONLY for the Storage object + documents delete, and only after
-// an RLS read confirms the document belongs to the caller's tenant + lives under the contracts/ prefix.
+// an RLS read confirms the document belongs to the caller's tenant AND its stored path validates as a
+// complete §8 object key sitting in that same tenant's folder (@/lib/storage-key — a prefix check is not
+// enough, and the module explains why at length).
 
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
 import { log, newRequestId } from "@/lib/log";
 import { recordAudit } from "@/lib/ai/usage";
+import { CONTRACTS_BUCKET, parseContractObjectKey } from "@/lib/storage-key";
 
 export const runtime = "nodejs";
-const BUCKET = "contracts";
+const BUCKET = CONTRACTS_BUCKET;
 
 export async function POST(request: NextRequest) {
   const rid = newRequestId();
@@ -67,23 +70,35 @@ export async function POST(request: NextRequest) {
         .select("storage_path, tenant_id")
         .eq("id", documentId)
         .maybeSingle();
-      const storagePath = (doc as { storage_path?: string; tenant_id?: string } | null)?.storage_path ?? "";
-      const rowTenant = (doc as { tenant_id?: string } | null)?.tenant_id ?? "";
-      // Only erase a §8-uploaded object under the caller's own tenant prefix (mirrors the download-route
-      // tenant binding); never touch a legacy/seeded or cross-tenant path.
-      if (doc && storagePath.startsWith(`${BUCKET}/`)) {
-        const objectKey = storagePath.slice(BUCKET.length + 1);
-        if (rowTenant && objectKey.split("/")[0] === rowTenant) {
-          try {
-            const service = createServiceClient();
-            const { error: rmErr } = await service.storage.from(BUCKET).remove([objectKey]);
-            if (rmErr) log.error("delete_review_object_remove_failed", { rid, objectKey, err: rmErr.message });
-            const { error: docDelErr } = await supabase.from("documents").delete().eq("id", documentId);
-            if (docDelErr) log.error("delete_review_document_row_failed", { rid, code: docDelErr.code });
-          } catch (e) {
-            log.error("delete_review_service_init_failed", { rid, err: e instanceof Error ? e.message : String(e) });
-          }
+      // Only erase a §8-uploaded object that is genuinely ours to erase. The path is validated as a WHOLE
+      // KEY (same rule as the download route, from the one shared module) rather than by its leading
+      // segment: storage_path is writable by any tenant member through PostgREST, and the client doing the
+      // removal is the service-role one, so a first-segment check saying "starts in your folder" was never
+      // the same statement as "is your object" — `contracts/<caller>/../<victim>/<uuid>.pdf` satisfies the
+      // former. `storage.remove()` puts its paths in the request BODY, so unlike the download route this
+      // call is not traversable today, but the guard was wrong here too and the reason it is harmless is a
+      // detail of the SDK we neither own nor control. A malformed or foreign path now simply fails the
+      // match and we touch nothing, which is the safe direction: a review can be erased without us
+      // deleting a file we could not identify.
+      const row = doc as { storage_path?: string | null; tenant_id?: string | null } | null;
+      const key = parseContractObjectKey(row?.storage_path, row?.tenant_id);
+      // A missing row yields reason "empty" from the parse above, so `ok` already implies `doc` — there is
+      // no separate null check to keep in step.
+      if (key.ok) {
+        try {
+          const service = createServiceClient();
+          const { error: rmErr } = await service.storage.from(BUCKET).remove([key.objectKey]);
+          if (rmErr) log.error("delete_review_object_remove_failed", { rid, objectKey: key.objectKey, err: rmErr.message });
+          const { error: docDelErr } = await supabase.from("documents").delete().eq("id", documentId);
+          if (docDelErr) log.error("delete_review_document_row_failed", { rid, code: docDelErr.code });
+        } catch (e) {
+          log.error("delete_review_service_init_failed", { rid, err: e instanceof Error ? e.message : String(e) });
         }
+      } else if (key.reason !== "empty" && key.reason !== "not_contracts") {
+        // Not an error the caller can act on — the review itself is already deleted and the response is
+        // still 200 — but a §8-shaped path that fails validation is either corruption or a planted row,
+        // and ops should be able to see that it happened.
+        log.warn("delete_review_storage_path_rejected", { rid, documentId, reason: key.reason });
       }
     }
   }

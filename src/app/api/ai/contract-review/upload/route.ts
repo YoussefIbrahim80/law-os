@@ -6,6 +6,11 @@
 // a tenant-prefixed path and is only ever reachable through the download route, which re-checks the
 // caller can see the documents row (RLS) before signing a URL.
 //
+// That arrangement puts the whole weight of tenant separation on the SHAPE of the key, since nothing in
+// Storage itself is enforcing anything — which is why the key is minted (below) and validated (in the
+// read routes) by the single shared rule in @/lib/storage-key, and why the database carries the same
+// rule as a CHECK constraint. A key here is an opaque identifier, never a path to be walked.
+//
 // The SERVICE-ROLE client (bypasses RLS) writes the object + the row, so tenant_id and uploaded_by are
 // stamped EXPLICITLY from the authenticated caller (the set_tenant_id trigger can't fire without an
 // auth.uid()). The caller's own tenant is resolved via the RLS client's get_user_tenant_id() RPC.
@@ -14,11 +19,12 @@ import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
 import { log, newRequestId } from "@/lib/log";
+import { buildContractStoragePath, contractStoragePath, CONTRACTS_BUCKET } from "@/lib/storage-key";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const BUCKET = "contracts";
+const BUCKET = CONTRACTS_BUCKET;
 const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
 const EXT_CONTENT_TYPE: Record<string, string> = {
   pdf: "application/pdf",
@@ -137,8 +143,25 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: "Storage is unavailable.", code: "storage_unavailable" }, { status: 502 });
   }
 
-  const objectKey = `${tenantId}/${crypto.randomUUID()}.${ext}`;
-  const storagePath = `${BUCKET}/${objectKey}`;
+  // Mint the key through the SAME module the download + delete routes validate with, and mint it there
+  // rather than by string concatenation here. This route is the only writer of storage_path anywhere in
+  // the product, so it is the one place where the writer's idea of a legal key and the readers' idea of
+  // one could quietly drift apart — and a drift means rows this route happily creates that every reader
+  // then refuses to serve, discovered by a user rather than by us. buildContractStoragePath composes the
+  // key and runs it back through the readers' validator, so the disagreement fails here, at upload time.
+  // Migration 00035's CHECK constraint holds the same shape at the database, which is what makes this a
+  // consistency guarantee rather than a convention.
+  const key = buildContractStoragePath(tenantId, ext);
+  if (!key.ok) {
+    // Unreachable in normal operation: ext is already restricted to the EXT_CONTENT_TYPE keys above and
+    // tenantId came from get_user_tenant_id(), so the only way here is a tenant id that is not a canonical
+    // UUID — which would mean something is wrong upstream, not with this request. Refuse rather than store
+    // a path no reader will accept.
+    log.error("upload_object_key_invalid", { rid, reason: key.reason });
+    return Response.json({ error: "Could not store the file.", code: "upload_failed" }, { status: 502 });
+  }
+  const objectKey = key.objectKey;
+  const storagePath = contractStoragePath(key);
   const bytes = await file.arrayBuffer();
 
   const { error: upErr } = await service.storage

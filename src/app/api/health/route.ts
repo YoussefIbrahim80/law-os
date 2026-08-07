@@ -85,6 +85,31 @@ async function probe(): Promise<Body> {
     // lockdown in both directions.
     court_rules_00031: false,
     court_rules_behaviour_00031: false,
+    // 00034 rewrites handle_new_user() so the signup trigger stops trusting client-supplied
+    // raw_user_meta_data for tenant_id, role and permissions. Nothing about that fix is visible to a table or
+    // column probe: it is a FUNCTION BODY, and the table it writes to (`profiles`) is unchanged in shape
+    // before and after. The probe therefore has to assert behaviour — signup_trigger_hardened() answers
+    // whether the deployed body is the hardened one, not whether the trigger merely exists. That distinction
+    // is the whole point here: the vulnerable version and the fixed version are indistinguishable from the
+    // outside, so an existence check would have reported green for the entire window in which any anonymous
+    // caller could sign up with { tenant_id, role: 'admin' } and be handed a firm-admin identity inside an
+    // existing tenant. Note also that this is 00034 and NOT the older 00004, which hardens the same function
+    // but lives only on the sibling harden-signup branch — a database migrated from this stack alone never
+    // saw it, so the check must not be satisfied by 00004's presence.
+    signup_hardened_00034: false,
+    // 00035 stops a Storage object being bound to a tenant by string-prefix comparison on an attacker-writable
+    // `documents.storage_path`. Its enforcement is a REVOKE of INSERT/UPDATE on `documents` from anon and
+    // authenticated (the path is only ever written by the service client) plus a tightened path constraint —
+    // and a REVOKE is the single least visible kind of migration there is. No column appears, no column
+    // disappears, and a head count on `documents` succeeds identically whether the grant is still there or
+    // not. documents_storage_path_locked_down() asserts the privilege state itself.
+    //
+    // Both of the above assert BEHAVIOUR rather than existence, and on this branch that is not a stylistic
+    // preference. court_rules_migrations_ok() was defined in two files at once; re-running the earlier one
+    // silently reinstalled the older body, and the probe went on reporting green while the object it was
+    // meant to vouch for had been reverted underneath it. A probe that only proves an object EXISTS cannot
+    // tell you which version of it exists. These two ask the database what it will actually do.
+    documents_lockdown_00035: false,
   };
   try {
     const service = createServiceClient();
@@ -114,6 +139,8 @@ async function probe(): Promise<Body> {
       onboardingReadiness,
       courtRules,
       courtRulesBehaviour,
+      signupHardened,
+      documentsLockdown,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -134,6 +161,12 @@ async function probe(): Promise<Body> {
         // its presence proves nothing — period_unit is a column only 00031 adds.
         service.from("court_rules").select("period_unit", { head: true, count: "exact" }).limit(1),
         service.rpc("court_rules_migrations_ok"),
+        // A TRIGGER-BODY probe. There is no column to select and no table to count: the fix is entirely
+        // inside handle_new_user(), and the vulnerable and hardened versions have identical outward shape.
+        service.rpc("signup_trigger_hardened"),
+        // A GRANT probe, like profiles_lockdown_00028 above and for the same reason: 00035's protection is a
+        // REVOKE, which changes nothing a head count can observe.
+        service.rpc("documents_storage_path_locked_down"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -148,6 +181,11 @@ async function probe(): Promise<Body> {
     migrations.onboarding_readiness_00029 = !onboardingReadiness.error && onboardingReadiness.data === true;
     migrations.court_rules_00031 = !courtRules.error;
     migrations.court_rules_behaviour_00031 = !courtRulesBehaviour.error && courtRulesBehaviour.data === true;
+    // Same shape as every other behavioural probe: an error (the function does not exist yet, so the
+    // migration has not been applied) and a non-true result (it exists but reports the protection is NOT in
+    // force) are both "not migrated". Neither is allowed to read as green.
+    migrations.signup_hardened_00034 = !signupHardened.error && signupHardened.data === true;
+    migrations.documents_lockdown_00035 = !documentsLockdown.error && documentsLockdown.data === true;
   } catch {
     checks.db = false;
   }
