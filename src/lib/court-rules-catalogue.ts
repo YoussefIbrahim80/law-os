@@ -317,10 +317,13 @@ const DUBAI: readonly BuiltInRule[] = [
     key: "dubai/d17",
     jurisdiction: "dubai",
     category: "service",
+    // Twin of abudhabi/a2, which carries the reasoning for the shared category and the shared wording.
+    // Both entries state ONE federal provision, so every field here except `key` and `jurisdiction` has to
+    // change in both of them or in neither.
     titleEn:
-      "The period between service and the date fixed for appearance is 10 working days, reducible to 3 where necessary (24 hours in urgent actions); a shortfall adjourns the hearing rather than voiding it",
+      "The period between service and the date fixed for appearance before the Case Management Office or the competent court is 10 working days, reducible to 3 where necessary (24 hours in urgent actions); a short period is not a nullity, but the party served may ask for the hearing to be adjourned to complete it",
     titleAr:
-      "ميعاد الحضور أمام مكتب إدارة الدعوى أو المحكمة المختصة عشرة أيام عمل، ويجوز إنقاصه إلى ثلاثة أيام عمل عند الضرورة (وأربع وعشرين ساعة في الدعاوى المستعجلة)، ولا يترتب على مخالفته بطلان بل تأجيل الجلسة لاستكمال الميعاد",
+      "ميعاد الحضور أمام مكتب إدارة الدعوى أو المحكمة المختصة عشرة أيام عمل، ويجوز إنقاصه إلى ثلاثة أيام عمل عند الضرورة (وأربع وعشرين ساعة في الدعاوى المستعجلة)، ولا يترتب البطلان على عدم مراعاة هذا الميعاد، وللمعلن إليه أن يطلب تأجيل الجلسة لاستكماله",
     citation:
       "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46(1) (see also Art. 46(2)–(4))",
     sourceUrl: CPL_2022,
@@ -591,15 +594,30 @@ const ABU_DHABI: readonly BuiltInRule[] = [
   {
     key: "abudhabi/a2",
     jurisdiction: "abudhabi",
-    category: "filing",
+    category: "service",
     titleEn:
-      "The period between service and the date fixed for appearance is 10 working days, reducible to 3 where necessary (24 hours in urgent actions)",
+      "The period between service and the date fixed for appearance before the Case Management Office or the competent court is 10 working days, reducible to 3 where necessary (24 hours in urgent actions); a short period is not a nullity, but the party served may ask for the hearing to be adjourned to complete it",
     titleAr:
-      "ميعاد الحضور أمام مكتب إدارة الدعوى أو المحكمة المختصة عشرة أيام عمل، ويجوز إنقاصه إلى ثلاثة أيام عمل عند الضرورة (وأربع وعشرين ساعة في الدعاوى المستعجلة)",
+      "ميعاد الحضور أمام مكتب إدارة الدعوى أو المحكمة المختصة عشرة أيام عمل، ويجوز إنقاصه إلى ثلاثة أيام عمل عند الضرورة (وأربع وعشرين ساعة في الدعاوى المستعجلة)، ولا يترتب البطلان على عدم مراعاة هذا الميعاد، وللمعلن إليه أن يطلب تأجيل الجلسة لاستكماله",
     // Same federal provision as dubai/d17 and it must read identically: Abu Dhabi, Dubai and Sharjah are
     // three tabs over ONE Civil Procedure Law, so a provision that says different things in different tabs
-    // is a visible product defect, not a jurisdictional nuance.
-    citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46(1)",
+    // is a visible product defect, not a jurisdictional nuance. For a while it did exactly that — this entry
+    // was filed under "filing" while d17 was filed under "service", and AttachToCaseDialog writes
+    // `deadline_type: rule.category`, so one obligation was stored on a matter under two different
+    // classifications depending on nothing but which tab the lawyer happened to be looking at when they
+    // attached it.
+    //
+    // The category is `service`, and deliberately so even though Art. 46 sits in the chapter headed
+    // رفع الدعوى وقيدها, filing and registration of the claim. Where a provision sits in the statute is not
+    // this product's taxonomy. The tab is labelled "Filing deadlines" / "مواعيد التقديم", every other rule
+    // under it is a date by which a party must LODGE something, and Art. 46(1) requires nothing to be filed
+    // by anybody. What it fixes is how much notice service has to give: the period runs from service, leave
+    // to shorten it is served on the opponent together with the claim statement (Art. 46(3)), and the only
+    // person Art. 46(4) gives a remedy to is المعلن إليه, the party served. Filing it beside the appeal and
+    // cassation periods would also misstate the risk, because those are preclusive and Art. 46(4) says in
+    // terms that a short appearance period is not a nullity at all.
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46(1) (see also Art. 46(2)–(4))",
     sourceUrl: CPL_2022,
     period: { value: 10, unit: "working_days" },
     verification: "primary",
@@ -620,12 +638,17 @@ const ABU_DHABI: readonly BuiltInRule[] = [
   {
     key: "abudhabi/a4",
     jurisdiction: "abudhabi",
-    category: "filing",
+    category: "service",
+    // Art. 46(2), so the sibling of abudhabi/a2 and dubai/d17 rather than a separate rule — see the comment
+    // on a2 for why every one of them is `service` and not `filing`. It earns its own entry because it
+    // computes a different date: the calculator needs 24 hours, and a2's 10 working days would be wrong in
+    // an urgent action.
     titleEn:
-      "In urgent actions the period to appear is 24 hours from service, reducible to one hour in case of necessity — this is the respondent's notice period, not a guarantee of a hearing within 24 hours",
+      "In urgent actions the period to appear is 24 hours from service, reducible by leave of the judge to not less than one hour where the opponent is served in person, except in maritime actions — this is the respondent's notice period, not a guarantee of a hearing within 24 hours",
     titleAr:
-      "في الدعاوى المستعجلة يكون ميعاد الحضور أربعًا وعشرين ساعة من تاريخ الإعلان، ويجوز تخفيضه إلى ساعة واحدة عند الضرورة، وهو ميعاد إعلان المدعى عليه لا التزام بعقد الجلسة خلال هذه المدة",
-    citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46",
+      "في الدعاوى المستعجلة يكون ميعاد الحضور أربعًا وعشرين ساعة من تاريخ الإعلان، ويجوز إنقاصه بإذن القاضي إلى ما لا يقل عن ساعة بشرط أن يقع الإعلان للخصم نفسه، وذلك في غير الدعاوى البحرية، وهو ميعاد إعلان المدعى عليه لا التزام بعقد الجلسة خلال هذه المدة",
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46(2) (leave to reduce: Art. 46(3))",
     sourceUrl:
       "https://u.ae/en/information-and-services/justice-safety-and-the-law/litigation-procedures/civil-cases-",
     period: { value: 24, unit: "hours" },
