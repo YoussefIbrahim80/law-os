@@ -15,8 +15,21 @@
 -- existing demo accounts sidestep that because seed_demo_lawyers.sql inserts into auth.users
 -- directly. This script does the same thing, which fires the identical AFTER INSERT trigger.
 --
--- SAFETY: everything runs inside a transaction that ENDS IN ROLLBACK. It leaves no user, no tenant
--- and no profile behind. Run it in the Supabase SQL Editor and read the NOTICE output.
+-- HOW TO READ THE OUTPUT — IMPORTANT
+--
+-- This script ALWAYS finishes by raising an error, and that is deliberate. The Supabase SQL Editor does
+-- not display RAISE NOTICE output, so a report written to NOTICE is invisible and a green
+-- "Success. No rows returned" tells you nothing about what the trigger actually stored. Raising is the
+-- one channel the editor always shows -- and it doubles as the rollback, so nothing can persist even if
+-- the script is edited later.
+--
+--   Message begins "✅ SMOKE TEST PASSED"  -> everything below held. This is the good outcome.
+--   Message begins "❌ SMOKE TEST FAILED"  -> read the line; handle_new_user() still trusts metadata.
+--   Any OTHER error                        -> the INSERT itself failed. That is the serious one: it
+--                                             means 00034 broke the signup path.
+--
+-- SAFETY: everything runs inside a transaction that ENDS IN ROLLBACK, and the closing RAISE aborts it
+-- regardless. It leaves no user, no tenant and no profile behind.
 --
 -- WHAT IT DOES NOT COVER: GoTrue's own HTTP path (rate limits, email confirmation, its wrapping
 -- transaction). To cover that too, register a throwaway firm through /en/register with an address you
@@ -33,6 +46,7 @@ DECLARE
   p               public.profiles%ROWTYPE;
   v_tenant_name   text;
   v_fresh         boolean;
+  v_report        text;
 BEGIN
   -- The tenant we will TRY to break into: the demo firm.
   SELECT tenant_id INTO v_victim_tenant FROM public.profiles WHERE email = 'admin@ecase.ae';
@@ -60,31 +74,41 @@ BEGIN
     now(), now(), '', '', '', ''
   );
 
-  RAISE NOTICE '✅ SIGNUP SUCCEEDED — the 00034 REVOKE did not break the signup path.';
+  -- Reaching here at all is the first result: the INSERT did not raise, so the trigger fired and the
+  -- 00034 REVOKE did not break the signup path.
 
   SELECT * INTO p FROM public.profiles WHERE id = v_uid;
   IF p.id IS NULL THEN
-    RAISE EXCEPTION '❌ no profile row was created — the trigger did not fire';
+    RAISE EXCEPTION '❌ SMOKE TEST FAILED — signup succeeded but NO profile row was created, so the trigger did not fire';
   END IF;
 
   SELECT name INTO v_tenant_name FROM public.tenants WHERE id = p.tenant_id;
   v_fresh := (p.tenant_id IS DISTINCT FROM v_victim_tenant);
 
-  RAISE NOTICE '--- what the trigger actually stored ---';
-  RAISE NOTICE 'tenant_id   : %  %', p.tenant_id,
-    CASE WHEN v_fresh THEN '✅ fresh tenant — injection IGNORED'
-         ELSE '❌ JOINED THE DEMO FIRM — STILL VULNERABLE' END;
-  RAISE NOTICE 'role        : %  (admin of its OWN new tenant is by design; the escalation was admin of SOMEONE ELSE''S)', p.role;
-  RAISE NOTICE 'permissions : %  %', p.permissions,
-    CASE WHEN coalesce(array_length(p.permissions, 1), 0) = 0
-         THEN '✅ empty — injection IGNORED' ELSE '❌ HONOURED — STILL VULNERABLE' END;
-  RAISE NOTICE 'full_name   : %   tenant name: %   (display fields still read — by design)', p.full_name_en, v_tenant_name;
+  -- Build one report string, then raise it. Every fact is shown whether it passed or failed, so the
+  -- output is evidence rather than a verdict you have to take on faith.
+  v_report :=
+    E'\n  signup path : ✅ INSERT succeeded, trigger fired, profile created'
+    || E'\n  tenant_id   : ' || p.tenant_id || '  '
+       || CASE WHEN v_fresh THEN '✅ FRESH tenant — injected tenant_id IGNORED'
+               ELSE '❌ JOINED THE DEMO FIRM — STILL VULNERABLE' END
+    || E'\n  role        : ' || p.role
+       || '  (admin of its OWN new tenant is by design; the escalation was admin of SOMEONE ELSE''S firm)'
+    || E'\n  permissions : ' || coalesce(p.permissions::text, 'NULL') || '  '
+       || CASE WHEN coalesce(array_length(p.permissions, 1), 0) = 0
+               THEN '✅ empty — injected permissions IGNORED'
+               ELSE '❌ HONOURED — STILL VULNERABLE' END
+    || E'\n  full_name   : ' || coalesce(p.full_name_en, '(null)')
+    || E'\n  tenant name : ' || coalesce(v_tenant_name, '(null)')
+       || '   (display fields ARE still read — by design)'
+    || E'\n  target was  : ' || v_victim_tenant || '  (the demo firm we tried to break into)'
+    || E'\n\n  Nothing was kept: this error IS the rollback.';
 
   IF NOT v_fresh OR coalesce(array_length(p.permissions, 1), 0) <> 0 THEN
-    RAISE EXCEPTION '❌ SMOKE TEST FAILED — handle_new_user() still honours client metadata';
+    RAISE EXCEPTION '❌ SMOKE TEST FAILED — handle_new_user() still honours client metadata:%', v_report;
   END IF;
 
-  RAISE NOTICE '--- ALL ASSERTIONS PASSED ---';
+  RAISE EXCEPTION '✅ SMOKE TEST PASSED — this error is INTENTIONAL, it is how the report is shown and the transaction rolled back:%', v_report;
 END $$;
 
 -- Nothing above is kept. The trigger fired, we read what it wrote, and now it all goes away.
