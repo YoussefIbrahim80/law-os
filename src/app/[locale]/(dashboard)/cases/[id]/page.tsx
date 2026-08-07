@@ -19,6 +19,7 @@ import {
 import {
   CASE_DEADLINES_FETCH_LIMIT,
   daysUntil,
+  friendlyRuleError,
   urgencyClasses,
   urgencyOf,
   type CaseDeadlineRow,
@@ -110,6 +111,9 @@ export default function CaseDetailPage() {
    *  ascending, so the rows dropped are the FURTHEST-OUT filing windows: precisely the ones a lawyer
    *  scrolling to the bottom would read as "nothing after this". */
   const [deadlinesTruncated, setDeadlinesTruncated] = useState(false);
+  /** The Deadlines tab is re-reading ITSELF. Deliberately not the page-level `loading`: see
+   *  `reloadDeadlines` for why this tab must never take the page's spinner. */
+  const [deadlinesReloading, setDeadlinesReloading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -121,7 +125,45 @@ export default function CaseDetailPage() {
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [deadlineError, setDeadlineError] = useState<string | null>(null);
+  /** Which tab is open, held HERE rather than inside `<Tabs>` as a `defaultValue`.
+   *
+   *  The page returns a bare spinner while `loading`, which unmounts the tabs; an uncontrolled `<Tabs>`
+   *  remembers nothing across that and remounts on its default, silently moving the reader to Overview. This
+   *  component is not the thing that unmounts — only its output changes — so a `useState` up here survives
+   *  every such reload and puts the reader back where they were. The sibling /court-rules page drives its
+   *  jurisdiction tabs the same way. */
+  const [tab, setTab] = useState("overview");
   const { message: announcement, announce } = useAnnouncer();
+
+  /**
+   * The deadlines read on its own, resolving rather than rejecting.
+   *
+   * Extracted because TWO paths now produce this tab's contents — the whole-page load below, and the tab's
+   * own Retry button — and a hand-written second copy is precisely how one call site keeps the truncation
+   * flag and the failure beacon while the other quietly drops them. That is the same mistake this branch has
+   * already shipped through a second path four times, so the read has one implementation and both callers
+   * take it.
+   *
+   * It resolves with an `ok` flag instead of throwing: `getCaseDeadlines` throws, and the page load folds
+   * this into a `Promise.all` inside a blanket try/catch, so an unwrapped rejection would blank an otherwise
+   * healthy case page over one secondary tab. The tab reports its own failure instead.
+   */
+  const fetchDeadlines = useCallback(
+    () =>
+      getCaseDeadlines(supabase, id, CASE_DEADLINES_FETCH_LIMIT)
+        .then((r) => ({ ok: true as const, rows: r.rows, truncated: r.truncated }))
+        // BIND the error. The catch took no parameter at all, so the PostgREST code and message were
+        // gone at this point — no beacon could be sent, and a permanent fault (a revoked grant, an RLS
+        // change, a schema-cache miss after 00031) was indistinguishable from a transient one. Every
+        // user of an affected firm would see the red line on every case while /api/log/client-error
+        // recorded ZERO events. /api/health does not cover it either: it reads with the service client,
+        // which bypasses both the `authenticated` grants and RLS.
+        .catch((err) => {
+          reportClientError("court_rules", "load", err as { code?: string; message?: string });
+          return { ok: false as const, rows: [] as CaseDeadlineRow[], truncated: false };
+        }),
+    [supabase, id]
+  );
 
   // Split into fetch (reads, writes no state) and apply (writes state, reads nothing) so the mount effect's
   // body performs no state update at all. React 19's react-hooks/set-state-in-effect flags ANY call in an
@@ -146,21 +188,9 @@ export default function CaseDetailPage() {
           supabase.from("tasks").select("id, subject, status, due_date").eq("case_id", id).order("due_date", { ascending: true }),
           supabase.from("invoices").select("id, invoice_number, amount, status").eq("case_id", id).order("created_at", { ascending: false }),
           getClients(supabase),
-          // Caught here rather than allowed to reject: getCaseDeadlines throws on error, and this
-          // Promise.all sits inside the page's blanket try/catch, so an unwrapped rejection would blank an
-          // otherwise healthy case page over one secondary tab. The tab reports its own failure instead.
-          getCaseDeadlines(supabase, id, CASE_DEADLINES_FETCH_LIMIT)
-            .then((r) => ({ ok: true as const, rows: r.rows, truncated: r.truncated }))
-            // BIND the error. The catch took no parameter at all, so the PostgREST code and message were
-            // gone at this point — no beacon could be sent, and a permanent fault (a revoked grant, an RLS
-            // change, a schema-cache miss after 00031) was indistinguishable from a transient one. Every
-            // user of an affected firm would see the red line on every case while /api/log/client-error
-            // recorded ZERO events. /api/health does not cover it either: it reads with the service client,
-            // which bypasses both the `authenticated` grants and RLS.
-            .catch((err) => {
-              reportClientError("court_rules", "load", err as { code?: string; message?: string });
-              return { ok: false as const, rows: [] as CaseDeadlineRow[], truncated: false };
-            }),
+          // The shared read above — never a second copy of it here, so the page load and the tab's Retry
+          // cannot come to disagree about what a truncated or failed deadlines read looks like.
+          fetchDeadlines(),
         ]);
 
       const clientById = new Map(clientList.map((cl) => [cl.id, cl]));
@@ -211,7 +241,7 @@ export default function CaseDetailPage() {
         deadlinesFailed: !deadlineResult.ok,
         deadlinesTruncated: deadlineResult.truncated,
       };
-  }, [supabase, id, locale]);
+  }, [supabase, id, locale, fetchDeadlines]);
 
   const applyCase = useCallback((d: Awaited<ReturnType<typeof fetchCase>>) => {
     setCaseData(d.detail);
@@ -265,6 +295,36 @@ export default function CaseDetailPage() {
   }, [fetchCase, applyCase, applyLoadError]);
 
   /**
+   * Re-read the DEADLINES ONLY — what the tab's own Retry button does.
+   *
+   * It used to call `load()`, and `load()` opens with `setLoading(true)`, which trips the page-level
+   * `if (loading) return <spinner/>` further down. That unmounts everything below it, tabs included, and the
+   * tabs were uncontrolled — `<Tabs defaultValue="overview">` has no memory of which one was open, so it
+   * came back on Overview. Pressing Retry on Deadlines therefore threw the lawyer off the tab they were
+   * retrying, said nothing about why, and left them to navigate back before they could try again: a loop
+   * with no exit, on the surface where an unreadable filing window is the most expensive thing this page can
+   * show. The other caller of `load()`, the edit dialog's save, drops the reader on Overview the same way —
+   * it just looks like the price of saving rather than a bug, which is why only the button exposed it.
+   *
+   * BOTH paths are now closed, and at the two different points they need. This one does not tear the page
+   * down at all: nothing here touches `loading`, so the panel refreshes in place and the button reports its
+   * own progress. The save path still reloads the whole case, because it has to, so the open tab moved into
+   * page state (`tab` below) where a spinner cannot reach it.
+   */
+  const reloadDeadlines = useCallback(async () => {
+    if (deadlinesReloading) return;
+    setDeadlinesReloading(true);
+    // The write-side message is cleared too. It shares this panel, and "could not remove the deadline"
+    // hanging above a list that has just been re-read describes a list that no longer exists.
+    setDeadlineError(null);
+    const r = await fetchDeadlines();
+    setDeadlines(r.rows);
+    setDeadlinesFailed(!r.ok);
+    setDeadlinesTruncated(r.truncated);
+    setDeadlinesReloading(false);
+  }, [fetchDeadlines, deadlinesReloading]);
+
+  /**
    * Remove a deadline from this case.
    *
    * Exists because the click-through found that "Add to case" had no counterpart: a deadline attached with
@@ -282,7 +342,18 @@ export default function CaseDetailPage() {
           setDeadlineError(null);
           const { error: delErr } = await supabase.from("case_deadlines").delete().eq("id", d.id);
           if (delErr) {
-            setDeadlineError(tCourtRules("errorDeleteDeadline"));
+            // Through the shared mapper, not a hardcoded string. "Could not remove the deadline. Try again."
+            // is retry-worded, and the faults this write actually hits are not retryable: 42501 is a missing
+            // GRANT on `case_deadlines` or an RLS denial, and PGRST205 is the table missing from the schema
+            // cache before 00031. Both are permanent for this user, so the honest copy names an
+            // administrator — which is exactly what the same code one screen away on /court-rules already
+            // says. The 09ec3d8 consolidation existed to make there be one error table for the feature; this
+            // call site and the toggle below were simply outside the diff it touched, which is how a rule
+            // with one implementation and several call sites only holds where somebody remembered it.
+            //
+            // `errorDeleteDeadline` stays as the FALLBACK, so an unrecognized code still reads as this
+            // action failing rather than as a generic save.
+            setDeadlineError(friendlyRuleError(delErr, tCourtRules, "errorDeleteDeadline"));
             reportClientError("court_rules", "delete_deadline", delErr);
             return;
           }
@@ -315,7 +386,11 @@ export default function CaseDetailPage() {
         .update({ status: next })
         .eq("id", d.id);
       if (upErr) {
-        setDeadlineError(tCourtRules("errorSave"));
+        // Same shared mapper as the delete above and as every write on /court-rules. Telling a lawyer to
+        // try again is the worst possible advice on this particular action: the deadline they have already
+        // met stays red and overdue on the matter for as long as they keep believing the next click will
+        // work. `errorSave` remains the fallback for a code the table does not recognize.
+        setDeadlineError(friendlyRuleError(upErr, tCourtRules));
         reportClientError("court_rules", "update_deadline", upErr);
         return;
       }
@@ -443,7 +518,10 @@ export default function CaseDetailPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="overview">
+      {/* Controlled: the value lives in page state so a reload cannot move the reader. `?? "overview"` because
+          Base UI's value is nullable — an automatic fallback with no eligible tab would otherwise leave the
+          page with no panel showing at all. */}
+      <Tabs value={tab} onValueChange={(v) => setTab((v as string) ?? "overview")}>
         <TabsList>
           <TabsTrigger value="overview">{t("overview")}</TabsTrigger>
           <TabsTrigger value="hearings"><Calendar className="w-4 h-4 me-1" />{t("hearings")}</TabsTrigger>
@@ -536,8 +614,22 @@ export default function CaseDetailPage() {
                 <p className="text-red-600 dark:text-red-400 text-sm" role="alert">
                   {tCourtRules("errorDeadlinesUnavailable")}
                 </p>
-                <Button variant="outline" size="sm" onClick={() => void load()}>
-                  {tCommon("retry")}
+                {/* `reloadDeadlines`, NOT `load` — re-reading this tab must not tear the page down and
+                    bounce the user onto Overview. See the comment on reloadDeadlines. */}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void reloadDeadlines()}
+                  disabled={deadlinesReloading}
+                >
+                  {deadlinesReloading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin me-2" aria-hidden="true" />
+                      {tCommon("loading")}
+                    </>
+                  ) : (
+                    tCommon("retry")
+                  )}
                 </Button>
               </div>
             ) : deadlines.length === 0 ? (
@@ -564,17 +656,42 @@ export default function CaseDetailPage() {
                   return (
                     <div key={d.id} className="flex items-start justify-between gap-3 border-b pb-2 text-sm">
                       <div className="min-w-0">
-                        {/* BIDI, both strings. The stored title is in whichever language the person who
-                            attached it was working in, and the citation is always Latin-script English — so
-                            on /ar the citation is guaranteed to be the wrong way round, and on /en any
-                            Arabic-attached deadline is. Rendering them bare let the page's own direction win
-                            over the text's, which puts trailing punctuation and bracketed article numbers at
-                            the wrong end and keeps a screen reader on the page-locale voice (WCAG 3.1.2).
-                            /court-rules routes these same two strings through BidiText. */}
+                        {/* BIDI on these TWO strings, because these two are source content. The stored title
+                            is in whichever language the person who attached it was working in, and the
+                            citation is always Latin-script English — so on /ar the citation is guaranteed to
+                            be the wrong way round, and on /en any Arabic-attached deadline is. Rendering them
+                            bare let the page's own direction win over the text's, which puts trailing
+                            punctuation and bracketed article numbers at the wrong end and keeps a screen
+                            reader on the page-locale voice (WCAG 3.1.2). /court-rules routes these same two
+                            strings through BidiText. */}
                         <BidiText className="font-medium text-foreground" text={d.title} />
                         {d.source && <BidiText className="text-xs text-gray-500" text={d.source} />}
                         {d.description && (
-                          <BidiText className="text-xs text-amber-800 dark:text-amber-300" text={d.description} />
+                          /* And NOT on the description, which is the other kind of string. `contentDir`
+                             warns about this case in its own docstring: it decides by script majority, so it
+                             is for content whose language is not pinned to the interface, never for
+                             "page-language commentary that quotes a long foreign passage". That is precisely
+                             what this is. /court-rules builds it from `deadlineDescription` plus the caveat
+                             sentences — written in the UI language of whoever attached the deadline — and
+                             interpolates `rule.titleEn` into the middle of it, an English rule title one to
+                             three lines long.
+
+                             The interpolated title outweighs the sentence carrying it: for the first ten
+                             built-in rules an Arabic description came out ltr/en on /ar in ten cases out of
+                             ten (~26 Arabic letters against 97-162 Latin). A screen reader then reads an
+                             Arabic sentence with the English voice, and its clauses sit at the wrong ends of
+                             the line. Worse, the verdict is not even stable: append the longest caveat and
+                             the Arabic count passes the Latin one, so the SAME sentence flips direction
+                             depending on whether the calculation happened to raise a caveat. Commentary
+                             inherits the page it was written for, so let it.
+
+                             What is left is the deferral already recorded in docs/court-rules.md for the
+                             title: `case_deadlines` stores one language and not two, so a description added
+                             on /en still reads as English text on /ar. That is a LANGUAGE mismatch, which
+                             only a column-adding migration fixes and which the doc has weighed, and it is
+                             the rarer case — the common one is a firm working in Arabic reading its own
+                             Arabic, which is the case that is wrong today. */
+                          <p className="text-xs text-amber-800 dark:text-amber-300">{d.description}</p>
                         )}
                       </div>
                       <span className="flex items-center gap-2 shrink-0">

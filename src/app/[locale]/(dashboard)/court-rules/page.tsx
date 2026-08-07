@@ -116,6 +116,23 @@ export default function CourtRulesPage() {
   /** null = not read yet. Distinguished from [] so the stat card can render "—" rather than a fabricated 0. */
   const [firmRules, setFirmRules] = useState<CourtRuleRow[] | null>(null);
   const [firmTruncated, setFirmTruncated] = useState(false);
+  /**
+   * How many court_rules rows this tenant holds IN TOTAL — official ones included. A second number about the
+   * same table, because the page makes two different claims about it and they are not the same quantity.
+   *
+   * The list above is filtered to `is_official = false` for a documented reason (see `getFirmCourtRules`):
+   * a row created out of band must not render with the "Firm rule" badge and working Edit/Delete buttons.
+   * Its length is therefore the right number for the "Your firm's rules" card — and the WRONG one for the
+   * cap, because 00031 F's trigger carries no such predicate. It refuses the insert when the tenant's TOTAL
+   * count would pass MAX_FIRM_RULES. A firm holding 480 authored rules beside 30 imported official ones is
+   * at the cap; `atRuleCap` computed from the filtered length said it was not, so "Add rule" stayed enabled
+   * and opened an editor whose save could only ever come back CR001 — precisely the dead end the flag exists
+   * to prevent. Counting the same rows the trigger counts is what makes the affordance agree with the rule.
+   *
+   * null = we could not read it. The affordance then disengages rather than inventing either answer: the
+   * database is the enforcement point, and a wrongly DISABLED "Add rule" would lock out a firm with room.
+   */
+  const [ruleRowCount, setRuleRowCount] = useState<number | null>(null);
   const [calcs, setCalcs] = useState<CourtRuleCalcRow[]>([]);
   const [calcsLoaded, setCalcsLoaded] = useState(false);
   const [calcsTruncated, setCalcsTruncated] = useState(false);
@@ -126,13 +143,29 @@ export default function CourtRulesPage() {
    * Two reads, two flags. These were ONE piece of state ORed together, which meant a problem with the
    * history table alone — a missing grant on it, or PGRST205 while the schema cache catches up, both of
    * which `getCourtRuleCalcs` tolerates on purpose — blanked the "Your firm's rules" card to "—" while the
-   * firm's rules were rendering perfectly well underneath it. Worse, `atRuleCap` is derived from that count,
-   * so it silently disengaged and "Add rule" stayed enabled at the cap.
+   * firm's rules were rendering perfectly well underneath it. Worse, `atRuleCap` was derived from that
+   * count, so it silently disengaged and "Add rule" stayed enabled at the cap. (The cap has its own count
+   * now — see `ruleRowCount` — so that second consequence no longer follows from this flag.)
    *
    * Both reads already return their own flag; the page just threw the distinction away.
+   *
+   * The split held only for the codes the two readers TOLERATE. Every other failure is a rejection, and the
+   * loader joined the two reads with `Promise.all`, which surfaces the first rejection and discards the
+   * other result — so a history read that threw took the firm's rules down with it and the whole split
+   * lapsed on exactly the path it was written for. `fetchAll` settles the reads independently now; the
+   * flags below are only half of keeping two surfaces apart.
    */
   const [rulesMigrationRequired, setRulesMigrationRequired] = useState(false);
   const [calcsMigrationRequired, setCalcsMigrationRequired] = useState(false);
+  /**
+   * 42501 — a missing GRANT or an RLS denial — kept apart from the migration flags above, because the two
+   * send the reader (and whoever they escalate to) after entirely different things: one is a schema that has
+   * not been applied, the other is a permission on a schema that has. Both are permanent for this user, so
+   * neither is worded as a retry. `sharedDbErrorKey` has drawn this line for the write paths since it was
+   * extracted; the reads used to fold 42501 into `migrationRequired` and lose it.
+   */
+  const [rulesNotPermitted, setRulesNotPermitted] = useState(false);
+  const [calcsNotPermitted, setCalcsNotPermitted] = useState(false);
   const [loading, setLoading] = useState(true);
   /** Non-blocking — see (1) in the header comment. */
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -178,47 +211,110 @@ export default function CourtRulesPage() {
   // into fetch (reads, no setState) and apply (setState, no reads) makes the mount effect's body perform no
   // state update at all, while the imperative reload composes the same two halves.
   // -------------------------------------------------------------------------------------------
-  const fetchAll = useCallback(async () => {
-    const [rules, history] = await Promise.all([
-      getFirmCourtRules(supabase, FIRM_RULES_FETCH_LIMIT),
-      getCourtRuleCalcs(supabase, CALCS_FETCH_LIMIT),
-    ]);
-    return { rules, history };
+  /**
+   * The tenant's TOTAL court_rules count — the quantity 00031 F's cap trigger measures. See `ruleRowCount`.
+   *
+   * A HEAD request, so no row ever crosses the wire, and the select list names `id` and nothing else on
+   * purpose: every other column this feature reads is added or renamed by 00031, and naming one of those
+   * would make this count fail with 42703 on the un-migrated database the list read is written to survive.
+   */
+  const countAllRules = useCallback(async () => {
+    const { count, error } = await supabase
+      .from("court_rules")
+      .select("id", { count: "exact", head: true });
+    if (error) throw error;
+    return count ?? null;
   }, [supabase]);
 
-  const applyAll = useCallback((d: { rules: Awaited<ReturnType<typeof getFirmCourtRules>>; history: Awaited<ReturnType<typeof getCourtRuleCalcs>> }) => {
-    setFirmRules(d.rules.rows);
-    setFirmTruncated(d.rules.truncated);
-    setCalcs(d.history.rows);
-    setCalcsTruncated(d.history.truncated);
-    setCalcsLoaded(true);
-    setCalcsFailed(false);
-    setRulesMigrationRequired(d.rules.migrationRequired);
-    setCalcsMigrationRequired(d.history.migrationRequired);
-    // Cleared on SUCCESS, not in a prologue: the mount path has no prologue, so without this a failed first
-    // load would keep its banner over rows that have since loaded fine.
-    setLoadError(null);
-    setLoading(false);
-  }, []);
+  /**
+   * THREE reads, settled INDEPENDENTLY.
+   *
+   * This was `Promise.all`, which rejects as soon as any one of its inputs does and drops the results that
+   * had already arrived. A rejection from the history read — anything outside the codes `getCourtRuleCalcs`
+   * tolerates: a dropped connection, a statement timeout, a 5xx, an expired JWT — therefore threw away firm
+   * rules that had loaded perfectly well, and one failed supplementary read blanked the firm's own rules
+   * from every tab and its count to "—". `allSettled` returns one outcome per read, so each failure can only
+   * disable the surface that depends on it.
+   */
+  const fetchAll = useCallback(
+    async () =>
+      Promise.allSettled([
+        getFirmCourtRules(supabase, FIRM_RULES_FETCH_LIMIT),
+        countAllRules(),
+        getCourtRuleCalcs(supabase, CALCS_FETCH_LIMIT),
+      ]),
+    [supabase, countAllRules]
+  );
 
+  const applyAll = useCallback(
+    ([rules, ruleCount, history]: Awaited<ReturnType<typeof fetchAll>>) => {
+      // ---- the firm's own rules. `loadError` is worded about THESE, so only these may set it. ----
+      if (rules.status === "fulfilled") {
+        setFirmRules(rules.value.rows);
+        setFirmTruncated(rules.value.truncated);
+        setRulesMigrationRequired(rules.value.migrationRequired);
+        setRulesNotPermitted(rules.value.notPermitted);
+        // Cleared on SUCCESS, not in a prologue: the mount path has no prologue, so without this a failed
+        // first load would keep its banner over rows that have since loaded fine.
+        setLoadError(null);
+      } else {
+        const err = rules.reason as { code?: string; message?: string };
+        setLoadError(friendlyRuleError(err, t, "errorLoad"));
+        // BOTH the mount path and the retry path report. The mount read is the one most likely to fail and
+        // least likely to be retried — the omission fixed in d66e7c7 on the §5 page.
+        reportClientError(FEATURE, "load", err);
+      }
+
+      // ---- the cap counter ----
+      if (ruleCount.status === "fulfilled") {
+        setRuleRowCount(ruleCount.value);
+      } else {
+        // No banner: the only thing this number drives is one button's disabled state, and there is nothing
+        // honest to tell a lawyer about a count they never see. Unknown leaves "Add rule" enabled and the
+        // trigger refuses with CR001, which `friendlyRuleError` already renders as the cap message — the
+        // same outcome as before this count existed, rather than a new way to be locked out.
+        setRuleRowCount(null);
+        reportClientError(FEATURE, "load", ruleCount.reason as { code?: string; message?: string });
+      }
+
+      // ---- calculation history ----
+      if (history.status === "fulfilled") {
+        setCalcs(history.value.rows);
+        setCalcsTruncated(history.value.truncated);
+        setCalcsMigrationRequired(history.value.migrationRequired);
+        setCalcsNotPermitted(history.value.notPermitted);
+        setCalcsFailed(false);
+      } else {
+        setCalcsFailed(true);
+        reportClientError(FEATURE, "load", history.reason as { code?: string; message?: string });
+      }
+      // The history card has to be told the read is OVER, not just how it went, and that is true down BOTH
+      // branches — which is why it sits outside them. It lived in the success applier alone, so a rejection
+      // left the card rendering "Loading…" inside a role="status" live region, permanently: a screen-reader
+      // user was told the panel was still loading forever, and a sighted user was never told the history
+      // read had failed at all, because the only banner on screen is worded about firm rules.
+      setCalcsLoaded(true);
+      setLoading(false);
+    },
+    [t]
+  );
+
+  /**
+   * The whole fetch STEP failed, as opposed to one read inside it.
+   *
+   * `allSettled` absorbs each read's rejection, so reaching this needs something outside them to throw and
+   * it should not happen. It stays because the alternative to a catch that never fires is a page pinned on
+   * "Loading…" with an unhandled rejection in the console the first time one does — and because every
+   * surface is genuinely unknown here, which is the one case where failing all of them at once is correct.
+   */
   const applyLoadError = useCallback(
     (e: unknown) => {
       const err = e as { code?: string; message?: string };
       setLoadError(friendlyRuleError(err, t, "errorLoad"));
-      setLoading(false);
-      // The history card has to be told the read is OVER, not just that it failed. `setCalcsLoaded(true)`
-      // lived only in the success applier, so any rejection outside the tolerated PostgREST code list — a
-      // dropped connection, a 5xx, an expired JWT, a statement timeout — left the card rendering "Loading…"
-      // inside a role="status" live region, permanently. A screen-reader user was told the panel was still
-      // loading forever, and a sighted user was never told the history read had failed at all, because the
-      // only banner on screen is worded about firm rules.
-      //
-      // It also hid later successes: a calculation made afterwards IS prepended to `calcs`, but only a
-      // successful applyAll ever flipped the flag, so the new row stayed invisible.
+      setRuleRowCount(null);
       setCalcsLoaded(true);
       setCalcsFailed(true);
-      // BOTH the mount path and the retry path report. The mount read is the one most likely to fail and
-      // least likely to be retried — the omission fixed in d66e7c7 on the §5 page.
+      setLoading(false);
       reportClientError(FEATURE, "load", err);
     },
     [t]
@@ -388,6 +484,15 @@ export default function CourtRulesPage() {
       reportClientError(FEATURE, "calculate", error);
     } else if (data) {
       setCalcs((prev) => [data as CourtRuleCalcRow, ...prev].slice(0, CALCS_FETCH_LIMIT));
+      // A row came back from court_rule_calcs, which is a stronger statement about that table than the read
+      // that failed earlier: it exists, this user may write it, and PostgREST's schema cache knows it. The
+      // flags were written only by the loader and cleared only by a whole successful load, so a single
+      // failed read left the panel claiming the history could not be loaded for the rest of the session —
+      // and because that branch is tested BEFORE `calcs.length`, every calculation saved afterwards was
+      // invisible. Evidence that contradicts a stored claim has to retire it.
+      setCalcsFailed(false);
+      setCalcsMigrationRequired(false);
+      setCalcsNotPermitted(false);
     }
     setCalculating(false);
   }, [selectedRule, eventDate, calculating, supabase, t, announce, locale]);
@@ -430,6 +535,11 @@ export default function CourtRulesPage() {
             return;
           }
           setFirmRules((prev) => (prev ?? []).filter((r) => r.id !== rowId));
+          // The cap counter tracks the table, so every write that changes the row count has to move it —
+          // both of them, here and in the editor's create branch. A counter refreshed only by a full reload
+          // would leave "Add rule" disabled after the deletion that made room for one. Unknown stays
+          // unknown: a count we could not read is not a count we may decrement.
+          setRuleRowCount((n) => (n === null ? null : Math.max(0, n - 1)));
           if (selectedKey === rule.key) clearCalculator();
           announce(t("announceRuleDeleted"));
           // The deleted card held focus. Without moving it deliberately the AlertDialog restores focus to a
@@ -452,8 +562,14 @@ export default function CourtRulesPage() {
   // number labelled Total must not be missing an addend it cannot see.
   // Derived from the RULES read only. The history read's health says nothing about how many rules the firm
   // has, and folding it in here is what blanked this card while the rules were on screen.
-  const firmCount = firmRules === null || rulesMigrationRequired || loadError ? null : firmRules.length;
-  const atRuleCap = firmCount !== null && firmCount >= MAX_FIRM_RULES;
+  const firmCount =
+    firmRules === null || rulesMigrationRequired || rulesNotPermitted || loadError
+      ? null
+      : firmRules.length;
+  // NOT derived from the card above it, though the two were one number for most of this feature's life. The
+  // card counts the firm's OWN rules; the cap counts every row the tenant holds. See `ruleRowCount` for what
+  // that difference cost.
+  const atRuleCap = ruleRowCount !== null && ruleRowCount >= MAX_FIRM_RULES;
 
   const byCategory = useMemo(() => {
     const m = new Map<RuleCategory, DisplayRule[]>();
@@ -497,6 +613,17 @@ export default function CourtRulesPage() {
       {(rulesMigrationRequired || calcsMigrationRequired) && (
         <Banner tone="warning" icon={ShieldAlert}>
           {t("errorMigrationRequired")}
+        </Banner>
+      )}
+      {/* Its own banner, not a second reason to show the one above. A 42501 is a permission on a schema that
+          IS applied, and telling the operator a migration is missing sends them to re-run something that
+          would change nothing while the grant or the policy that actually refused stays as it is.
+          `errorNotPermittedRead` rather than `errorNotPermitted`: this is a LOAD, and "you do not have
+          permission to do that" names an action the lawyer did not take. Its wording mirrors the migration
+          banner beside it ("Part of this feature …") because they report the same shape of fault. */}
+      {(rulesNotPermitted || calcsNotPermitted) && (
+        <Banner tone="warning" icon={ShieldAlert}>
+          {t("errorNotPermittedRead")}
         </Banner>
       )}
       {loadError && (
@@ -758,6 +885,9 @@ export default function CourtRulesPage() {
                 ? [row, ...(prev ?? [])]
                 : (prev ?? []).map((r) => (r.id === row.id ? row : r))
             );
+            // The other half of keeping the cap counter honest — see the delete handler. An edit rewrites a
+            // row rather than adding one, so only a create moves it.
+            if (savedMode === "create") setRuleRowCount((n) => (n === null ? null : n + 1));
             // A rule's IDENTITY survives an edit of its content — `key` is the row id — so the calculator's
             // staleness guard (`result.key === selectedRule.key && result.eventDate === eventDate`) does not
             // notice that the period underneath it just changed. Editing "30 calendar days" to 60 re-rendered
@@ -1228,17 +1358,74 @@ function AttachToCaseDialog({
       if (error.code === "23505") {
         const { data: existing, error: readErr } = await supabase
           .from("case_deadlines")
-          .select("id, due_date")
+          .select("id, due_date, status")
           .eq("case_id", caseId)
           .eq("source_feature", DEADLINE_SOURCE_FEATURE)
           .eq("source_key", sourceKey)
           .maybeSingle();
 
-        if (!readErr && existing && existing.due_date !== computed.dueDate) {
+        // THREE outcomes, not two: repaired, genuinely already correct, and COULD NOT TELL.
+        //
+        // The third was folded into the second. Everything hung off one condition — read succeeded AND a row
+        // came back AND its date differs — and every other combination fell through to "That deadline is
+        // already on this case", announced as a success. So a verification SELECT that failed (a statement
+        // timeout, a dropped connection, an expired JWT, a 42501 after a grant change) or that matched no row
+        // at all confirmed a stored date NOBODY had read, on the one path where the stored date is under
+        // suspicion — the exact failure this branch was written to remove, surviving on its error arm, with
+        // no banner and no beacon. A verification that did not happen cannot license the claim the
+        // verification was for.
+        if (readErr || !existing) {
+          setSaving(false);
+          // `errorDuplicateUnverified` is the FALLBACK: it says the deadline is on the case but its date may
+          // not be the one on screen, and points at the Deadlines tab, which is what the lawyer can act on
+          // when nothing more specific is known. A recognised code (a lost grant, a missing migration) is
+          // more useful than that, and `friendlyRuleError` prefers it.
+          const msg = friendlyRuleError(readErr, t, "errorDuplicateUnverified");
+          setFormError(msg);
+          onError(
+            msg,
+            readErr ?? {
+              code: error.code,
+              message: "duplicate reported but no stored deadline could be read back",
+            }
+          );
+          return;
+        }
+
+        if (existing.due_date !== computed.dueDate) {
+          // A completion refers to an obligation, not to a row. Once the due date moves, "done" was ticked
+          // against a date that no longer exists — so leaving `status` alone made a corrected deadline
+          // reappear as Done against the NEW, later, still-unmet date, with the urgency countdown on the
+          // case tab suppressed because the case page renders a done deadline as settled. The status is
+          // reset unconditionally rather than only when it reads 'done': 'cancelled' is the same claim about
+          // the same superseded obligation, and re-attaching the rule is an affirmative act of putting this
+          // deadline back on the matter. One write, one enforcement point, no second path to keep in step.
+          const wasSettled = existing.status !== "pending";
+          // `.select().single()` is not decoration. supabase-js reports `{ error: null }` for an UPDATE that
+          // matched NO row, so between the read above and this write the deadline could be deleted — directly,
+          // or by its case cascading — and this branch would announce the corrected date while nothing at all
+          // was stored. That is the same "reported as done while the matter keeps the wrong answer" shape this
+          // whole branch exists to remove, merely behind a race rather than a certainty. Asking for the row
+          // back turns the empty match into PGRST116, which lands on the error path below. The rule editor
+          // already writes this way; this call site was the one that did not.
+          //
+          // `deadline_type` is written too. The INSERT sets it from `rule.category`, so leaving it out meant a
+          // rule whose category had been corrected kept the superseded classification while everything else on
+          // the row was repaired. Nothing renders that column today, which is exactly why it would have gone
+          // unnoticed until something did.
           const { error: updErr } = await supabase
             .from("case_deadlines")
-            .update({ title, description, due_date: computed.dueDate, source: rule.citation || null })
-            .eq("id", existing.id);
+            .update({
+              title,
+              description,
+              due_date: computed.dueDate,
+              deadline_type: rule.category,
+              source: rule.citation || null,
+              status: "pending",
+            })
+            .eq("id", existing.id)
+            .select("id")
+            .single();
           setSaving(false);
           if (updErr) {
             const msg = friendlyRuleError(updErr, t);
@@ -1246,9 +1433,13 @@ function AttachToCaseDialog({
             onError(msg, updErr);
             return;
           }
-          onDone(t("announceDeadlineUpdated", { date: formatIsoDay(computed.dueDate, locale) }));
+          const updated = t("announceDeadlineUpdated", { date: formatIsoDay(computed.dueDate, locale) });
+          // Reopening a deadline someone had closed is a change to THEIR work, so it is announced rather
+          // than done quietly — a lawyer who ticked this off needs to know it is outstanding again.
+          onDone(wasSettled ? `${updated} ${t("announceDeadlineReopened")}` : updated);
           return;
         }
+
         setSaving(false);
         onDone(t("announceDeadlineAlreadyThere"));
         return;
