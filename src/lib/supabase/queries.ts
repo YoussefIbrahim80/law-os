@@ -529,6 +529,41 @@ export const COURT_RULE_COLS =
   "id, title, title_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_at";
 
 /**
+ * Which permanent, renderable fault a failed read is — or `null` when it is neither, and the caller must let
+ * the error surface.
+ *
+ * Both reads below can carry on with an empty list, because this feature's primary content (the built-in
+ * catalogue and the calculator) lives in code rather than in the database. What they must not do is tell the
+ * firm the WRONG reason its own rows are missing, and the two tolerable faults ask for opposite remedies. A
+ * missing column or table is fixed by applying a migration. A missing privilege is not: 42501 is
+ * insufficient_privilege, which on this schema means either the table GRANT from 00031 A was lost — a
+ * restored dump, a hardening pass, a REVOKE — or an RLS policy is refusing the row. In that state
+ * 00031/00032/00033 are all already applied, so an administrator sent to re-run them finds nothing to do,
+ * re-running them cannot restore a revoked grant, and the firm's rules stay invisible the whole time while
+ * the product points at the wrong fix.
+ *
+ * `migrationCodes` is a parameter rather than one shared constant because the two tables sit behind the
+ * schema differently: `court_rules` predates 00031 and only gains COLUMNS there, so it fails with 42703,
+ * while `court_rule_calcs` is created by 00031 outright and can only fail as a missing table. Handing either
+ * read the other's codes would let a genuine fault pass as a tolerable one.
+ *
+ * 42501 is matched FIRST and is not something a caller can move into `migrationCodes`, so a third
+ * court-rules read added later cannot reintroduce the conflation by copying an arm it does not understand.
+ * This is the same split src/lib/db-error.ts makes on the write paths, where `sharedDbErrorKey` maps 42501
+ * to `errorNotPermitted` for exactly this reason; the reads need two flags rather than one message key, so
+ * they express it here instead of reusing that function.
+ */
+function toleratedReadFault(
+  error: { code?: string | null } | null | undefined,
+  migrationCodes: readonly string[]
+): { migrationRequired: boolean; notPermitted: boolean } | null {
+  const code = error?.code ?? null;
+  if (code === "42501") return { migrationRequired: false, notPermitted: true };
+  if (code !== null && migrationCodes.includes(code)) return { migrationRequired: true, notPermitted: false };
+  return null;
+}
+
+/**
  * The firm's OWN court rules — `is_official = false` rows it authored.
  *
  * The filter is not decorative. `is_official` DEFAULTs TRUE, and 00031 F names a direct PostgREST insert as
@@ -544,13 +579,14 @@ export const COURT_RULE_COLS =
  * by 00031, and `period_days` is renamed to `period_value` there, so before it is applied every column in
  * this select is missing and the read fails with 42703. Degrading to "no firm rules" keeps the built-in
  * catalogue, the calculator and the case-attach flow fully working on an un-migrated database, and reports
- * `migrationRequired` so the page can say why the firm's own rules are absent rather than implying it has
- * none. Writes stay strict.
+ * WHICH fault it hit — `migrationRequired` or `notPermitted`, never both — so the page can say why the
+ * firm's own rules are absent rather than implying it has none, and can name the remedy that will actually
+ * work. Writes stay strict.
  */
 export async function getFirmCourtRules(
   supabase: SupabaseClient,
   limit: number
-): Promise<{ rows: CourtRuleRow[]; migrationRequired: boolean; truncated: boolean }> {
+): Promise<{ rows: CourtRuleRow[]; migrationRequired: boolean; notPermitted: boolean; truncated: boolean }> {
   const { data, error } = await supabase
     .from("court_rules")
     .select(COURT_RULE_COLS)
@@ -562,34 +598,31 @@ export async function getFirmCourtRules(
     // report is refused by the cap trigger and can never occur. The banner could only ever be a false alarm.
     .limit(limit + 1);
   if (error) {
-    // Missing column (42703 / PGRST204) = 00031 not applied. Missing table/view (PGRST205 / 42P01) and a
-    // missing GRANT (42501) mean the table is not usable here at all — all recoverable, because the feature's
-    // primary content is in code. Anything else is a real failure and must surface.
-    if (
-      error.code === "42703" ||
-      error.code === "PGRST204" ||
-      error.code === "PGRST205" ||
-      error.code === "42P01" ||
-      error.code === "42501"
-    ) {
-      return { rows: [], migrationRequired: true, truncated: false };
-    }
+    // Missing column (42703 / PGRST204) = 00031 not applied; missing table (PGRST205 / 42P01) = it is out of
+    // reach entirely. Both are recoverable here because the feature's primary content is in code. A missing
+    // GRANT or an RLS denial (42501) is recoverable in the same way but is a DIFFERENT answer to "why", which
+    // is why the classifier returns it separately. Anything else is a real failure and must surface.
+    const fault = toleratedReadFault(error, ["42703", "PGRST204", "PGRST205", "42P01"]);
+    if (fault) return { rows: [], ...fault, truncated: false };
     throw error;
   }
   const fetched = (data ?? []) as CourtRuleRow[];
   return {
     rows: fetched.slice(0, limit),
     migrationRequired: false,
+    notPermitted: false,
     truncated: fetched.length > limit,
   };
 }
 
 /** This firm's stored deadline calculations, newest first. Bounded explicitly — an unbounded select
- *  truncates silently at PostgREST's `db-max-rows`. */
+ *  truncates silently at PostgREST's `db-max-rows`. Reports which tolerable fault it hit for the same reason
+ *  `getFirmCourtRules` does: history that is absent because a grant was lost needs a different remedy from
+ *  history that is absent because the table has not been created yet. */
 export async function getCourtRuleCalcs(
   supabase: SupabaseClient,
   limit: number
-): Promise<{ rows: CourtRuleCalcRow[]; migrationRequired: boolean; truncated: boolean }> {
+): Promise<{ rows: CourtRuleCalcRow[]; migrationRequired: boolean; notPermitted: boolean; truncated: boolean }> {
   const { data, error } = await supabase
     .from("court_rule_calcs")
     .select(
@@ -600,16 +633,17 @@ export async function getCourtRuleCalcs(
     .limit(limit + 1);
   if (error) {
     // The whole TABLE is new in 00031, so PGRST205/42P01 is the expected pre-migration state here (not
-    // 42703). History degrades to empty; nothing else in the feature depends on it.
-    if (error.code === "PGRST205" || error.code === "42P01" || error.code === "42501") {
-      return { rows: [], migrationRequired: true, truncated: false };
-    }
+    // 42703, which on this table would be a real fault). History degrades to empty either way; nothing else
+    // in the feature depends on it, only the honesty of the sentence shown in its place.
+    const fault = toleratedReadFault(error, ["PGRST205", "42P01"]);
+    if (fault) return { rows: [], ...fault, truncated: false };
     throw error;
   }
   const fetched = (data ?? []) as CourtRuleCalcRow[];
   return {
     rows: fetched.slice(0, limit),
     migrationRequired: false,
+    notPermitted: false,
     truncated: fetched.length > limit,
   };
 }

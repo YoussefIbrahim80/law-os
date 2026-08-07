@@ -254,7 +254,20 @@ export const ONBOARDING_ERROR_CODES = {
 
 /** Map a Postgres error code to a translation key in the `onboarding` namespace. Returns null when the code
  *  is not one we have specific copy for, so the caller falls back to its generic message rather than
- *  inventing a reason. */
+ *  inventing a reason.
+ *
+ *  Only codes that mean something SPECIFIC to onboarding belong here. The codes whose meaning is the same in
+ *  every feature — the missing-schema family (42703 / PGRST204 / PGRST205 / 42883 / PGRST202), the missing
+ *  GRANT or RLS denial (42501) and the retryable transaction failures (40P01 / 40001) — are deliberately
+ *  ABSENT: they are shared knowledge about Postgres, and `sharedDbErrorKey` in db-error.ts is their single
+ *  home. This file used to keep its own copy of that table, which is precisely how the same table in
+ *  court-rules.ts came to be missing 42501 for months — a gap in one copy is invisible from the copy that
+ *  has the arm, so the only safe number of copies is one.
+ *
+ *  Re-adding an arm here for a shared code would not merely duplicate it, it would OVERRIDE it, because
+ *  `friendlyDbError` runs this mapper first and only falls through to the shared table on null. Do that only
+ *  when onboarding genuinely means something different by the code than the rest of the app does — which is
+ *  the case for 23505 below, and for nothing else so far. */
 export function onboardingErrorKey(code: string | null | undefined): string | null {
   switch (code) {
     case ONBOARDING_ERROR_CODES.templateNotFound:
@@ -271,23 +284,13 @@ export function onboardingErrorKey(code: string | null | undefined): string | nu
       return "errorStale";
     case ONBOARDING_ERROR_CODES.adminOnly:
       return "errorAdminOnly";
-    // The migration has not been applied yet: a missing column (42703 / PGRST204), a missing table or view
-    // (PGRST205) or a missing function (42883 / PGRST202). This is a PERMANENT operator fault, not a
-    // transient one — telling the user to "try again shortly" would send them into a retry loop over a
-    // schema that will never heal on its own (the §9 lesson).
-    case "42703":
-    case "PGRST204":
-    case "PGRST205":
-    case "42883":
-    case "PGRST202":
-      return "errorMigrationRequired";
-    // A deadlock or a serialization failure is TRANSIENT and retryable, which is the opposite advice to the
-    // migration case above. It is reachable here because the step-tick path locks child-then-parent while a
-    // checklist delete locks parent-then-child: Postgres aborts one side, correctly, and the user should
-    // simply try again rather than read a raw "deadlock detected" from the database.
-    case "40P01":
-    case "40001":
-      return "errorRetry";
+    // The migration-required family, 42501 and the retryable transaction failures used to be listed here.
+    // They now come from `sharedDbErrorKey`, which classifies them identically and, unlike this copy, also
+    // covers 42501 — see the note above the function for why that is not a matter of taste. The deadlock
+    // case is still genuinely reachable from onboarding (the step-tick path locks child-then-parent while a
+    // checklist delete locks parent-then-child, so Postgres correctly aborts one side); it is the advice
+    // that is shared, not the situation.
+    //
     // The one-default-per-firm partial unique index, hit when two people set a default at the same instant.
     // The invariant held; the loser just needs to repeat the click.
     case "23505":
