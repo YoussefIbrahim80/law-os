@@ -121,11 +121,13 @@ Three jurisdictional refinements are modelled because they change the answer:
   is kept so the UI can show what moved and why.
 
 The engine never returns a bare date. It returns **caveats**: that an hours-based limit runs from the moment
-of the event rather than midnight, that the period crossed a year with no published holiday list, that the
-date was rolled forward. Those are rendered, and the holiday one is persisted with the calculation, because
-a stored result that forgot it was uncertain would present as more certain than it was.
+of the event rather than midnight and so had to be rounded to a day, that a short period in a free zone was
+counted in working days rather than calendar days, that the period crossed a year with no published holiday
+list, that the date was rolled forward, that the deadline lands on a court half-day. Those are rendered, and
+the holiday one is persisted with the calculation, because a stored result that forgot it was uncertain
+would present as more certain than it was.
 
-Regression checks: `npx tsx src/lib/court-rules.check.mts` (20 assertions, no test framework required).
+Regression checks: `npx tsx src/lib/court-rules.check.mts` (59 assertions, no test framework required).
 
 ### Add to Case
 
@@ -282,8 +284,11 @@ that has ever been used in a calculation is refused by the database (`23514`), b
   a caveat rather than silently skipping no holidays — which is exactly what the mock did for every date
   after 2026.
 - Lunar holidays are confirmed by moon sighting, so a future year's Islamic dates are an estimate.
-- An hours-based limit runs from the moment of the event; the form collects a date, so the result is rounded
-  up to whole days and says so.
+- An hours-based limit runs from the moment of the event; the form collects only a date, so for any limit
+  that is not a whole multiple of 24 the true expiry falls on one of two days. The result is rounded **down**
+  to the earlier of them and says so. That is the safe direction: the date shown is the earliest the limit
+  can expire, so filing by it is always in time, whereas rounding up would show a date the limit may already
+  have passed.
 
 ### The public-holiday list was wrong too
 
