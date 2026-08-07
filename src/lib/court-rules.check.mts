@@ -21,11 +21,13 @@
 import {
   addMonths,
   computeDeadline,
+  countsShortPeriodInWorkingDays,
   daysUntil,
   parseIsoDay,
   toIsoDay,
   urgencyOf,
   BUILT_IN_RULES,
+  COURT_CALENDARS,
   JURISDICTIONS,
   HOLIDAY_YEARS_COVERED,
   PUBLIC_HOLIDAYS,
@@ -79,22 +81,63 @@ check(
   check("the raw date is kept for the explanation", r.rawDueDate, "2026-01-31");
 }
 
-// ── Free-zone short-period rule (RDC 2.13/2.14 and the ADGM equivalent) ─────────────────────────
-check(
-  "DIFC: a 3-day period counts WORKING days",
-  computeDeadline({ eventDate: "2026-01-01", value: 3, unit: "calendar_days", jurisdiction: "difc" })?.dueDate,
-  "2026-01-06"
-);
-check(
-  "DIFC: a 6-day period counts EVERY day",
-  computeDeadline({ eventDate: "2026-01-01", value: 6, unit: "calendar_days", jurisdiction: "difc" })?.rawDueDate,
-  "2026-01-07"
-);
-check(
-  "Onshore has no short-period rule: 3 days is calendar",
-  computeDeadline({ eventDate: "2026-01-01", value: 3, unit: "calendar_days", jurisdiction: "dubai" })?.rawDueDate,
-  "2026-01-04"
-);
+// ── Free-zone short-period rule (RDC 2.13–2.14; ADGM CPR 2016 r. 6(2)) ──────────────────────────
+// The substitution itself is confirmed from both rulebooks at source, so it stays. What it has to do as well
+// is SAY SO: the rule's own words, the badge on the card and the stored `period_unit` all say calendar days,
+// the arithmetic counts working days, and the two statements are both true only if the result reconciles
+// them. The caveat is what reconciles them, so it is asserted here alongside every date.
+{
+  const r = computeDeadline({ eventDate: "2026-01-01", value: 3, unit: "calendar_days", jurisdiction: "difc" })!;
+  check("DIFC: a 3-day period counts WORKING days", r.dueDate, "2026-01-06");
+  check("...and the substitution is disclosed", r.caveats.includes("short_period_working_days"), true);
+}
+{
+  const r = computeDeadline({ eventDate: "2026-01-01", value: 6, unit: "calendar_days", jurisdiction: "difc" })!;
+  check("DIFC: a 6-day period counts EVERY day", r.rawDueDate, "2026-01-07");
+  check("...and a 6-day period claims no substitution", r.caveats.includes("short_period_working_days"), false);
+}
+{
+  // 5 is the boundary both rulebooks name ("5 days or less"), so it is the value an off-by-one lands on.
+  // Thu 1 Jan 2026 is itself a holiday; the count runs Fri 2, Mon 5, Tue 6, Wed 7, Thu 8 — Friday is a
+  // working day at ADGM under r. 2(f), which is the half of the rule an intuition about the Gulf week gets
+  // wrong.
+  const r = computeDeadline({ eventDate: "2026-01-01", value: 5, unit: "calendar_days", jurisdiction: "adgm" })!;
+  check("ADGM: 5 days is the boundary and counts working days", r.dueDate, "2026-01-08");
+  check("...and the substitution is disclosed", r.caveats.includes("short_period_working_days"), true);
+}
+{
+  const r = computeDeadline({ eventDate: "2026-01-01", value: 3, unit: "calendar_days", jurisdiction: "dubai" })!;
+  check("Onshore has no short-period rule: 3 days is calendar", r.rawDueDate, "2026-01-04");
+  check("onshore raises no substitution caveat", r.caveats.includes("short_period_working_days"), false);
+}
+{
+  // THE ONE THAT MATTERS. The period badge on the rule card and the arithmetic in the engine must be the
+  // same decision, not two copies of a threshold — the card says "counted in working days" exactly when the
+  // date was. Both sides are asked here, across every jurisdiction and every value either rulebook could
+  // plausibly straddle, and the check fails the moment someone gives one of them its own copy.
+  const disagreements: string[] = [];
+  for (const j of JURISDICTIONS) {
+    for (let value = 1; value <= 7; value++) {
+      const badge = countsShortPeriodInWorkingDays({ value, unit: "calendar_days" }, j);
+      const engine = computeDeadline({
+        eventDate: "2026-01-01",
+        value,
+        unit: "calendar_days",
+        jurisdiction: j,
+      })!.caveats.includes("short_period_working_days");
+      if (badge !== engine) disagreements.push(`${j}/${value}`);
+    }
+  }
+  check("the badge and the arithmetic never disagree", disagreements, []);
+
+  // A threshold with no instrument behind it is an unsourced claim, and this corpus's whole standard is that
+  // unsourceable behaviour comes out. The pairing is not derivable from either field alone, so assert it.
+  const unpaired = JURISDICTIONS.filter(
+    (j) =>
+      (COURT_CALENDARS[j].shortPeriodWorkingDaysMax > 0) !== (COURT_CALENDARS[j].shortPeriodCitation !== null)
+  );
+  check("every short-period threshold carries a citation, and vice versa", unpaired, []);
+}
 
 // ── Fixed-length months onshore (Art. 12(5)) vs calendar months in the free zones ───────────────
 check(
@@ -224,6 +267,49 @@ check(
   computeDeadline({ eventDate: "2026-01-01", value: 0, unit: "calendar_days", jurisdiction: "dubai" }),
   null
 );
+
+// ── Every year this module emits is four digits, and every year it accepts is a real one ────────
+// A date input has no lower bound unless one is set and it zero-pads what is typed, so "2026" mistyped as
+// "202" arrives as the well-formed "0202-09-06". Every step after that used to succeed — it parsed, it
+// computed, it saved — while `toIsoDay` emitted a three-digit year that `ISO_DAY` and `formatIsoDay` both
+// refuse, so the screen showed "Deadline:" with nothing after it beside "overdue by 666,173 days", and the
+// same string went onto a live matter as a perfectly valid Postgres date.
+{
+  // The formatter is now total over the years the module admits: pad the year, not only the month and day.
+  // This one fails on the raw interpolation that shipped.
+  check("toIsoDay pads a short year", toIsoDay(new Date(Date.UTC(202, 8, 6))), "0202-09-06");
+  check("toIsoDay round-trips through parseIsoDay", toIsoDay(parseIsoDay("2026-09-06")!), "2026-09-06");
+
+  // ...and a year no answer could be true of is refused at the boundary rather than computed from.
+  check("a mistyped year is refused, not computed", parseIsoDay("0202-09-06"), null);
+  check(
+    "...on the calculate path",
+    computeDeadline({ eventDate: "0202-09-06", value: 30, unit: "calendar_days", jurisdiction: "dubai" }),
+    null
+  );
+  check("...and reading one back is unknown, not overdue", daysUntil("0202-09-06"), null);
+  // The floor itself is admitted, not refused: a guard that quietly moved the boundary a year in would be a
+  // second bug wearing the first one's clothes.
+  check("the floor year itself is accepted", toIsoDay(parseIsoDay("1000-01-01")!), "1000-01-01");
+  check("the ceiling year itself is accepted", toIsoDay(parseIsoDay("9999-12-31")!), "9999-12-31");
+}
+{
+  // The other end, which no input validation could catch: the event date is reasonable and the ANSWER leaves
+  // the four-digit range. A six-year DIFC limitation from 9999 lands in 10005, which `ISO_DAY` refuses — so
+  // it would render as a blank date on every screen while sitting on the matter as a real row.
+  check(
+    "a result past the four-digit year range is refused",
+    computeDeadline({ eventDate: "9999-01-01", value: 6, unit: "years", jurisdiction: "difc" }),
+    null
+  );
+  // ...but only the ones that actually leave it. A far-future date that still fits must compute normally,
+  // otherwise the guard is just a smaller ceiling than it claims.
+  check(
+    "a far-future result inside the range still computes",
+    computeDeadline({ eventDate: "9990-01-01", value: 6, unit: "years", jurisdiction: "difc" })?.rawDueDate,
+    "9996-01-01"
+  );
+}
 
 // ── Catalogue integrity ─────────────────────────────────────────────────────────────────────────
 {

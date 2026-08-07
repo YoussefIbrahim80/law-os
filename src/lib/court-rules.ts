@@ -53,11 +53,46 @@ export { BUILT_IN_RULES, JURISDICTIONS, RULE_CATEGORIES } from "./court-rules-ca
 
 const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
+/**
+ * The only years this module will compute with, and the two ends are justified differently.
+ *
+ * The CEILING is a fact about the format, not a policy. `YYYY-MM-DD` carries four year digits, `ISO_DAY` and
+ * `formatIsoDay` both require exactly four, and Postgres stores a DATE far beyond that without complaint. So
+ * a due date in year 10005 — which a six-year DIFC limitation from an event in 9999 genuinely produces — is a
+ * value every screen in the product renders as an empty string and `daysUntil` reports as unknown. That is a
+ * deadline sitting on a live matter that nothing can display, which is worse than no deadline at all.
+ *
+ * The FLOOR is a judgement, and it is the one that matters in practice. A browser date input has no lower
+ * bound unless one is set and it zero-pads whatever is typed, so a slipped keystroke in "2026" arrives as the
+ * perfectly well-formed "0202-09-06". Every step after that is individually valid — it parses, it computes,
+ * it rolls forward, it saves — and the result is a deadline overdue by six hundred thousand days: absurd to a
+ * human, invisible to the code. There is no year below 1000 this engine could be right about in any case. The
+ * weekend arrays describe the working week as it has been since 2022, the fixed-length-month rule comes from
+ * a 2022 decree, and the holiday table covers a single year. A date that old is not an old matter, it is a
+ * typo, and the honest answer to a typo is to refuse it rather than to compute from it with full confidence.
+ *
+ * Enforced in `parseIsoDay`, which is the one gate every date enters this module through, and again on the
+ * RESULT in `computeDeadline`, because an in-range event date plus a long period can leave the range on its
+ * own. Those two are the only ways a date reaches a `court_rule_calcs` or `case_deadlines` row, so both
+ * refusals surface as the "check that date" error the calculator and the attach dialog already render, at the
+ * moment the lawyer can still fix it — rather than as a blank field on the case tab weeks later.
+ */
+const MIN_ISO_YEAR = 1000;
+const MAX_ISO_YEAR = 9999;
+
+/** Is this day one the whole product can carry — store it, parse it back, and render it? See the range
+ *  above. Used on the way in and on the way out, so there is one answer rather than two. */
+function isDisplayableDay(d: Date): boolean {
+  const y = d.getUTCFullYear();
+  return y >= MIN_ISO_YEAR && y <= MAX_ISO_YEAR;
+}
+
 /** Parse a `YYYY-MM-DD` calendar day into a UTC-midnight Date, or null if it is not one.
  *
  *  Rejects out-of-range component values rather than letting `Date.UTC` roll them over — "2026-02-31"
  *  would otherwise silently become 3 March, and a deadline computed from a date the user never entered is
- *  worse than one that refuses to compute. */
+ *  worse than one that refuses to compute. A year outside `MIN_ISO_YEAR`–`MAX_ISO_YEAR` is refused for the
+ *  same reason: it is a well-formed string that no answer built from it could be true of. */
 export function parseIsoDay(value: string | null | undefined): Date | null {
   if (!value) return null;
   const m = ISO_DAY.exec(value);
@@ -71,13 +106,22 @@ export function parseIsoDay(value: string | null | undefined): Date | null {
   ) {
     return null;
   }
+  if (!isDisplayableDay(dt)) return null;
   return dt;
 }
 
-/** Format a UTC-midnight Date back to `YYYY-MM-DD`. */
+/** Format a UTC-midnight Date back to `YYYY-MM-DD`.
+ *
+ *  The YEAR is padded, not only the month and the day. It used to be interpolated raw, so a Date in year 202
+ *  came back as "202-09-06" — a string that every consumer of this module then rejects, because `ISO_DAY`,
+ *  `parseIsoDay` and `formatIsoDay` all require exactly four year digits. The calculator printed "Deadline:"
+ *  with nothing after it beside a perfectly correct "overdue by 666,173 days", and Add-to-case wrote that
+ *  same string into a Postgres `date` column, which accepts it happily. Padding makes the output well-formed
+ *  for every year this module admits; keeping the year inside that range is the job of `parseIsoDay` and of
+ *  the result guard in `computeDeadline`. */
 export function toIsoDay(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+  return `${String(d.getUTCFullYear()).padStart(4, "0")}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
 }
 
 /** A new Date `n` calendar days after `d`. Never mutates its argument. */
@@ -136,11 +180,22 @@ export interface CourtCalendar {
    *
    * This is not a refinement anyone would guess — it is written into both free-zone rulebooks, and in the
    * same terms. RDC 2.13/2.14: a period of 5 days or less excludes non-business days, a period of 6 days or
-   * more counts "both normal working days in the DIFC and non-working days". The ADGM Court Procedure Rules
-   * take the identical approach. Without it a 3-day DIFC period computed in plain calendar days can land on
-   * a weekend and come out one or two days short of the real limit.
+   * more counts "both normal working days in the DIFC and non-working days". ADGM Court Procedure Rules 2016
+   * r. 6(2) is the same rule in the same terms — a specified period of 5 days or less does not count a
+   * Saturday, Sunday or public holiday — and r. 2(f) defines a business day as any day other than those
+   * three, which is exactly the `weekend` array plus the holiday table below. Friday is therefore counted at
+   * ADGM even though it is a half day there. Without this rule a 3-day DIFC period computed in plain calendar
+   * days can land on a weekend and come out one or two days short of the real limit.
    */
   shortPeriodWorkingDaysMax: number;
+  /**
+   * The instrument the short-period rule comes from, rendered in the methodology panel. It lives here rather
+   * than in the copy because it is a fact about a rulebook, and a rule number sitting in a translation file is
+   * a rule number that gets translated. Non-null exactly when `shortPeriodWorkingDaysMax` is greater than zero
+   * — a threshold with no instrument behind it is the kind of unsourced claim this corpus exists to keep out,
+   * and `court-rules.check.mts` asserts the pairing.
+   */
+  shortPeriodCitation: string | null;
   /**
    * Onshore, a month is a FIXED 30 days and a year a fixed 365 — Art. 12(5) of Federal Decree-Law No. 42 of
    * 2022 says so expressly — not the equivalent day of the later calendar month. The two diverge by up to
@@ -175,23 +230,59 @@ export interface CourtCalendar {
  * Authority Law No. 7 of 2025 regulates them. ⚠️ Before ~2025 those were federal courts, so a deadline
  * back-computed for an older Sharjah matter should not silently assume the three-day weekend.
  *
- * The short-period rule is a free-zone feature only — RDC 2.13/2.14 in the DIFC and the equivalent in the
- * ADGM Court Procedure Rules. Onshore, Art. 12 of Federal Decree-Law No. 42 of 2022 makes computation plain
+ * The short-period rule is a free-zone feature only — RDC 2.13/2.14 in the DIFC and ADGM Court Procedure
+ * Rules 2016 r. 6(2). Onshore, Art. 12 of Federal Decree-Law No. 42 of 2022 makes computation plain
  * calendar days with no short-period exception, so the threshold is 0 for the four onshore systems and the
  * working-day periods there are the ones the instrument itself expresses in working days.
  */
 export const COURT_CALENDARS: Record<Jurisdiction, CourtCalendar> = {
   // Dubai Courts: Mon–Thu 08:00–15:00, Fri 08:00–11:30 (the court's own contact page).
-  dubai: { weekend: [6, 0], shortPeriodWorkingDaysMax: 0, fixedLengthMonths: true, fridayIsHalfDay: true },
+  dubai: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 0,
+    shortPeriodCitation: null,
+    fixedLengthMonths: true,
+    fridayIsHalfDay: true,
+  },
   // ADJD: Mon–Thu 08:00–14:30, Fri 08:00–11:30.
-  abudhabi: { weekend: [6, 0], shortPeriodWorkingDaysMax: 0, fixedLengthMonths: true, fridayIsHalfDay: true },
+  abudhabi: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 0,
+    shortPeriodCitation: null,
+    fixedLengthMonths: true,
+    fridayIsHalfDay: true,
+  },
   // DIFC Courts Registry: Mon–Fri 08:30–16:00 — Friday is a FULL working day here.
-  difc: { weekend: [6, 0], shortPeriodWorkingDaysMax: 5, fixedLengthMonths: false, fridayIsHalfDay: false },
+  difc: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 5,
+    shortPeriodCitation: "Rules of the DIFC Courts, RDC 2.13–2.14",
+    fixedLengthMonths: false,
+    fridayIsHalfDay: false,
+  },
   // ADGM Courts Registry: Mon–Thu 08:30–17:00, Fri 08:30–13:00.
-  adgm: { weekend: [6, 0], shortPeriodWorkingDaysMax: 5, fixedLengthMonths: false, fridayIsHalfDay: true },
+  adgm: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 5,
+    shortPeriodCitation: "ADGM Court Procedure Rules 2016, r. 6(2)",
+    fixedLengthMonths: false,
+    fridayIsHalfDay: true,
+  },
   // Sharjah: four-day week, Mon–Thu 07:30–15:30. Friday is not a working day at all.
-  sharjah: { weekend: [5, 6, 0], shortPeriodWorkingDaysMax: 0, fixedLengthMonths: true, fridayIsHalfDay: false },
-  federal: { weekend: [6, 0], shortPeriodWorkingDaysMax: 0, fixedLengthMonths: true, fridayIsHalfDay: true },
+  sharjah: {
+    weekend: [5, 6, 0],
+    shortPeriodWorkingDaysMax: 0,
+    shortPeriodCitation: null,
+    fixedLengthMonths: true,
+    fridayIsHalfDay: false,
+  },
+  federal: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 0,
+    shortPeriodCitation: null,
+    fixedLengthMonths: true,
+    fridayIsHalfDay: true,
+  },
 };
 
 /**
@@ -321,7 +412,10 @@ export type DeadlineCaveat =
   /** The computed date fell on a non-working day and was moved to the next working day. */
   | "rolled_forward"
   /** The deadline lands on a Friday, when the court counter closes around midday. */
-  | "half_day";
+  | "half_day"
+  /** The period is short enough that the court's rules count it in working days, though the rule states it
+   *  in calendar days. */
+  | "short_period_working_days";
 
 export interface DeadlineResult {
   /** The due date, `YYYY-MM-DD`. */
@@ -335,6 +429,23 @@ export interface DeadlineResult {
   caveats: readonly DeadlineCaveat[];
   /** Convenience for persistence: false when `holidays_unknown` is present. */
   holidaysComplete: boolean;
+}
+
+/**
+ * Does this rule's period get counted in WORKING days despite being expressed in calendar days?
+ *
+ * Exported because the answer has to be given in three places at once — the arithmetic in `computeDeadline`,
+ * the period badge on the rule card, and the methodology panel — and a badge that reads "3 calendar days"
+ * beside a date counted in working days is the disagreement this function exists to make impossible. The
+ * engine calls it too, so there is one decision, not a copy of one.
+ */
+export function countsShortPeriodInWorkingDays(
+  period: RulePeriod | null | undefined,
+  jurisdiction: Jurisdiction
+): boolean {
+  if (!period || period.unit !== "calendar_days") return false;
+  const max = COURT_CALENDARS[jurisdiction].shortPeriodWorkingDaysMax;
+  return max > 0 && period.value <= max;
 }
 
 /**
@@ -358,8 +469,9 @@ export interface DeadlineResult {
  *     The mock subtracted `Date.now()` from a UTC-midnight instant, so at 04:00 Gulf time on the due date
  *     the difference went negative and the page printed "OVERDUE" on the morning of the deadline.
  *
- * Returns null only for an unparseable event date or a non-positive period — the caller validates first, so
- * this is a guard, not an expected path.
+ * Returns null for an unparseable or out-of-range event date, a non-positive period, or a due date that falls
+ * outside the years `YYYY-MM-DD` can carry — the caller validates first, so this is a guard, not an expected
+ * path, and every caller already renders the null as "check that date".
  */
 export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
   const start = parseIsoDay(input.eventDate);
@@ -423,8 +535,23 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
     default: {
       // The free-zone short-period rule: a calendar-day period at or under the threshold is counted in
       // working days instead. See CourtCalendar.shortPeriodWorkingDaysMax.
-      const shortMax = COURT_CALENDARS[input.jurisdiction].shortPeriodWorkingDaysMax;
-      if (shortMax > 0 && input.value <= shortMax) {
+      //
+      // The caveat is the point, not decoration. The rule's own words say calendar days, the badge on the
+      // card says calendar days and `court_rule_calcs.period_unit` stores 'calendar_days' — all three
+      // correctly report what the INSTRUMENT specifies. The arithmetic then correctly reports what the COURT
+      // counts. Those are two different true statements, and a lawyer reading a date two days later than the
+      // badge implies, with nothing on the page reconciling them, will read one of them as a bug. The result
+      // says so instead.
+      //
+      // `period_unit` deliberately still stores 'calendar_days'. It records the rule, not the method, and the
+      // method is re-derivable from a stored calc row: (jurisdiction, period_value, period_unit) is exactly
+      // the input `countsShortPeriodInWorkingDays` takes. That stops being true the day the threshold becomes
+      // firm-editable rather than a fact about a rulebook, and on that day it has to be persisted — the way
+      // `holidays_complete` already is, for the same reason.
+      //
+      // The probe is built with the LITERAL unit rather than `input.unit`, so an unrecognised unit string
+      // falling through to `default:` keeps taking the plain calendar-day path it takes today.
+      if (countsShortPeriodInWorkingDays({ value: input.value, unit: "calendar_days" }, input.jurisdiction)) {
         let cursor = start;
         let counted = 0;
         while (counted < input.value) {
@@ -433,6 +560,7 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
         }
         raw = cursor;
         countsHolidaysThroughout = true;
+        caveats.push("short_period_working_days");
       } else {
         raw = addDays(start, input.value);
       }
@@ -462,6 +590,16 @@ export function computeDeadline(input: DeadlineInput): DeadlineResult | null {
     rollGuard++;
   }
   if (due.getTime() !== raw.getTime()) caveats.push("rolled_forward");
+
+  // The other end of the range check in `parseIsoDay`, and it has to be here rather than there: the event
+  // date can be entirely reasonable and the ANSWER still leave the four-digit year — a six-year limitation
+  // from 9999, or a roll-forward off 31 December 9999. `toIsoDay` would emit "10005-01-01", which `ISO_DAY`
+  // then refuses, so the date would render as an empty string on every screen and `daysUntil` would report
+  // it as unknown, while sitting on the matter as a real row. Refusing here means both write paths — the
+  // calculator and the attach dialog — surface it as the "check that date" error they already render for an
+  // unparseable one. Only `due` is tested: the period is positive, so start ≤ raw ≤ due, and the floor was
+  // already enforced on `start`.
+  if (!isDisplayableDay(due)) return null;
 
   // A Friday deadline in a jurisdiction with a Friday half-day expires hours earlier than the date implies.
   if (due.getUTCDay() === 5 && COURT_CALENDARS[input.jurisdiction].fridayIsHalfDay) caveats.push("half_day");
@@ -503,10 +641,14 @@ function daysUntilDate(due: Date, now: Date = new Date()): number {
  * date and printed OVERDUE for the whole working day the filing was actually due.
  *
  * The null matters. This returned 0 on a parse failure — the same value that means "due today" — so an
- * unreadable date rendered as an urgent red "Due today" badge: a deadline fabricated out of a bug. Neither
- * event-date input bounds the year, so a years-based rule on a far-future date produces `10005-12-31`, which
- * the four-digit `ISO_DAY` pattern rejects. A sentinel that collides with a real, meaningful value is not a
- * sentinel; callers must render the unknown case as unknown.
+ * unreadable date rendered as an urgent red "Due today" badge: a deadline fabricated out of a bug. A sentinel
+ * that collides with a real, meaningful value is not a sentinel; callers must render the unknown case as
+ * unknown.
+ *
+ * `computeDeadline` no longer PRODUCES an unreadable date — a result outside the four-digit year range is
+ * refused at the moment it is computed rather than stored — but this function reads whatever is in the
+ * database, including rows written before that guard and rows written straight through the API, so the null
+ * path stays and stays exercised.
  */
 export function daysUntil(isoDay: string, now: Date = new Date()): number | null {
   const due = parseIsoDay(isoDay);
@@ -724,7 +866,9 @@ export const CASE_DEADLINES_FETCH_LIMIT = 200;
 // ---------------------------------------------------------------------------------------------
 
 /**
- * SQLSTATEs raised by this feature's triggers — CR001 and CR002 in 00031 F, CR003 in 00032. The CODE is the
+ * SQLSTATEs raised by this feature's triggers — CR001 in 00031 F, CR003 in 00032, CR004 in 00033 C. CR002 is
+ * no longer raised anywhere: 00033 B replaced the rejecting history cap with a ring buffer that trims instead.
+ * It stays in this table because an older database still carries 00031's version. The CODE is the
  * contract; the English message travelling with it is for the server log, never the user — it cannot be
  * localized, and a wording tweak in the migration must not change what a lawyer reads.
  */
@@ -757,8 +901,10 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
     // either a race or a direct API call — "check what you entered" is the honest advice either way.
     case "23514":
       return "errorInvalid";
-    // The duplicate guard on Add-to-Case (00031 D). Not a failure from the user's point of view: the
-    // deadline they asked for is on the case. The caller reports success and says it was already there.
+    // The duplicate guard on Add-to-Case (00031 D). This is NOT the caller's whole answer: because a rule's
+    // identity survives an edit of its content, a duplicate can mean either "already there and correct" or
+    // "already there and now wrong". The caller reads the stored row back and decides — repairing it, or
+    // reporting that it could not tell. This key is the fallback for the paths that never get that far.
     case "23505":
       return "errorDuplicate";
     // Everything else falls through to `sharedDbErrorKey`: the migration-required codes (42703 / PGRST204 /
