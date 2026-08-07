@@ -37,6 +37,22 @@ export default function RegisterPage() {
     }
 
     const supabase = createClient();
+    // Everything in options.data lands in auth.users.raw_user_meta_data, which is written by an
+    // anonymous caller holding nothing but the publishable anon key. Anyone can therefore put any
+    // value they like in here by calling supabase.auth.signUp directly, without ever loading this
+    // page, so nothing sent from here can be treated as a decision the server is entitled to trust.
+    // Only self-descriptive display strings belong in this object: full_name becomes the profile's
+    // display name and firm_name becomes the new firm's name, and both are visible only inside the
+    // brand-new single-member tenant that the signup creates.
+    //
+    // In particular do NOT re-add role, permissions or tenant_id. This call used to send
+    // role: "admin", and the trigger obeyed it, which made the register page a working demonstration
+    // of a privilege-escalation hole rather than the cause of one. handle_new_user() now assigns all
+    // three server-side (migration 00034): it always mints a FRESH tenant so a caller can never aim
+    // their profile at an existing firm, it sets role = 'admin' because the creator of a new firm has
+    // to be able to administer it, and it starts permissions empty. Those three keys are ignored on
+    // arrival now, so sending them would not change the outcome -- it would only teach the next
+    // reader that the browser gets a say in authorization, and hand an attacker the payload to copy.
     const { error } = await supabase.auth.signUp({
       email: formData.email,
       password: formData.password,
@@ -44,7 +60,6 @@ export default function RegisterPage() {
         data: {
           full_name: formData.fullName,
           firm_name: formData.firmName,
-          role: "admin",
         },
       },
     });

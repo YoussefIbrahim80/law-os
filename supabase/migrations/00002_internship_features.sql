@@ -9,42 +9,72 @@
 --    Two bugs: (a) SECURITY DEFINER with no search_path so unqualified
 --    table refs don't resolve; (b) it set profiles.tenant_id to a random
 --    uuid with no matching tenants row (FK violation). Both fixed here.
+--
+--    ⚠️ THE AUTHORITATIVE DEFINITION OF THIS FUNCTION IS 00034, NOT THIS FILE.
+--    The body below used to read tenant_id, role and permissions out of
+--    NEW.raw_user_meta_data -- which is whatever an anonymous caller passed to
+--    supabase.auth.signUp() -- and 00034 removes those three reads. The full
+--    write-up of the vulnerability, the exploit and every design decision lives
+--    in that file's header; it is not repeated here.
+--
+--    So why does the hardened body appear THREE times -- here, in 00001, and in
+--    00034? Because a fix that lives only in the later file is not a fix, it is
+--    a race with whoever still has an earlier one open in a SQL Editor tab.
+--    Two things go wrong if an earlier copy stays vulnerable: a FRESH database
+--    installs the exploitable body on its way past that file and carries it
+--    until 00034 runs, and a re-run of that file alone on an already-hardened
+--    database silently REVERTS 00034 while every existence check stays green.
+--    That is the one-object-two-owners trap this branch was bitten by four
+--    times across 00031-00033. All three copies are kept byte-identical on
+--    purpose; 00034 D's probe reads the DEPLOYED source, so /api/health can
+--    tell which of them is actually installed.
+--
+--    EDITING THIS FILE DOES NOT REACH THE LIVE DATABASE. 00001-00033 are all
+--    applied; only a NEW migration changes a running database. 00034 is what
+--    the live database needs, and it must be applied.
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   new_tenant_id uuid;
 BEGIN
-  -- Use an explicit tenant_id from signup metadata if present, otherwise
-  -- create a tenant row (named from firm_name, defaulting to 'Demo Firm').
-  IF (NEW.raw_user_meta_data ? 'tenant_id') THEN
-    new_tenant_id := (NEW.raw_user_meta_data->>'tenant_id')::uuid;
-  ELSE
-    INSERT INTO public.tenants (name)
-    VALUES (COALESCE(NULLIF(NEW.raw_user_meta_data->>'firm_name', ''), 'Demo Firm'))
-    RETURNING id INTO new_tenant_id;
-  END IF;
+  -- Unconditionally mint the firm. Nothing the caller sends can aim this row at an existing tenant, which
+  -- closes the cross-tenant attach outright instead of resting it on a firm's uuid staying unguessable --
+  -- and an ordinary member of a firm already knows their own firm's uuid.
+  --
+  -- firm_name is self-descriptive prose, so it is still read. It is clamped because tenants.name is an
+  -- unbounded TEXT column written at this point by a caller who has not authenticated to anything.
+  INSERT INTO public.tenants (name)
+  VALUES (left(COALESCE(NULLIF(NEW.raw_user_meta_data->>'firm_name', ''), 'Demo Firm'), 200))
+  RETURNING id INTO new_tenant_id;
 
+  -- Role and permissions are decided HERE. The creator of a brand-new firm is that firm's admin, and that
+  -- is a grant over an empty tenant whose only member is the grantee -- not an escalation. The escalation
+  -- was only ever "admin of someone else's firm", and the fresh tenant above made it unreachable. Forcing
+  -- 'lawyer' instead, which an earlier plan called for, would leave every newly created firm with nobody
+  -- able to administer it. permissions starts empty and is firm-maintained from then on.
+  --
+  -- full_name is clamped for the same reason firm_name is: unbounded TEXT, unauthenticated writer.
   INSERT INTO public.profiles (id, tenant_id, email, full_name_en, role, permissions)
   VALUES (
     NEW.id,
     new_tenant_id,
     NEW.email,
-    COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), NEW.email),
-    COALESCE(NEW.raw_user_meta_data->>'role', 'lawyer'),
-    COALESCE(
-      ARRAY(SELECT jsonb_array_elements_text(NEW.raw_user_meta_data->'permissions')),
-      '{}'
-    )
+    left(COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), NEW.email), 200),
+    'admin',
+    '{}'
   );
   RETURN NEW;
 END;
 $$;
--- (The on_auth_user_created trigger from 00001 already points at this function.)
+-- (The on_auth_user_created trigger from 00001 already points at this function.
+--  00034 B re-attaches it only if it has gone missing, and 00034 C revokes
+--  EXECUTE on it from anon and authenticated -- neither belongs here, because
+--  this file must stay re-runnable on a database that has never seen 00034.)
 
 -- ============================================================
 -- 1. Generic BEFORE INSERT trigger: stamp tenant_id from the

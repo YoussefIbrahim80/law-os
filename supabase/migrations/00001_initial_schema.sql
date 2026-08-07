@@ -511,24 +511,56 @@ END $$;
 -- ============================================
 -- FUNCTION: Create profile on user signup
 -- ============================================
-CREATE OR REPLACE FUNCTION handle_new_user()
-RETURNS TRIGGER AS $$
+-- The authoritative definition of this function is 00034. The hardened body is repeated here, and in
+-- 00002 §0, for one reason: `CREATE OR REPLACE` means whichever file runs LAST wins, so a file left
+-- carrying a vulnerable body is a loaded gun aimed at every later fix. This branch has already been bitten
+-- four times by one object with two owners. Re-running any of the three files now converges on the same
+-- hardened body instead of silently reopening the hole, and `signup_trigger_hardened()` (00034 D) asserts
+-- the DEPLOYED body is the hardened one rather than merely that the function exists.
+--
+-- What it must never do: read `tenant_id`, `role` or `permissions` from `raw_user_meta_data`. That column is
+-- whatever an anonymous caller passed to `supabase.auth.signUp({ options: { data } })`, and `profiles` has
+-- no INSERT policy, so this SECURITY DEFINER trigger is the ONLY writer of a profile row. Trusting it let a
+-- caller name the tenant that `get_user_tenant_id()` — and therefore every RLS policy in the schema —
+-- resolves against, and self-declare `role = 'admin'`.
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  new_tenant_id uuid;
 BEGIN
-  INSERT INTO profiles (id, tenant_id, email, full_name_en, role, permissions)
+  -- Unconditionally mint the firm. Nothing the caller sends can aim this row at an existing tenant, which
+  -- closes the cross-tenant attach outright instead of resting it on a firm's uuid staying unguessable --
+  -- and an ordinary member of a firm already knows their own firm's uuid.
+  --
+  -- firm_name is self-descriptive prose, so it is still read. It is clamped because tenants.name is an
+  -- unbounded TEXT column written at this point by a caller who has not authenticated to anything.
+  INSERT INTO public.tenants (name)
+  VALUES (left(COALESCE(NULLIF(NEW.raw_user_meta_data->>'firm_name', ''), 'Demo Firm'), 200))
+  RETURNING id INTO new_tenant_id;
+
+  -- Role and permissions are decided HERE. The creator of a brand-new firm is that firm's admin, and that
+  -- is a grant over an empty tenant whose only member is the grantee -- not an escalation. The escalation
+  -- was only ever "admin of someone else's firm", and the fresh tenant above made it unreachable. Forcing
+  -- 'lawyer' instead, which an earlier plan called for, would leave every newly created firm with nobody
+  -- able to administer it. permissions starts empty and is firm-maintained from then on.
+  --
+  -- full_name is clamped for the same reason firm_name is: unbounded TEXT, unauthenticated writer.
+  INSERT INTO public.profiles (id, tenant_id, email, full_name_en, role, permissions)
   VALUES (
     NEW.id,
-    COALESCE((NEW.raw_user_meta_data->>'tenant_id')::UUID, uuid_generate_v4()),
+    new_tenant_id,
     NEW.email,
-    COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.email),
-    COALESCE(NEW.raw_user_meta_data->>'role', 'lawyer'),
-    COALESCE(
-      ARRAY(SELECT jsonb_array_elements_text(NEW.raw_user_meta_data->'permissions')),
-      '{}'
-    )
+    left(COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), NEW.email), 200),
+    'admin',
+    '{}'
   );
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users

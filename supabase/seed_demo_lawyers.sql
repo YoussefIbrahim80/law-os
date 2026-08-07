@@ -14,12 +14,16 @@
 -- profiles.rating) FIRST. The demo admin (admin@ecase.ae) must already exist
 -- (seed_demo / seed_demo_extra).
 --
--- HOW IT PLACES THE PROFILES (no superuser needed): each auth.users row carries `tenant_id` in
--- raw_user_meta_data, and the existing handle_new_user trigger (00002) honors that — it creates
--- the profile DIRECTLY in the demo tenant (no orphan tenant, no NOT NULL violation). So we do
--- NOT disable triggers (the earlier session_replication_role approach needed a superuser GUC the
--- hosted `postgres` role lacks). Step 2's ON CONFLICT upsert then fills full_name_ar +
--- specializations and is also robust if a hardened trigger placed the row in another tenant
+-- HOW IT PLACES THE PROFILES (no superuser needed): step 1 inserts the auth.users rows, and
+-- handle_new_user() fires and creates a profile for each. As of 00034 that trigger IGNORES
+-- `tenant_id` and `role` in raw_user_meta_data entirely -- it mints a FRESH tenant per signup and
+-- assigns role='admin' -- because trusting those two fields was a live privilege-escalation hole.
+-- So the trigger no longer places these profiles anywhere useful, and step 2's ON CONFLICT upsert
+-- is what actually moves each row into the demo tenant and restores role='lawyer'. That upsert is
+-- now load-bearing rather than a tidy-up. We still do NOT disable triggers (the earlier
+-- session_replication_role approach needed a superuser GUC the hosted `postgres` role lacks).
+-- The freshly minted per-signup tenants are harmless leftovers on a rebuild: empty, unreferenced
+-- once step 2 re-points the profile, and never surfaced by the app.
 -- (it forces tenant_id back to the demo tenant).
 --
 -- Idempotent: fixed UUIDs + ON CONFLICT, so re-running is safe. Passwords = 'demo1234'
@@ -40,8 +44,10 @@ BEGIN
     RAISE EXCEPTION 'Demo admin (admin@ecase.ae) not found — run seed_demo first.';
   END IF;
 
-  -- 1. auth.users (minimal, email-confirmed). raw_user_meta_data carries tenant_id + full_name +
-  --    role so handle_new_user creates each profile in the demo tenant. The trailing empty-string
+  -- 1. auth.users (minimal, email-confirmed). raw_user_meta_data still carries tenant_id + role, but
+  --    since 00034 the trigger IGNORES both -- they are left here only so this file still works
+  --    against a pre-00034 database, and step 2 is what actually places the profile and sets the
+  --    role. Do not add a field here expecting the trigger to honour it. The trailing empty-string
   --    token columns are the classic NOT NULL-with-default GoTrue columns; '' keeps this portable.
   INSERT INTO auth.users (
     instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
@@ -81,6 +87,14 @@ BEGIN
     tenant_id       = EXCLUDED.tenant_id,
     full_name_en    = EXCLUDED.full_name_en,
     full_name_ar    = EXCLUDED.full_name_ar,
+    -- `role` is in this SET list deliberately. 00034 stopped handle_new_user() reading `role` from signup
+    -- metadata and now assigns 'admin' to whoever creates a tenant -- correct for a real firm creator, but
+    -- these three rows are born from step 1's auth.users insert, so on a FRESH rebuild all three arrived as
+    -- firm admins. Omitting `role` here let that stick, and role='admin' is the ONLY authorization check on
+    -- the firm-wide AI kill switch (api/admin/ai-enabled) and the default-template guard (00030) -- so a
+    -- demo firm would silently have four admins. Forcing it back to the seeded value keeps the file's own
+    -- intent (three lawyers, one admin) true regardless of what the trigger decided.
+    role            = EXCLUDED.role,
     specializations = EXCLUDED.specializations,
     rating          = EXCLUDED.rating,
     is_active       = TRUE;
