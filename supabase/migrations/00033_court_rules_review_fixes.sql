@@ -17,7 +17,18 @@
 -- simultaneously resurrecting. A probe belongs in exactly one file: the LAST one, which is the only file
 -- that knows every object that ought to exist.
 --
--- Idempotent. Apply in the Supabase SQL Editor AFTER 00031 and 00032.
+-- And it takes sole ownership of TWO MORE objects that turned out to have the same problem, because B and D
+-- as first written only REPLACED what 00031 still created: `enforce_court_rule_calc_cap()` with its trigger,
+-- and the rules-list index. Replacing an object from a later file is not ownership — it holds exactly until
+-- somebody re-applies the earlier one. That is now the third and fourth instance of the same defect in a
+-- three-file chain, so the rule is stated once and applied everywhere: an object is CREATED in one file, and
+-- where two files disagree about its form, the creating file is the last one.
+--
+-- Idempotent, and safe to re-apply on a database where it has already run: every statement below is
+-- CREATE OR REPLACE, IF NOT EXISTS, a re-attached identical trigger, or a REVOKE of a privilege that is
+-- already absent.
+--
+-- Apply in the Supabase SQL Editor AFTER 00031 and 00032.
 
 SET search_path = public, extensions;
 
@@ -26,7 +37,10 @@ SET search_path = public, extensions;
 --
 --    court_rule_calcs records what the product TOLD the lawyer — which is why it snapshots `rule_title`
 --    instead of joining to a rule that may later change, and why `holidays_complete` is stored rather than
---    recomputed. 00031 granted `authenticated` all four verbs, so any member of the tenant could PATCH a row
+--    recomputed. 00031 itself grants only SELECT and INSERT here — the UPDATE and DELETE this section removes
+--    come from the platform default grant Supabase applies to a newly created table in `public`, which is the
+--    whole reason this REVOKE is necessary rather than redundant. However they arrived, any member of the
+--    tenant could PATCH a row
 --    to rewrite `due_date`, replace `rule_title`, or flip `holidays_complete` to TRUE and make a result that
 --    was flagged uncertain look confirmed. Nothing constrained an UPDATE at all: 00032's identity trigger is
 --    BEFORE INSERT, and 00032 drops the CHECK.
@@ -57,6 +71,18 @@ REVOKE UPDATE, DELETE ON public.court_rule_calcs FROM authenticated;
 --    CR002 becomes unreachable by ordinary use. That is the point, not an oversight: the copy behind it
 --    ("your firm has reached the maximum number of saved calculations") described a state the product now
 --    resolves for the firm instead of reporting to it.
+--
+--    THIS FILE IS NOW THE ONLY OWNER OF BOTH THE FUNCTION AND ITS TRIGGER. 00031 F used to create the
+--    function too, with the rejecting body, and to attach the trigger. Replacing a body from a later file
+--    while an earlier file still creates it is not ownership at all — it only holds for as long as nobody
+--    re-applies the earlier file, and the RUNBOOK invited exactly that. Re-running 00031 alone would have
+--    restored the rejecting body AND dropped the SECURITY DEFINER, wedging every Calculate click for a firm
+--    already past 5000 rows, with no relief reachable from the product. The trigger came here with the
+--    function because a CREATE TRIGGER in 00031 would name a function 00031 no longer creates.
+--
+--    ⚠️ E's probe distinguishes this body from the old one partly by matching this function's source for the
+--    literal `DELETE FROM public.court_rule_calcs`. If you reword that statement, update the probe with it,
+--    or the probe goes back to reporting green for either body — which is the failure it exists to end.
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.enforce_court_rule_calc_cap()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
@@ -80,6 +106,16 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION public.enforce_court_rule_calc_cap() FROM PUBLIC, anon, authenticated;
+
+-- STATEMENT-level with a transition table, unchanged from 00031 F and for the reason 00031 F gives: a
+-- per-row trigger counting existing rows cannot see rows inserted earlier in its own statement, so a bulk
+-- insert slips straight past it (the 00029 A lesson). Re-attaching an identical trigger is a no-op on a
+-- database where 00031 already attached it.
+DROP TRIGGER IF EXISTS court_rule_calcs_cap ON public.court_rule_calcs;
+CREATE TRIGGER court_rule_calcs_cap
+  AFTER INSERT ON public.court_rule_calcs
+  REFERENCING NEW TABLE AS newrows
+  FOR EACH STATEMENT EXECUTE FUNCTION public.enforce_court_rule_calc_cap();
 
 -- ============================================================
 -- C. The cap canon, applied to the table it was missed on.
@@ -127,6 +163,11 @@ CREATE TRIGGER case_deadlines_cap
 --    tenant predicate, which that index cannot serve. Harm is bounded by the 500-row cap, so this is
 --    correctness of intent rather than a measured regression — but an index whose comment describes a query
 --    nobody sends is a trap for whoever tunes this next.
+--
+--    The DROP stays even though 00031 no longer creates the index, because it is what fixes the databases
+--    where 00031 already did — this one included. Creating the replacement here rather than there is what
+--    stops a later single-file re-apply of 00031 from putting the wrong index back under its own
+--    IF NOT EXISTS guard.
 -- ============================================================
 CREATE INDEX IF NOT EXISTS court_rules_tenant_created_idx
   ON public.court_rules (tenant_id, created_at DESC);
@@ -138,17 +179,23 @@ DROP INDEX IF EXISTS public.court_rules_tenant_jurisdiction_idx;
 --    Asserts the objects of all three migrations. Both directions of every lockdown per 00025 G.3: a
 --    too-narrow REVOKE is caught as well as a missing one, which is what makes A and B verifiable from
 --    /api/health rather than from someone's memory of having run this.
+--
+--    And for B specifically it asserts a BODY, not an object. Every other line here can ask whether something
+--    EXISTS, because every other object in this feature has only ever had one correct form. B's function has
+--    had two — 00031's, which refused the insert, and this file's, which trims — and
+--    `to_regprocedure('public.enforce_court_rule_calc_cap()') IS NOT NULL` is true of both. That was the
+--    original line, and it meant a database on which the wrong body had been restored went on reporting
+--    `court_rules_behaviour_00031: true` while every Calculate click failed. A probe that cannot tell the
+--    regression from the fix is not a probe; green while broken is the outcome this section exists to end.
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()
 RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
   RETURN
-     -- 00031: the cap machinery and the retention function.
+     -- 00031 F: the firm-rule cap. 00031 G: the retention function.
          to_regprocedure('public.enforce_court_rule_cap()') IS NOT NULL
-     AND to_regprocedure('public.enforce_court_rule_calc_cap()') IS NOT NULL
      AND to_regprocedure('public.prune_court_rule_calcs(interval)') IS NOT NULL
      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rules_cap' AND NOT tgisinternal)
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)
      -- 00031 D: the duplicate guard on Add-to-Case.
      AND EXISTS (SELECT 1 FROM pg_indexes
                   WHERE schemaname = 'public' AND indexname = 'case_deadlines_source_unique')
@@ -164,6 +211,27 @@ BEGIN
      AND to_regprocedure('public.court_rule_calc_identifies_rule()') IS NOT NULL
      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_identify' AND NOT tgisinternal)
      AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rule_calcs_rule_identified')
+     -- 00033 B: the history cap is the RING BUFFER, not 00031's rejecting body. Three properties, all
+     -- inside ONE EXISTS over pg_proc so the privilege test cannot be handed a function that is missing:
+     --   • SECURITY DEFINER — load-bearing, not cosmetic. A alone revoked DELETE on this table from
+     --     `authenticated`, so a trim running with the caller's rights is refused with 42501 on the very
+     --     insert it is meant to make room for. 00031's rejecting body never needed it and never had it,
+     --     which is what makes it the cleanest single signal that the wrong body is installed.
+     --   • the source contains the trim. A future body could be SECURITY DEFINER and still not trim.
+     --   • it is NOT executable by `authenticated`, asserted here rather than beside its two siblings
+     --     below because this is the one of the three that runs as the owner.
+     AND EXISTS (
+           SELECT 1
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname  = 'enforce_court_rule_calc_cap'
+              AND p.pronargs = 0
+              AND p.prosecdef
+              AND p.prosrc LIKE '%DELETE FROM public.court_rule_calcs%'
+              AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')
+         )
+     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)
      -- 00033 C: the third cap.
      AND to_regprocedure('public.enforce_case_deadline_cap()') IS NOT NULL
      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'case_deadlines_cap' AND NOT tgisinternal)

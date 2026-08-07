@@ -1,15 +1,28 @@
 # Supabase runbook — migrations, seeds, scheduled jobs
 
-All SQL is applied by hand in the Supabase **SQL Editor** (there is no migration runner yet). Files are
-idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Apply in the order below.
+All SQL is applied by hand in the Supabase **SQL Editor** (there is no migration runner yet). Every file is
+individually idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so **running a file twice cannot fail**.
+That is not the same claim as "re-applying is safe", and the difference has bitten this project four times.
 
-> ⚠️ **"Re-applying is safe" means re-applying the CHAIN, not one file out of it.** Re-running a single
-> earlier file can undo a later one: an `IF NOT EXISTS` guard tests for absence, and a later migration that
-> deliberately DROPPED something makes that guard pass. This bit for real — re-running `00031` alone put back
-> the CHECK `00032` exists to drop, and its `CREATE OR REPLACE` of the shared health probe simultaneously
-> replaced the check that would have reported it. Both are fixed (`00031` no longer creates that constraint,
-> and the probe now has one owner, `00033`), but the general rule stands: if you need to re-apply, re-apply
-> from that file forward to the end of the chain.
+> ⚠️ **Re-apply the CHAIN FROM THAT FILE FORWARD, never one file out of the middle.**
+>
+> Idempotent means each file converges to *its own* end state. A file in the middle of a chain converges to
+> the state of the schema **as it was when that file was written** — which a later file may deliberately have
+> moved on from. An `IF NOT EXISTS` guard tests for ABSENCE, and a later migration that dropped or replaced
+> something is exactly what makes that guard pass, so the earlier file puts the old form straight back. A
+> `CREATE OR REPLACE` does not even need a guard to fail this way: it simply wins.
+>
+> This has happened four times on the `00031`–`00033` chain alone. Re-running `00031` alone used to put back
+> the CHECK that `00032` drops (making a used firm rule undeletable), restore the *rejecting* body of the
+> calculation-history cap that `00033` replaces with a ring buffer (wedging every Calculate click for a firm
+> past 5000 rows), re-create an index `00033` drops, **and** overwrite the shared health probe with an older
+> body that reported green through all of it.
+>
+> All four are fixed the same way — every object is now created in exactly one file, and where two files
+> disagree about its form, that file is the LAST one — and the probe now checks the cap function's *body*
+> rather than its existence, so a restored old body reports `court_rules_behaviour_00031: false` instead of
+> green. **The rule still stands regardless:** if you need to re-apply anything, re-apply from that file
+> forward to the end of the chain. It is the only procedure that is safe without reading the files first.
 
 ## Fresh database (from empty)
 
@@ -67,6 +80,15 @@ forever, and the only relief was a service_role prune that deletes by AGE), adds
 `case_deadlines`, replaces an index built for a predicate the feature never sends, and takes sole ownership of
 the health probe.
 
+> 🔁 **If your database was migrated before this revision, re-run `00033` once.** It is the last file in the
+> chain, every statement in it is `CREATE OR REPLACE` / `IF NOT EXISTS` / a re-attached identical trigger / a
+> REVOKE of an already-absent privilege, and it is safe to run against a database where it has already run.
+> Nothing about the schema changes; what changes is that `00033` now also CREATES the history-cap function's
+> trigger (`00031` no longer does) and that `court_rules_migrations_ok()` now asserts the cap function is the
+> SECURITY DEFINER ring buffer rather than merely that a function of that name exists. Until you re-run it,
+> `/api/health` cannot tell you which body is installed — it will still report `true` either way, which is the
+> exact blind spot being closed.
+
 **`00032` fixes a defect in `00031` and must be applied with it.** `00031` gave `court_rule_calcs` a CHECK
 requiring every history row to name its rule (`rule_id IS NOT NULL OR builtin_rule_key <> ''`). That is right
 for an INSERT and wrong as a CHECK, because a CHECK is re-evaluated on every UPDATE — including the one
@@ -99,6 +121,10 @@ Three things in `00031` are worth knowing before you hand-edit it:
 - **`court_rules.source_url` is CHECK-constrained to `^https?://`.** It is rendered as a clickable link on a
   page listing firm-authored rows, so an unconstrained value is a stored-XSS vector (`javascript:` in an
   href executes in the reader's session). The page validates too, but the page is only the affordance.
+- **Three objects it reads as though it should create, it deliberately does not:** the calculation-history cap
+  function and its trigger, the rules-list index, and `court_rules_migrations_ok()`. Each is corrected further
+  down the chain, so each is created only in the file that knows the corrected form (`00033` for all three).
+  In-file comments say so at each site. Do not "restore" them here — that is the bug, not a tidy-up.
 
 ## Incremental (§5 client onboarding)
 
@@ -218,10 +244,15 @@ probes:
   attached, the create/stats RPCs exist, the one-default-per-firm unique index is present, the progress view
   is `security_invoker`, and the lockdown held in BOTH directions (the trigger functions are NOT callable by
   `authenticated`, and the two user-facing RPCs ARE).
-- `court_rules_behaviour_00031` — `00031`'s `court_rules_migrations_ok()`: the two statement-level cap
-  triggers are attached, the Add-to-case duplicate index exists, the caseless-deadline and source-URL-scheme
-  CHECKs are present, the `period_days` → `period_value` rename actually ran, and the prune/cap functions are
-  NOT callable by `authenticated`.
+- `court_rules_behaviour_00031` — `00033`'s `court_rules_migrations_ok()` (the key name is historical; the
+  function is owned by the last file in the chain, not the first): the three statement-level cap triggers are
+  attached, the Add-to-case duplicate index exists, the caseless-deadline and source-URL-scheme CHECKs are
+  present, the `period_days` → `period_value` rename actually ran, `00032`'s identity trigger replaced the
+  CHECK that made a used rule undeletable, `court_rule_calcs` is append-only for a user session, and the
+  prune/cap functions are NOT callable by `authenticated`. One assertion goes further than existence: the
+  history cap must be the **ring buffer** — SECURITY DEFINER, with a body that actually trims — because
+  `00031`'s superseded body had the same name and signature, so a probe that only asked whether the function
+  existed reported green on a database where every Calculate click was being refused.
 
 So a half-migrated deploy where a trigger, a grant or the view's `security_invoker` is missing now reports
 `migrationsComplete: false`. If it is `false`, those protections/routes are silently off or broken — finish

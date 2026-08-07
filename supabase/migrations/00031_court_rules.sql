@@ -13,7 +13,13 @@
 --      case is invisible in this product, so it must not be storable.
 --   E. Provenance + a duplicate guard on case_deadlines, so "Add to Case" twice cannot make two rows.
 --   F. Caps and length limits, enforced for EVERY path that inserts (the §5 lesson).
---   G. court_rules_migrations_ok() for /api/health.
+--   G. Retention for the append-only history table.
+--
+-- What this file deliberately does NOT define, though earlier drafts of it did: `court_rules_migrations_ok()`,
+-- the calculation-history cap, and the rules-list index. Every one of those is corrected or replaced further
+-- down the chain, so every one of them is created ONLY in the later file that knows the corrected form. An
+-- earlier file that also creates them is not a harmless duplicate — it is a regression waiting for the next
+-- single-file re-apply. See E, F and H for each case.
 --
 -- WHY THERE IS NO SEED HERE — the same reason 00025 gives, and it is the reason this table has stayed empty:
 -- `court_rules.tenant_id` is NOT NULL, so seeding the official UAE rules would cover the firms that exist the
@@ -299,9 +305,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS case_deadlines_source_unique
 -- ============================================================
 -- E. Indexes for the queries this feature actually runs.
 -- ============================================================
--- The rules list, filtered by tab. (idx_court_rules_tenant from 00002 is a redundant prefix of this.)
-CREATE INDEX IF NOT EXISTS court_rules_tenant_jurisdiction_idx
-  ON public.court_rules (tenant_id, jurisdiction);
+-- The rules list. Its index is NOT created here either, and for the same reason as F.
+--
+-- This file used to create `court_rules_tenant_jurisdiction_idx` on (tenant_id, jurisdiction), described as
+-- "the rules list, filtered by tab" — a predicate `getFirmCourtRules` never actually sends, because the tab
+-- filter is client-side over the merged built-in + firm set. 00033 D drops it and creates
+-- (tenant_id, created_at DESC), which is the order the read really asks for. A `CREATE INDEX IF NOT EXISTS`
+-- left here would pass its own guard on a database where 00033 had already dropped it — the guard tests for
+-- ABSENCE, and the later file is what makes it absent — and put the wrong index straight back. Harmless to
+-- correctness and bounded by the 500-row cap, but it is the identical shape to the constraint in C and the
+-- function in F, so it is resolved the identical way: one object, one owner, and the owner is 00033 D.
+--
+-- 00002's idx_court_rules_tenant is dropped here regardless, because (tenant_id) is a redundant leading
+-- prefix of either candidate and nothing about that depends on which one the chain settles on.
 DROP INDEX IF EXISTS public.idx_court_rules_tenant;
 
 -- The history panel: this firm's calculations, newest first.
@@ -353,31 +369,30 @@ CREATE TRIGGER court_rules_cap
   REFERENCING NEW TABLE AS newrows
   FOR EACH STATEMENT EXECUTE FUNCTION public.enforce_court_rule_cap();
 
--- The same shape for calculation history, which one user could otherwise grow without bound by holding down
--- a button. A higher ceiling, because history is expected to accumulate — the prune below is what keeps it
--- from doing so forever.
-CREATE OR REPLACE FUNCTION public.enforce_court_rule_calc_cap()
-RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
-BEGIN
-  IF EXISTS (
-    SELECT 1
-      FROM public.court_rule_calcs c
-     WHERE c.tenant_id IN (SELECT DISTINCT n.tenant_id FROM newrows n)
-     GROUP BY c.tenant_id
-    HAVING count(*) > 5000
-  ) THEN
-    RAISE EXCEPTION 'too many stored calculations' USING ERRCODE = 'CR002';
-  END IF;
-  RETURN NULL;
-END;
-$$;
-REVOKE ALL ON FUNCTION public.enforce_court_rule_calc_cap() FROM PUBLIC, anon, authenticated;
-
-DROP TRIGGER IF EXISTS court_rule_calcs_cap ON public.court_rule_calcs;
-CREATE TRIGGER court_rule_calcs_cap
-  AFTER INSERT ON public.court_rule_calcs
-  REFERENCING NEW TABLE AS newrows
-  FOR EACH STATEMENT EXECUTE FUNCTION public.enforce_court_rule_calc_cap();
+-- The calculation history needs a ceiling of its own — one user can otherwise grow it without bound by
+-- holding down a button — but NEITHER that function NOR its trigger is defined here.
+--
+-- This file used to carry a `CREATE OR REPLACE FUNCTION public.enforce_court_rule_calc_cap()` whose body
+-- REFUSED the insert once a tenant held more than 5000 rows (`RAISE EXCEPTION … ERRCODE = 'CR002'`), and
+-- 00033 B carries a `CREATE OR REPLACE` of the very same function with a self-trimming ring buffer instead.
+-- One function, two owners, and the later owner only wins while it happens to run last. Re-applying this file
+-- on a database already at 00033 — which the RUNBOOK invited, and which this project has actually done —
+-- silently restored the rejecting body and dropped its SECURITY DEFINER along with it. A firm already past
+-- 5000 stored calculations would then have had every Calculate click refused, permanently: the only other
+-- relief is `prune_court_rule_calcs`, which is service_role-only and deletes by AGE, and a history that has
+-- just hit a count cap is by definition recent.
+--
+-- Four objects in this three-file chain turned out to have two owners, each found only after the previous
+-- one was fixed: the constraint in C, the probe in H, the index in E, and this. That is the §5 canon failing
+-- in a new dimension — the lesson there was to enumerate every path that WRITES a piece of state, and the
+-- one here is that a schema object has paths too, and a migration file is one of them. The rule the chain now
+-- holds to: an object is CREATED in exactly one file, and where the files disagree about its form, that file
+-- is the LAST one, because it is the only one that knows which form is correct.
+--
+-- The trigger moves with the function rather than staying behind, because it cannot outlive it: a
+-- CREATE TRIGGER here would name a function this file no longer creates, and on a fresh database 00031 runs
+-- before 00033. Both now live in 00033 B. Between the two files a fresh database therefore has no ceiling on
+-- the history table, which is the same window in which it also has no rows.
 
 -- ============================================================
 -- G. Retention for the append-only history table.
