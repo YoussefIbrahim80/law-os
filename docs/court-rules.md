@@ -127,7 +127,10 @@ list, that the date was rolled forward, that the deadline lands on a court half-
 the holiday one is persisted with the calculation, because a stored result that forgot it was uncertain
 would present as more certain than it was.
 
-Regression checks: `npx tsx src/lib/court-rules.check.mts` (59 assertions, no test framework required).
+Regression checks: `npx tsx src/lib/court-rules.check.mts` (79 assertions, no test framework required).
+The count grew from 59 during the product-readiness pass: the script now also asserts that a calculation read
+back out of history carries the same qualifications the calculator gave it, and that the corpus verification
+date is a working mechanism rather than a decoration.
 
 ### Add to Case
 
@@ -262,6 +265,18 @@ missing columns.
 that has ever been used in a calculation is refused by the database (`23514`), because the FK's
 `ON DELETE SET NULL` trips a constraint meant only for inserts.
 
+`00033_court_rules_review_fixes.sql` — the database half of the code review: `court_rule_calcs` made
+append-only for a user session, the history cap turned from a rejection into a self-trimming ring buffer, the
+missing per-case cap on `case_deadlines`, and an index rebuilt for the predicate the feature actually sends.
+
+`00036` / `00037` / `00038` — the database half of the product-readiness review, and all three are
+**additive**: provenance columns on `case_deadlines`, the `court_rule_suppressions` table, and the
+`audit_log` lockdown plus `case_deadlines.updated_by`. Every read against them tolerates their absence
+(`42703` / `42P01` / `PGRST205`), so a database that has not caught up degrades rather than breaking — which
+is what answers the objection, recorded under "Deliberately not fixed" below, that a column-adding migration
+on `case_deadlines` would break the Deadlines tab outright. Apply order and per-file verification are in
+`supabase/RUNBOOK.md`.
+
 ## Product-readiness decisions
 
 **Decisions, not omissions:**
@@ -374,8 +389,8 @@ came back `false` on the firm-created rule, as it must.
    first. Both needed someone to click Delete.
 
 **Deliberately not added:** there is no delete for a single calculation-history entry. History is a record of
-what was computed rather than live state, it carries no PII beyond a rule title and two dates, and
-`prune_court_rule_calcs` trims it on a schedule. That is a decision, not an omission.
+what was computed rather than live state, it carries no PII beyond a rule title and two dates, and it is
+bounded whether or not anyone ever operates it — see below for what that bound actually is.
 
 ---
 
@@ -429,11 +444,210 @@ forward is the §5 canon in a new costume: **one identity, derived from the cont
 - **`case_deadlines` has no `title_ar`.** The stored deadline title is a single-language snapshot, so a
   deadline attached from `/ar` shows Arabic on `/en` and vice versa (the *direction* is now correct either
   way — see `BidiText` — but the language is the adder's). Fixing it properly means a column-adding
-  migration, and an un-applied column-adding migration breaks the tab outright rather than degrading it.
-  The sibling `court_rule_calcs` carries both `rule_title` and `rule_title_ar`, so the pattern is there when
-  it is worth a migration.
+  migration, and the reason given here at the time was that an un-applied column-adding migration breaks the
+  tab outright rather than degrading it. **`00036` has since disproved that half of the argument**: it adds
+  three columns to this very table and the tab falls back to the legacy column list on `42703`, so a lagging
+  database renders exactly as it did before. What remains is the smaller reason — the sibling
+  `court_rule_calcs` already carries both `rule_title` and `rule_title_ar`, so the pattern is there, and this
+  is now a straightforward piece of work waiting for someone to judge it worth a migration rather than a
+  decision resting on a risk that turned out not to exist.
 - **A calculation-history entry still cannot be deleted from the page.** Unchanged from the original
-  decision recorded above: history is a record of what was computed rather than live state, it carries no
-  PII beyond a rule title and two dates, and `prune_court_rule_calcs` trims it on a schedule. The one thing
-  that argues the other way is that each row renders an urgency badge, which makes a log line read a little
-  like a live obligation.
+  decision recorded above: history is a record of what was computed rather than live state, and it carries no
+  PII beyond a rule title and two dates. The one thing that argues the other way is that each row renders an
+  urgency badge, which makes a log line read a little like a live obligation.
+
+  **The bound in force is `00033`'s ring buffer, not the cron.** An earlier revision of this paragraph
+  justified the missing delete by saying `prune_court_rule_calcs` "trims it on a schedule", which was a
+  claim about an operator step nobody has performed: the job exists in `supabase/scheduled/crons.sql`, that
+  file is run by hand after a deploy, and this feature has never been deployed. Citing it was the same class
+  of mistake as a stat card reading `0` for a value that could not be read — an assurance sourced from
+  something that is not actually running. What genuinely bounds the table is `00033 B`, which turned the
+  5000-row per-tenant cap from a rejection into a **self-trimming ring buffer**: the oldest rows past 5000
+  are deleted by the trigger on the write that would have exceeded the cap, inside the database, with no
+  schedule and no operator involved. `prune_court_rule_calcs(INTERVAL)` is a **post-deploy addition** on top
+  of that — it trims by AGE rather than by count, which is a retention policy, not a size guarantee. The
+  right dependency direction, and it is why the cron's absence costs nothing today.
+
+  The honest cost of the ring buffer is recorded rather than hidden: it destroys the oldest rows silently.
+  Nothing in the panel says a row was trimmed, and nothing records a high-water mark, so a firm past 5000
+  calculations cannot tell a history that was never written from one that was rotated out. Surfacing that is
+  in the backlog; it is not a correctness problem for any deadline of record, because the deadline of record
+  lives on the case, not in this log.
+
+---
+
+## The product-readiness review
+
+(Distinct from "Product-readiness decisions" above, which records what §3 chose not to build in the first
+place. This section records what a review of the finished feature found, and what was done about it.)
+
+A product-readiness review ran the branch across **eight dimensions** — correctness, trust and disclosure,
+lifecycle, permissions, degraded states, operability, accessibility and bilingual behaviour. It raised **54
+candidates** and carried **16** through verification, merged into ranked clusters plus a table of smaller
+items. This section records what that produced, because the expensive part of a review is not finding the
+problems, it is the arguing about which ones are worth fixing — and that argument should be had once.
+
+Its verdict is the frame worth keeping:
+
+> No finding shows the built-in corpus producing a wrong date. Every high-impact item is about the
+> *firm-authored* surface, the *durable* record, or *disclosure*.
+
+The single sentence that organises most of them: **everything the product knows about how trustworthy a date
+is stopped at `/court-rules` and did not reach the case record where the date actually lives.** The Deadlines
+tab rendered a partner's `primary`-verified federal article and a trainee's typed note as the same grey line.
+
+### What shipped
+
+- **Concurrency on the shared firm-rule table.** The firm's rules are the one surface a firm edits, and the
+  reason it edits them is that a rule was wrong — so a correction was the flow the product handled worst.
+  Two failure modes, one root: a tab that never re-read could attach a superseded period to a live matter,
+  and an Edit that touched only the citation wrote back every field from a mount-time snapshot, silently
+  reverting a colleague's correction to the *period*. `court_rules.updated_at` has existed since `00002` and
+  was simply never selected; it now is, the update carries it as a precondition, and a `PGRST116` is
+  **re-read by id** rather than guessed at, because "a colleague changed this" and "a colleague deleted this"
+  need different sentences and only the re-read can tell them apart. Before the durable write the rule is
+  revalidated, and the two paths are deliberately asymmetric: `Add to case` **refuses** on a rule it cannot
+  confirm, the calculator computes anyway and says it could not confirm. Hard-failing a calculation on a
+  flaky network trades a rare race for routine blocked work; a `case_deadlines` row is exactly where an
+  unverified assumption must not be made.
+- **Provenance reaches the durable row.** `RuleProvenance` — the citation, the source link and the
+  verification note — was extracted from `RuleCard` and rendered at the surfaces that commit: the attach
+  dialog first, then the calculator readout. `00036` puts `source_origin`, `source_url` and
+  `source_verification` on `case_deadlines`, written at **both** call sites (the insert *and* the `23505`
+  repair `update`), and the Deadlines tab carries the disclaimer it never had.
+- **A corrected rule no longer leaves silent stale dates.** A back-reference count tells the editor and the
+  delete dialog how many live deadlines were computed from the rule about to change, and each affected row
+  deep-links back to the calculator with the rule and event date preselected so the existing `23505` repair
+  branch performs the write. There is deliberately no second `UPDATE` path to `case_deadlines`.
+- **A firm can suppress a built-in rule it knows to be wrong** (`00037`). The corpus is code, so a correction
+  is a deploy; until one ships, the wrong rule rendered *above* the firm's correction and carried no "Firm
+  rule" badge, which made it read as the authoritative of the two. A suppression **requires a reason**,
+  because the reason *is* the bug report — one mechanism rather than a suppression plus a "report a problem"
+  nobody wires up.
+- **Who set this date.** `created_by` was populated on `case_deadlines` from the day it existed and never
+  selected. It now renders, on rules and on history rows too, and a toggle or delete against a row a
+  colleague already removed reports that rather than announcing a change that was never written. `00038` adds
+  `updated_by` with an unconditional `BEFORE UPDATE` stamp and an `AFTER DELETE` trigger writing the removed
+  row into `audit_log` — after locking `audit_log` down first, since it had never received a `GRANT` or
+  `REVOKE` in `00001`–`00035` and was therefore still on Supabase's bootstrap `GRANT ALL TO authenticated`.
+  That ordering is the point: a self-erasable audit trail reads as a trail and is worse than none.
+- **The corpus can say when it was last checked.** `CORPUS_VERIFIED_AS_OF` is exported beside the comment
+  that states it so the two cannot drift, and `corpusIsStale()` makes it self-escalating — a static date
+  nobody re-reads changes nothing, a line that turns amber on its own is what makes an un-redeployed build
+  visible. The catalogue's own header claimed the unofficial-English and authored-Arabic facts were
+  "surfaced in the UI". They were not. A false comment asserting a disclosure exists is precisely what lets
+  the next maintainer believe the problem is solved, so it was corrected in the same pass that made it true.
+- **Stored calculations carry all their caveats**, not one of five. See the note below on why four are
+  derived and one is stored.
+- **An `Add to case` outcome is visible.** Four materially different successful outcomes previously shared
+  one visible effect — the dialog disappeared — and the repair that reopens a deadline a colleague had ticked
+  off told only their screen reader. Both channels are now fed from the same call site so the sighted and
+  screen-reader messages cannot diverge, and the notice does not auto-dismiss: a statement that a filing date
+  moved must persist until it is cleared.
+
+### What did not, and why
+
+Three of these are new. They are recorded here at length so nobody re-opens them without new information.
+
+**1. `rolled_forward` stays unsurfaced in the calculation history.** The engine raises five caveats and the
+history panel now derives four of them. The fifth is not derivable and is deliberately not shown.
+`rolled_forward` compares the raw arithmetic result with the final date, and only the final date is stored —
+there is no `raw_due_date` column. Nor can it be guessed backwards: a date landing on a working day tells you
+nothing about whether it was rolled there. Omitting a qualification is a real loss, but this is the mildest
+of the five, because it describes **how a date was reached, not how certain it is** — the date is correct
+either way, and the roll only explains the arithmetic. Inventing it from a heuristic would be worse than
+missing it, since a heuristic that is right most of the time still prints a confident claim on a legal
+deadline. If it is ever wanted it wants a column, not a guess.
+
+**2. The in-app correction banner does not cover built-in corpus corrections. That is an operator procedure,
+not a product feature.** The banner exists because a firm editing its own rule generates a UI event to hang
+it on: there is a save, a session, a tenant and a moment. A built-in correction has none of those. The corpus
+is application code, so correcting a citation or a period is a **deploy** — it changes every tenant at once,
+under no user's session, with no page open. There is nowhere in the product for the banner to fire from, and
+the honest options are a migration-time sweep across every tenant (writing rows on everyone's behalf from a
+deploy) or a background job diffing the shipped corpus against every stored `source_key` (a scheduled job for
+an event that happens a few times a year). Neither is worth building before a firm has reported a corpus
+error. So the coverage gap is closed with a written procedure instead — see below — and stated rather than
+left for someone to discover the banner is silent exactly when the vendor is the one who was wrong.
+
+**3. Per-row ownership of firm rules is deliberately not added.** The obvious response to "a lawyer cannot
+tell a partner's considered entry from a guess" is to record an owner per rule and gate editing on it. It is
+the wrong shape here for two reasons. First, it would make `court_rules` **the only entity in the product
+with per-row ownership** while a case delete — which cascades those very deadlines — stays wide open to any
+member. A single table enforcing a rule the rest of the product does not is not a security improvement, it is
+an inconsistency that teaches users the wrong model of what is protected. Second, rules authored by a
+departed employee would become **uneditable by their own team**, which converts a correctness feature into an
+operational dead end: the firm's own reference table would slowly fill with rows nobody can fix, and the only
+escape would be a database edit. The author is now *displayed*, which answers the question that was actually
+asked, without gating anything on it.
+
+The real item behind this is **firm-wide authorization**, and it belongs at the stack level rather than in
+§3. Worth knowing before anyone starts it: the `DEFAULT_ROLES` / `PERMISSIONS` model in
+`src/lib/constants/permissions.ts` is **dead code** — `grep -rn 'constants/permissions' src/` returns nothing
+outside the file itself. So the product has a designed permission model with zero enforcement points, and the
+authorization actually in force is `profiles.role = 'admin'` tested at a handful of call sites. Giving that
+model a real enforcement point is the item; adding an owner column to one table is not a down payment on it.
+
+Carried forward unchanged from the code review, and still deferred: `case_deadlines` has no `title_ar`, and a
+calculation-history entry cannot be deleted from the page. Also in the backlog, none of them affecting a
+date: the history ring buffer trims silently, there is no export of firm rules or history (a product-wide gap
+— 45 of 50 modules have no export — rather than a §3 inconsistency), and the ~500 rule cards are unmemoized
+at the documented cap.
+
+### The corrections procedure
+
+When a built-in rule is corrected — a period changed, a jurisdiction reclassified, an instrument superseded —
+the deadlines already computed from the old version keep the old date on every matter, with a live urgency
+badge and nothing to say they are stale. The product cannot raise that itself (deferral 2 above), so it is
+done by hand, and it is two steps.
+
+**Find the live deadlines computed from the rule.** `source_key` is `<ruleKey>@<eventDate>`, so a prefix match
+on the key enumerates them:
+
+```sql
+SELECT case_id, due_date, source_key, status
+  FROM public.case_deadlines
+ WHERE source_feature = 'court_rules'
+   AND source_key LIKE '<ruleKey>@%'
+   AND status = 'pending';
+```
+
+`<ruleKey>` is the catalogue literal for a built-in rule (`dubai/d12`) or the row UUID for a firm rule. The
+`status = 'pending'` filter is what makes this a list of obligations rather than a list of history: a `done`
+deadline was already filed and a `cancelled` one was already withdrawn, and re-opening either on the strength
+of a corrected rule would be a claim about work that has happened. Run it as `service_role`, or as a member of
+the firm — RLS scopes it either way, and per-tenant is the useful granularity since a correction lands on
+every tenant at once.
+
+**Re-attach each one through the product.** Open the rule in the calculator, enter the same event date, and
+use `Add to case`. The row is already there under `case_deadlines_source_unique`, so the write raises `23505`
+and lands in the existing repair branch, which reads the stored row back, compares the recomputed due date,
+and — where it has moved — updates it, resets a settled status, and announces that the deadline is
+outstanding again. That path is already the best-tested write in the feature, and using it is what keeps the
+repair from becoming a second `UPDATE` path against `case_deadlines` with its own bugs. Do not write the
+correction with SQL: the repair carries `deadline_type`, the caveat text and the provenance columns with it,
+and a hand-written `UPDATE` of `due_date` alone would leave a row whose date is right and whose stated
+reasoning describes the superseded rule.
+
+### The caveats are derived, and one is stored
+
+Worth stating plainly because the obvious implementation is the wrong one: a stored calculation does **not**
+carry a `caveats` column. Four of the five qualifications are re-derived at render time from columns
+`00031` already holds, and exactly one is persisted.
+
+- `hours_from_event_time`, `short_period_working_days` and `half_day` are pure functions of `period_unit`,
+  `(period_value, period_unit, jurisdiction)` and `due_date` respectively. Persisting them would create a
+  second source of truth for a fact the first source already carries, and worse, it would **freeze** it. Two
+  of the three depend on court practice rather than on the instrument — the RDC/ADGM short-period threshold,
+  and whether the Friday counter really shuts at 11:30 — so when one of those is corrected in
+  `COURT_CALENDARS`, every stored row should start telling the truth immediately. A written column would go
+  on repeating the old claim with no way to tell which rows predate the correction.
+- `holidays_unknown` is the exception and must stay persisted, for the mirror-image reason.
+  `HOLIDAY_YEARS_COVERED` only ever **grows**. Re-deriving this one would mean that the moment 2027 is added
+  to the table, every 2027 calculation ever given retroactively becomes certain — including the ones printed,
+  attached to a matter and relied on while the answer genuinely was not. The `holidays_complete` column
+  exists precisely so this claim does not move: the row records what we knew when we said it.
+
+The rule generalises past this feature. **Derive a qualification that should track the current state of the
+world; store one that records what was known at the time.** Getting it backwards produces either a stale
+caveat nobody can date or a retroactive upgrade of an answer that was uncertain when it was given.

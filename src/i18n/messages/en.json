@@ -1159,6 +1159,7 @@
     "errorFirmRulesUnavailable": "Your firm's own rules could not be loaded. The official rules below are unaffected.",
     "errorSave": "Could not save. Try again.",
     "errorRuleChanged": "A colleague changed this rule while you had it open. The current version has been loaded — review it and save again.",
+    "errorRuleChangedFields": "A colleague also changed {fields}. Your version of those will replace theirs if you save.",
     "errorRuleDeleted": "A colleague deleted this rule. It is no longer in your firm's list.",
     "errorBadDate": "Enter a valid event date.",
     "errorPickCase": "Select a case first.",

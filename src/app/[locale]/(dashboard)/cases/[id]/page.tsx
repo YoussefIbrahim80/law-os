@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel, Trash2, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Edit, FileText, Calendar, DollarSign, Clock, Loader2, Gavel, Trash2, CheckCircle2, ExternalLink, AlertTriangle, Info } from "lucide-react";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-dialog";
 import { useAnnouncer } from "@/lib/ui/announcer";
 import { reportClientError } from "@/lib/ui/report-error";
@@ -14,17 +14,20 @@ import {
   getClients,
   getCaseDeadlines,
   localizedName,
+  localizedProfileName,
+  type CaseDeadlineListRow,
   type LookupOption,
 } from "@/lib/supabase/queries";
 import {
   CASE_DEADLINES_FETCH_LIMIT,
   daysUntil,
   friendlyRuleError,
+  isSafeSourceUrl,
   urgencyClasses,
   urgencyOf,
-  type CaseDeadlineRow,
 } from "@/lib/court-rules";
-import { formatIsoDay } from "@/lib/format-date";
+import { friendlyDbError } from "@/lib/db-error";
+import { formatIsoDay, formatTimestamp } from "@/lib/format-date";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -66,6 +69,35 @@ interface CaseDetail {
   team: { role: string; name: string }[];
 }
 
+/**
+ * A failed load, kept as the SHAPE the error mapper reads rather than as the sentence it produced.
+ *
+ * The page used to store `e.message` — the English text Postgres or PostgREST attached to the fault — and
+ * render it as the entire failure screen. On /ar that drops `column "x" does not exist` or
+ * `JSON object requested, multiple (or no) rows returned` into an RTL panel, untranslated, beside no action
+ * at all; and the sentence changes with any database tweak, so nothing can be keyed off it either. The CODE
+ * is the contract (`src/lib/db-error.ts` says so at length), so the code is what is kept, and the message
+ * survives only as `friendlyDbError`'s last resort.
+ */
+type DbFault = { code?: string | null; message?: string };
+
+/** Narrow an unknown thrown value to the two fields the mapper needs, inventing nothing.
+ *
+ *  `catch` receives `unknown`: a PostgrestError, a plain `Error` from `fetch` when the network is down, or in
+ *  principle anything at all. Reading `code` off a non-Postgres error would be a category mistake, so it is
+ *  taken only when it is actually a string — which leaves `null`, i.e. "no code", i.e. the generic fallback,
+ *  which is the honest answer for a fault that never reached the database. */
+function asDbFault(e: unknown): DbFault {
+  if (e && typeof e === "object") {
+    const o = e as { code?: unknown; message?: unknown };
+    return {
+      code: typeof o.code === "string" ? o.code : null,
+      message: typeof o.message === "string" ? o.message : undefined,
+    };
+  }
+  return { code: null };
+}
+
 interface Hearing { id: string; hearing_date: string; hall: string | null; decision: string | null; }
 interface Doc { id: string; name: string; file_type: string; created_at: string; }
 interface Task { id: string; subject: string; status: string; due_date: string | null; }
@@ -88,6 +120,25 @@ export default function CaseDetailPage() {
   // The urgency wording is defined once, in the courtRules namespace, so this tab and the court-rules page
   // cannot describe the same number of days differently.
   const tCourtRules = useTranslations("courtRules");
+  /**
+   * The copy for "this case could not be loaded" and "this case is not there".
+   *
+   * ⚠️ BORROWED NAMESPACE, deliberately and reluctantly. The `cases` namespace carries no error copy at all —
+   * not a load failure, not a not-found, not the shared migration/permission/retry trio — and the message
+   * files are not this change's to edit, so the alternatives were to invent keys (forbidden, and the EN/AR
+   * parity gate is exact) or to keep rendering raw English database text on both locales. `caseSummaries`
+   * already states both sentences about loading A CASE, in wording that is not specific to summarizing one
+   * ("This case could not be found. It may have been deleted." / "Could not load the case data. Please try
+   * again."), so this page says the same thing rather than a different thing.
+   *
+   * What the borrow does NOT get is the shared code table: this namespace defines no `errorMigrationRequired`
+   * / `errorNotPermitted` / `errorRetry`, so `friendlyDbError`'s `t.has` guard drops those back to the generic
+   * fallback and a permanent fault (42501, a missing migration) reads as "please try again". That is strictly
+   * better than the untranslated `column … does not exist` it replaces and strictly worse than the feature's
+   * own copy would be — it is called out in the result so the three keys can be added to `cases` and this
+   * translator retired.
+   */
+  const tCaseLoad = useTranslations("caseSummaries");
   const tStatus = useTranslations("cases.statuses");
   const statusLabel = (s: string) => (tStatus.has(s) ? tStatus(s) : s.replace(/_/g, " "));
   const params = useParams();
@@ -100,7 +151,10 @@ export default function CaseDetailPage() {
   const [docs, setDocs] = useState<Doc[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [deadlines, setDeadlines] = useState<CaseDeadlineRow[]>([]);
+  /** `CaseDeadlineListRow`, not `CaseDeadlineRow`: the read now also returns the 00036 provenance columns and
+   *  the resolved author. Every one of those fields is present on every row and null where the read had to
+   *  degrade, so nothing below has to distinguish "column not selected" from "column empty". */
+  const [deadlines, setDeadlines] = useState<CaseDeadlineListRow[]>([]);
   /** Separate from `error`: a deadlines read that fails must not blank a case that loaded fine, and an
    *  empty list must not stand in for a failed one — "no deadlines" and "we could not tell you" are
    *  different claims about a matter with a filing window running. */
@@ -115,7 +169,16 @@ export default function CaseDetailPage() {
    *  `reloadDeadlines` for why this tab must never take the page's spinner. */
   const [deadlinesReloading, setDeadlinesReloading] = useState(false);
   const [loading, setLoading] = useState(true);
+  /** A failed WRITE from the edit dialog. Left as a string, and left alone: it is not what L9 is about, and
+   *  routing it through the load-failure copy below would tell a lawyer whose SAVE failed that the case could
+   *  not be loaded — a sentence about the wrong operation, which is the exact class of mistake the Deadlines
+   *  tab's own `common.loadError` note records. It keeps today's rendering until the `cases` namespace has
+   *  save copy of its own. */
   const [error, setError] = useState<string | null>(null);
+  /** A failed READ of the case itself, kept as the fault rather than as its English sentence. Separate from
+   *  `error` above because the two need different copy and different actions: a load can be retried, and a
+   *  PGRST116 means the case is not there at all, which no amount of retrying changes. */
+  const [loadFault, setLoadFault] = useState<DbFault | null>(null);
 
   const [caseTypes, setCaseTypes] = useState<LookupOption[]>([]);
   const [courts, setCourts] = useState<LookupOption[]>([]);
@@ -160,7 +223,7 @@ export default function CaseDetailPage() {
         // which bypasses both the `authenticated` grants and RLS.
         .catch((err) => {
           reportClientError("court_rules", "load", err as { code?: string; message?: string });
-          return { ok: false as const, rows: [] as CaseDeadlineRow[], truncated: false };
+          return { ok: false as const, rows: [] as CaseDeadlineListRow[], truncated: false };
         }),
     [supabase, id]
   );
@@ -254,13 +317,16 @@ export default function CaseDetailPage() {
     setDeadlinesFailed(d.deadlinesFailed);
     setDeadlinesTruncated(d.deadlinesTruncated);
     // Cleared on SUCCESS rather than in a prologue: the mount path has no prologue, so without this a failed
-    // first load would keep its message over a case that has since loaded fine.
+    // first load would keep its message over a case that has since loaded fine. BOTH failure states are
+    // cleared, because both of them render the same full-page branch and either one left behind would keep
+    // that branch up over a case that is now in hand.
     setError(null);
+    setLoadFault(null);
     setLoading(false);
   }, []);
 
   const applyLoadError = useCallback((e: unknown) => {
-    setError(e instanceof Error ? e.message : "Failed to load case");
+    setLoadFault(asDbFault(e));
     setLoading(false);
   }, []);
 
@@ -332,7 +398,7 @@ export default function CaseDetailPage() {
    * delete is a dead end, and the row is a date a lawyer works to.
    */
   const requestDeadlineDelete = useCallback(
-    (d: CaseDeadlineRow) => {
+    (d: CaseDeadlineListRow) => {
       setConfirm({
         title: tCourtRules("deleteDeadlineTitle"),
         body: tCourtRules("deleteDeadlineBody"),
@@ -340,8 +406,31 @@ export default function CaseDetailPage() {
         onConfirm: async () => {
           setConfirm(null);
           setDeadlineError(null);
-          const { error: delErr } = await supabase.from("case_deadlines").delete().eq("id", d.id);
+          // `.select("id").single()` for the reason the attach dialog's repair path already gives: supabase-js
+          // reports `{ error: null }` for a DELETE that matched NO ROW, so a deadline a colleague removed a
+          // moment ago — or one whose case cascaded away under us — was announced as "Deadline removed from
+          // the case" while nothing at all had been deleted. The announcement was true only by coincidence
+          // (the row really is gone), which is why it survived: it LOOKED right. Asking for the row back turns
+          // an empty match into PGRST116 and lets the two cases be told apart.
+          const { error: delErr } = await supabase
+            .from("case_deadlines")
+            .delete()
+            .eq("id", d.id)
+            .select("id")
+            .single();
           if (delErr) {
+            // A colleague got there first. Not a fault, so no beacon: nothing is broken, the row is simply
+            // gone, and reporting it as an error to /api/log/client-error would fill the log with ordinary
+            // concurrent work. The local list drops the row all the same — this branch is the ONE place that
+            // knows the row is not there, and leaving it on screen would invite the same click again, with
+            // the same message, forever. (It also covers the case where the row is merely no longer VISIBLE
+            // to this user: unreadable and deleted are the same fact from here, and both mean stop showing
+            // it.)
+            if (delErr.code === "PGRST116") {
+              setDeadlines((prev) => prev.filter((r) => r.id !== d.id));
+              setDeadlineError(tCourtRules("errorDeadlineGone"));
+              return;
+            }
             // Through the shared mapper, not a hardcoded string. "Could not remove the deadline. Try again."
             // is retry-worded, and the faults this write actually hits are not retryable: 42501 is a missing
             // GRANT on `case_deadlines` or an RLS denial, and PGRST205 is the table missing from the schema
@@ -378,14 +467,33 @@ export default function CaseDetailPage() {
    * way back is deletion.
    */
   const toggleDeadlineDone = useCallback(
-    async (d: CaseDeadlineRow) => {
+    async (d: CaseDeadlineListRow) => {
       const next = d.status === "done" ? "pending" : "done";
       setDeadlineError(null);
+      // `.select("id").single()`, same as the delete above and the attach dialog's repair write. An UPDATE
+      // that matches no row is NOT an error to supabase-js, so ticking off a deadline a colleague had already
+      // removed announced "Deadline marked done" and painted the badge green over a row that no longer
+      // existed — a claim about the state of a live matter that no write backed. `status` is the only column
+      // sent, and stays that way: 00038 stamps `updated_by` in a BEFORE UPDATE trigger, and 00036's header is
+      // explicit that a completion toggle must not re-stamp provenance, because ticking work off says nothing
+      // about where the date came from.
       const { error: upErr } = await supabase
         .from("case_deadlines")
         .update({ status: next })
-        .eq("id", d.id);
+        .eq("id", d.id)
+        .select("id")
+        .single();
       if (upErr) {
+        // The same "a colleague got there first" arm as the delete, and it has to be here TOO rather than in
+        // one of them: both buttons sit on the same row, either can be pressed against a deadline that is
+        // already gone, and a rule enforced on one path is not enforced. No beacon, and the row leaves the
+        // local list — a deadline that cannot be written cannot be ticked, so continuing to offer it is
+        // offering an action that can only fail.
+        if (upErr.code === "PGRST116") {
+          setDeadlines((prev) => prev.filter((r) => r.id !== d.id));
+          setDeadlineError(tCourtRules("errorDeadlineGone"));
+          return;
+        }
         // Same shared mapper as the delete above and as every write on /court-rules. Telling a lawyer to
         // try again is the worst possible advice on this particular action: the deadline they have already
         // met stays red and overdue on the matter for as long as they keep believing the next click will
@@ -470,13 +578,61 @@ export default function CaseDetailPage() {
     );
   }
 
-  if (error || !caseData) {
+  if (loadFault || error || !caseData) {
+    /**
+     * THREE different things reach this branch, and they were all rendering the same sentence — whatever
+     * English text the database happened to attach, or the hardcoded "Case not found" when there was none:
+     *
+     *  1. The case is NOT THERE. `.single()` on a case that does not exist (or that this firm's RLS policy
+     *     hides) returns PGRST116, so a mistyped URL or a case a colleague deleted rendered
+     *     `JSON object requested, multiple (or no) rows returned` — a sentence about a JSON cardinality,
+     *     shown to a lawyer, in English, on both locales.
+     *  2. The READ FAILED. A dropped connection, an expired session, a lost grant, a schema-cache miss. The
+     *     page said so in raw database English and then offered exactly one action: go back to the list. So
+     *     the only way to retry a transient fault was to navigate away and open the case again, which is a
+     *     retry with extra steps and no indication that retrying is the thing to do.
+     *  3. A SAVE failed, and `error` is still holding its message. Untouched here, for the reason on that
+     *     state's declaration.
+     *
+     * `missing` folds (1) into "there is no case", and folds the no-fault-but-no-data case in with it: if the
+     * load resolved and produced nothing, the honest reading is the same one, and it is the state the old
+     * hardcoded string was written for.
+     */
+    const missing = loadFault ? loadFault.code === "PGRST116" : !error;
     return (
-      <div className="text-center py-24">
-        <p className="text-red-600 text-sm mb-3">{error ?? "Case not found"}</p>
-        <Button variant="outline" asChild>
-          <Link href={`/${locale}/cases`}>{t("title")}</Link>
-        </Button>
+      <div className="text-center py-24 space-y-4">
+        <p className="text-red-600 dark:text-red-400 text-sm" role="alert">
+          {missing
+            ? tCaseLoad("errorNotFound")
+            : loadFault
+              // No feature-specific mapper: this page has no codes of its own, so every code goes to the
+              // shared table and everything unrecognized lands on the generic fallback. `() => null` states
+              // that rather than leaving a reader to wonder which mapper was omitted by accident.
+              ? friendlyDbError(loadFault, tCaseLoad, () => null, "errorLoadCase")
+              : error}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {/* Retry is offered ONLY for a failed read. It is absent — not disabled — on a missing case,
+              because there is nothing to retry: re-reading a case that is not there returns exactly the same
+              answer, and a button that can only repeat itself reads as a fault in the app. It is absent for a
+              failed save too, where "retry" would ambiguously mean the save.
+
+              This one calls the PAGE-LEVEL `load()`, and that is not a regression of the fix on the Deadlines
+              tab's Retry — it is the same rule applied to a different case. That button re-reads only its own
+              panel because the page around it is intact and tearing it down threw the reader off the tab they
+              were retrying. Here the page is the thing that failed: there is no tab, no case, and nothing
+              below to preserve, so the whole load is what has to run again. `load()` sets `loading`, which
+              hands the screen to the spinner branch above, so this button needs no busy state of its own — it
+              is gone from the DOM before a second press is possible. */}
+          {!missing && loadFault && (
+            <Button variant="outline" onClick={() => void load()}>
+              {tCommon("retry")}
+            </Button>
+          )}
+          <Button variant="outline" asChild>
+            <Link href={`/${locale}/cases`}>{t("title")}</Link>
+          </Button>
+        </div>
       </div>
     );
   }
@@ -600,7 +756,16 @@ export default function CaseDetailPage() {
             case_deadlines row that no screen renders is a write that reports success and shows the lawyer
             nothing — the reason §9 refused to create a task without a linked case. */}
         <TabsContent value="deadlines" className="mt-6">
-          <Card><CardContent className="p-6">
+          <Card><CardContent className="p-6 space-y-3">
+            {/* HOISTED OUT of the list branch, where it used to live. The write-side message now has a branch
+                it can outlive: both write paths below drop a row from the list when the database reports it
+                is already gone, so removing the LAST deadline that way emptied the list, swapped the panel to
+                "No deadlines yet", and took the explanation with it — leaving a lawyer who pressed Delete
+                looking at an empty tab with no statement of what happened to the deadline they were looking
+                at. Rendered above the branch, it survives whichever of the three the panel settles on. */}
+            {deadlineError && (
+              <p className="text-sm text-red-600 dark:text-red-400" role="alert">{deadlineError}</p>
+            )}
             {deadlinesFailed ? (
               /* A failed read must never render as "none" — presenting a missing filing window as an empty
                  one is the most expensive wrong output this page can produce.
@@ -636,9 +801,6 @@ export default function CaseDetailPage() {
               <p className="text-gray-500 text-center py-8 text-sm">{t("noDeadlines")}</p>
             ) : (
               <div className="space-y-2">
-                {deadlineError && (
-                  <p className="text-sm text-red-600 dark:text-red-400" role="alert">{deadlineError}</p>
-                )}
                 {deadlinesTruncated && (
                   /* The notice the sibling lists on /court-rules already carry. Without it a matter past the
                      cap renders a complete-LOOKING list that is missing its furthest-out obligations. */
@@ -693,6 +855,13 @@ export default function CaseDetailPage() {
                              Arabic, which is the case that is wrong today. */
                           <p className="text-xs text-amber-800 dark:text-amber-300">{d.description}</p>
                         )}
+                        {/* WHERE THIS DATE CAME FROM. Until now the tab showed the citation string and
+                            nothing else, so a date computed from a built-in rule checked against the
+                            instrument's own text and a date computed from a rule a colleague typed in last
+                            week rendered identically — and a lawyer would reasonably rely on both equally.
+                            See 00036's header, which states the failure and the shape of the fix. */}
+                        <DeadlineProvenance row={d} />
+                        <DeadlineAuthorship row={d} locale={locale} />
                       </div>
                       <span className="flex items-center gap-2 shrink-0">
                         <span className="text-gray-500">{formatIsoDay(d.due_date, locale)}</span>
@@ -733,6 +902,21 @@ export default function CaseDetailPage() {
                     </div>
                   );
                 })}
+                {/* THE DISCLAIMER, once, under the dates it qualifies.
+
+                    /court-rules carries it beside the calculator, so the only people who had ever read it
+                    were the ones who computed a deadline themselves. This tab is where everybody else meets
+                    the result: a colleague opening the matter weeks later sees a date on a case and has no
+                    way to know it was computed by this product from a rule text rather than taken from a
+                    court's own notice. The one sentence that says so belonged here first.
+
+                    Inside the list branch on purpose. On the failed branch it would compete with the message
+                    saying the list could not be read, and on the empty one it would qualify dates that are
+                    not there — a disclaimer attached to nothing teaches people to stop reading disclaimers.
+                    It is a page-locale statement by this product about its own output, so it is NOT
+                    BidiText: it follows the interface, like every other sentence the app says in its own
+                    voice. */}
+                <p className="text-xs text-gray-500 pt-2">{tCourtRules("disclaimer")}</p>
               </div>
             )}
           </CardContent></Card>
@@ -869,6 +1053,132 @@ export default function CaseDetailPage() {
         />
       )}
     </div>
+  );
+}
+
+/**
+ * The provenance of ONE stored deadline: the official source, whose list the rule came from, and how far the
+ * citation behind it was checked.
+ *
+ * ⚠️ NOTHING IS INFERRED. A row whose three columns are NULL renders exactly as it did before this component
+ * existed — no badge, no link, no tier — and that is the whole design, stated in 00036's header: every row
+ * written before that migration has an unrecorded provenance, and so does every row on a database where it
+ * has not been applied. It would be easy to guess from `source_key` (a built-in key carries a slash, a firm
+ * rule's is a UUID) and it would be right most of the time. Most of the time is the problem: a provenance
+ * badge is a claim about how far a citation was verified, and a guessed claim would sit beside a real one,
+ * on a legal deadline, indistinguishably. An absent claim is honest.
+ *
+ * That is also why there is no "provenance unavailable" notice when the 00036 columns are missing entirely.
+ * `getCaseDeadlines` reports that case as `provenanceAvailable: false`, and the instruction attached to that
+ * flag is to hide the affordance rather than render every row as unsourced — which, with nothing here having
+ * a fallback rendering, is precisely what this returns.
+ *
+ * The vocabulary and the rendering are LIFTED FROM /court-rules deliberately, not re-decided: `officialSource`
+ * for the link, `firmRuleBadge` for the firm's own list, and the `verification.*` note that stays silent for
+ * `primary` (the expectation) and for `firm` (not ours to vouch for) and speaks only where a reader would
+ * otherwise over-rely. The two screens describe the same rule, so they must describe it the same way — the
+ * §3 lesson about `BidiText`, which lived privately on one page while the other rendered the same two strings
+ * raw, is the same lesson one field along.
+ */
+function DeadlineProvenance({ row }: { row: CaseDeadlineListRow }) {
+  const t = useTranslations("courtRules");
+  // Through the shared guard, never a bare href. The value reached this column by being COPIED from a
+  // firm-authored `court_rules.source_url`, so a `javascript:` scheme here would execute in the reader's
+  // session on a page about a live matter. 00036 B constrains the column and this checks it anyway, for the
+  // reason `isSafeSourceUrl` gives about the rules list: the database is the enforcement point, and the
+  // renderer is the thing that must not ASSUME the enforcement point ran. Here that is more than a habit —
+  // 00036 is not applied yet, and on a half-applied database the column can exist without its CHECK.
+  const href = isSafeSourceUrl(row.source_url) ? row.source_url : null;
+  const isFirm = row.source_origin === "firm";
+  // Compared against the literals rather than handed to `t()` as a key fragment. 00036 B closes the set, but
+  // a value from outside it would otherwise render as the raw key path `verification.whatever` — a label map
+  // handed a value it has no entry for, which is the 00025 D failure this project has already had once.
+  const warn = row.source_verification === "unverified";
+  const note = warn || row.source_verification === "secondary";
+  if (!href && !isFirm && !note) return null;
+  return (
+    <>
+      {(href || isFirm) && (
+        <p className="text-xs text-gray-500 flex flex-wrap items-center gap-x-2 gap-y-1">
+          {href && (
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 underline hover:text-foreground"
+            >
+              {t("officialSource")}
+              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+            </a>
+          )}
+          {isFirm && (
+            <Badge variant="secondary" className="text-xs">
+              {t("firmRuleBadge")}
+            </Badge>
+          )}
+        </p>
+      )}
+      {note && (
+        <p
+          className={`text-xs flex items-start gap-1 ${
+            warn ? "text-amber-800 dark:text-amber-300" : "text-gray-500"
+          }`}
+        >
+          {warn ? (
+            <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <Info className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+          )}
+          {t(`verification.${row.source_verification}`)}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * Who put this deadline on the matter, and when.
+ *
+ * A date on a live case with no attribution is a date nobody can ask about. `created_by` has been on this
+ * table since 00002 and no screen has ever read it, so a colleague finding a filing window they disagree with
+ * had no one to go to — and a deadline is exactly the kind of row where the next question is "who computed
+ * this, and from what event date?".
+ *
+ * PAGE-LOCALE COMMENTARY, so NOT `BidiText`, and the reasoning is the one already written above for the
+ * description: `contentDir` decides by script majority and is for content whose language is not pinned to the
+ * interface. "Added by {name} · {date}" is this product speaking in its own voice, and the interpolated name
+ * — usually one or two words — cannot be allowed to flip the direction of the sentence carrying it. The name
+ * itself is resolved per locale by `localizedProfileName`, so on /ar it is normally the Arabic form anyway;
+ * where it is not, a Latin name inside an Arabic sentence is ordinary bidi text the browser handles, which is
+ * a far smaller problem than an Arabic sentence laid out left to right.
+ *
+ * THREE states collapse to two sentences on purpose. No `created_by` at all (a row older than the column's
+ * use), an id that resolved to no profile, and an author embed the read could not ask for — `authorAvailable`
+ * false — are different facts about the DATABASE and the same fact for the reader: the person cannot be
+ * named. `addedByUnknown` says exactly that and still gives the date, which is the part that is known. What
+ * it does not do is print the word "unknown" where a name goes: an untranslatable English word rendered as a
+ * name would become content in a legal record, and would be indistinguishable from a colleague genuinely
+ * called that. `localizedProfileName` refuses to invent the placeholder for the same reason.
+ *
+ * The em dash `localizedProfileName`'s docstring anticipates ("the surface renders an em dash") does not
+ * appear, and that is not an oversight: an em dash is what a NAME SLOT with nothing to put in it looks like,
+ * and `addedByUnknown` has no name slot — it replaces the whole sentence with one that does not claim to name
+ * anybody. Rendering `addedBy` with an em dash for the name would say "Added by — · 3 Aug", which is the same
+ * absence stated worse. Neither string contains the word "unknown", which was the actual requirement.
+ */
+function DeadlineAuthorship({ row, locale }: { row: CaseDeadlineListRow; locale: string }) {
+  const t = useTranslations("courtRules");
+  const added = formatTimestamp(row.created_at, locale);
+  // An unparseable timestamp formats to the empty string, which would render "Added by Sara · " — a sentence
+  // with a hole in it. `created_at` is NOT NULL and defaulted, so this is a guard against a shape that should
+  // not occur rather than a case that does; saying nothing is the right answer when the date is unreadable,
+  // because the date is half of what this line exists to state.
+  if (!added) return null;
+  const name = localizedProfileName(row.author, locale);
+  return (
+    <p className="text-xs text-gray-500">
+      {name ? t("addedBy", { name, date: added }) : t("addedByUnknown", { date: added })}
+    </p>
   );
 }
 

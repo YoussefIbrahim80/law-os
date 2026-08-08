@@ -48,6 +48,15 @@ async function probe(): Promise<Body> {
     // on). Not a hard gate (it is paperwork the operator attests), but SURFACED so a firm is not onboarded and
     // sending real correspondence to OpenAI (US) with this silently unset. Set OPENAI_DPA_ACK=1 once signed.
     openai_dpa_ack: !!process.env.OPENAI_DPA_ACK,
+    // Whether the client-side error beacon has anywhere to report to. Non-critical, because the product
+    // works without it — but §3's deadline calculator is the one surface whose failures are almost entirely
+    // invisible from the server: a calculation that throws in the browser, a rule table that will not render,
+    // a stale-corpus caveat that never reaches the page all leave no server-side trace at all, and the beacon
+    // is the ONLY signal an operator gets that any of it happened. Unset, the app degrades silently and
+    // correctly (the beacon is a no-op), which is exactly the failure mode worth surfacing here: nothing
+    // breaks, nothing is logged, and nobody finds out. Reported as presence only, never the URL, which can
+    // itself carry a collector token.
+    error_webhook: !!process.env.ERROR_WEBHOOK_URL, // optional
     db: false,
   };
   // Whether each later feature migration's objects exist (service-role bypasses RLS, so a head count on a
@@ -110,6 +119,38 @@ async function probe(): Promise<Body> {
     // meant to vouch for had been reverted underneath it. A probe that only proves an object EXISTS cannot
     // tell you which version of it exists. These two ask the database what it will actually do.
     documents_lockdown_00035: false,
+    // 00037 adds the per-firm suppression of a BUILT-IN rule. Its table is new, so a head count would at
+    // least see something — but everything that makes a suppression safe is invisible to one. The row is
+    // meant to be insert-and-delete only (a reason a firm can no longer edit after the fact), admin-only,
+    // capped, and tenant-isolated with a WITH CHECK; all of that lives in a REVOKE, two trigger bodies and a
+    // policy's check expression, and a table that exists with every one of them missing head-counts exactly
+    // the same. court_rule_suppressions_ok() asserts the privileges in BOTH directions (UPDATE absent AND
+    // SELECT/INSERT/DELETE present, so a revoke that overshot is caught as well as one that never landed),
+    // the guard trigger's event bitmap (an UPDATE-only guard is precisely the hole 00029 shipped and 00030
+    // had to close), and the SQLSTATEs CR005/CR006/CR007 the bodies raise — because those codes are the
+    // contract with src/lib/court-rules.ts, and a reworded raise would leave the structure green while a
+    // lawyer read a generic failure instead of "only an admin can do this".
+    court_rule_suppressions_00037: false,
+    // 00038 locks `audit_log` down to append-by-trigger-only and stamps case_deadlines.updated_by. There is
+    // nothing here for a head count to find: the lockdown is a REVOKE (no column appears or disappears, and
+    // `audit_log` counts identically whether authenticated can still DELETE from it or not), and the actor
+    // stamp is a trigger BODY. court_rules_audit_lockdown_ok() asserts the properties that make each one
+    // actually hold — that the stamp trigger is BEFORE, row-level and carries NO WHEN clause (a WHEN clause
+    // is the most natural-looking "optimisation" to add, and it is also exactly how a client-supplied
+    // updated_by gets back in), and that the delete auditor is SECURITY DEFINER and still names audit_log.
+    //
+    // Both of these assert BEHAVIOUR rather than existence for the same reason given above for 00034/00035,
+    // and on this branch that reason is not hypothetical: court_rules_migrations_ok() was created in two
+    // files at once, re-applying the earlier one silently reinstalled the older body, and the probe went on
+    // reporting green over a function that had been reverted underneath it. A probe that proves an object
+    // EXISTS cannot tell you WHICH VERSION of it exists. Each of these two is therefore created in exactly
+    // one migration and owned by it alone.
+    //
+    // NOTE: 00036/00037/00038 are not applied to the live database yet, so these two read false today and
+    // migrationsComplete is false with them. That is the honest answer for a chain that is not fully
+    // applied — the alternative (omit the probes until someone remembers to add them) is how 00019 came to
+    // be missing from this map while every Create-task click was broken and the body still said true.
+    audit_lockdown_00038: false,
   };
   try {
     const service = createServiceClient();
@@ -141,6 +182,8 @@ async function probe(): Promise<Body> {
       courtRulesBehaviour,
       signupHardened,
       documentsLockdown,
+      suppressions,
+      auditLockdown,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -167,6 +210,12 @@ async function probe(): Promise<Body> {
         // A GRANT probe, like profiles_lockdown_00028 above and for the same reason: 00035's protection is a
         // REVOKE, which changes nothing a head count can observe.
         service.rpc("documents_storage_path_locked_down"),
+        // Two more behavioural probes, for the same reason as the two above: a REVOKE and a trigger body are
+        // both invisible to a table or column head-count. The suppressions TABLE is new, so a head count on
+        // it would return something — but it would return the same something for a table whose UPDATE grant
+        // was never revoked, whose guard trigger covers only one verb, and whose policy has no WITH CHECK.
+        service.rpc("court_rule_suppressions_ok"),
+        service.rpc("court_rules_audit_lockdown_ok"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -186,6 +235,11 @@ async function probe(): Promise<Body> {
     // force) are both "not migrated". Neither is allowed to read as green.
     migrations.signup_hardened_00034 = !signupHardened.error && signupHardened.data === true;
     migrations.documents_lockdown_00035 = !documentsLockdown.error && documentsLockdown.data === true;
+    // Same shape again, and deliberately so: an error means the function is not there (the migration has not
+    // been applied at all), and a false result means it is there and reports the protection is NOT in force.
+    // Both are "not migrated", and neither is allowed to read as green. Today both of these are the former.
+    migrations.court_rule_suppressions_00037 = !suppressions.error && suppressions.data === true;
+    migrations.audit_lockdown_00038 = !auditLockdown.error && auditLockdown.data === true;
   } catch {
     checks.db = false;
   }

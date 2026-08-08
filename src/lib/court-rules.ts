@@ -1053,10 +1053,11 @@ export const COURT_RULE_ERROR_CODES = {
   calcRuleMissing: "CR003",
   /** One case has reached the maximum number of attached deadlines (00033 C, 500 per case). */
   tooManyDeadlines: "CR004",
-  /** A suppression was written without a reason, or with a blank one (00037). The dialog requires it
-   *  client-side, so reaching this means a direct API call — the guard exists because the reason is the
-   *  whole record of why a rule a colleague is looking for has gone. */
-  suppressReasonRequired: "CR005",
+  /** A firm has suppressed the maximum number of built-in rules (00037). The blank/missing reason is NOT a
+   *  SQLSTATE — it is the `reason_present` CHECK, which arrives as 23514 and maps to `errorInvalid` like
+   *  every other constraint refusal. This code was briefly mapped to that message instead, which meant a
+   *  firm at the cap was told to "enter a reason" for a reason it had already entered. */
+  tooManySuppressions: "CR005",
   /** Only an admin may suppress or restore a built-in rule (00037). Covers INSERT and DELETE both, per the
    *  00030 lesson that an admin guard covering one verb is not an admin guard. */
   suppressNotAdmin: "CR006",
@@ -1085,8 +1086,8 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
     // at the cap stays at the cap, and an immutable row stays immutable. `suppressImmutable` is mapped to the
     // not-permitted copy rather than a fourth string because from the user's side it IS a permission fact:
     // the reason cannot be rewritten, by them or by anyone.
-    case COURT_RULE_ERROR_CODES.suppressReasonRequired:
-      return "errorSuppressReasonRequired";
+    case COURT_RULE_ERROR_CODES.tooManySuppressions:
+      return "errorTooManySuppressions";
     case COURT_RULE_ERROR_CODES.suppressNotAdmin:
       return "errorSuppressNotAdmin";
     case COURT_RULE_ERROR_CODES.suppressImmutable:

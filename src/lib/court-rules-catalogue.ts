@@ -50,7 +50,10 @@
  *    That is exactly what happened here, which is why the correction is recorded rather than quietly swapped.
  *
  *    WHERE IT GOES: on the rule list beside the corpus, not on the calculator, because the list is where the
- *    words are read. Stage B renders it from `courtRules.corpusProvenance` in src/i18n/messages/{en,ar}.json.
+ *    words are read. It is rendered from `courtRules.textProvenance` in src/i18n/messages/{en,ar}.json —
+ *    this paragraph named `corpusProvenance`, a key that was never written, so the very grep it prescribes
+ *    below came back empty. The instruction was right and the pointer was wrong, which is the same failure
+ *    one level down: a comment that sends you to check is worth nothing if it sends you to the wrong place.
  *    Do NOT take this paragraph's word that it landed — grep the message files for that key, and grep
  *    court-rules/page.tsx for where it is read. If either grep comes back empty then the disclosure does not
  *    exist, whatever this comment says, and you are back to the state described above.
