@@ -8,12 +8,15 @@
  *     page had its own 22-line version, and it was wrong in four independent ways at once — see the block
  *     comment above the engine. A deadline calculator in a legal product is the one place where "roughly
  *     right" is indistinguishable from a missed filing, so the arithmetic is written once, in UTC, with the
- *     unit and the jurisdiction as explicit inputs rather than assumptions.
+ *     unit and the jurisdiction as explicit inputs rather than assumptions. `caveatsForStoredCalc` is the
+ *     read-back side of the same decision: a calculation pulled out of history says what a fresh one said.
  *
  *  2. THE JURISDICTION CONFIGURATION. Which days are non-working, and which public holidays are known for
  *     which years. Both are FACTS ABOUT THE WORLD that change, so they are data with a recorded coverage
  *     window — not a hardcoded array that silently stops being true (the mock's holiday list covered 2026
- *     only and skipped nothing at all from 2027 onward, without saying so).
+ *     only and skipped nothing at all from 2027 onward, without saying so). `corpusIsStale` applies that
+ *     same standard to the rule corpus itself: a verification date that ages past its window reports it,
+ *     rather than sitting on the page as a number nobody re-reads.
  *
  *  3. THE ERROR CODES the 00031 constraints and triggers raise, mapped to translation keys.
  *
@@ -21,6 +24,7 @@
  */
 
 import { friendlyDbError, type Translator } from "./db-error";
+import { CORPUS_VERIFIED_AS_OF } from "./court-rules-catalogue";
 import type { Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
 
 export type { Translator } from "./db-error";
@@ -31,6 +35,19 @@ export type { BuiltInRule, Jurisdiction, PeriodUnit, RuleCategory } from "./cour
 // the invariant `builtInRuleKey` would have guaranteed structurally is asserted in court-rules.check.mts
 // instead ("every rule key is prefixed with its own jurisdiction").
 export { BUILT_IN_RULES, JURISDICTIONS, RULE_CATEGORIES } from "./court-rules-catalogue";
+
+/**
+ * The day the corpus was last checked against primary sources, re-exported rather than left in the
+ * catalogue.
+ *
+ * The page imports the corpus from THIS module and never from `./court-rules-catalogue` — that is the whole
+ * point of the projection layer, so that a screen never has to know whether a rule came from the built-in
+ * list or from a `court_rules` row. A provenance date reachable only through the file the page does not
+ * import is a date the page cannot render, and one that no reader would find. It travels with the rules.
+ *
+ * It is a plain `YYYY-MM-DD` string, so `parseIsoDay` reads it and `corpusIsStale` below judges it.
+ */
+export { CORPUS_VERIFIED_AS_OF };
 
 // ---------------------------------------------------------------------------------------------
 // UTC calendar-day arithmetic
@@ -358,6 +375,28 @@ export const HOLIDAY_YEARS_COVERED: readonly number[] = [2026];
 export const HOLIDAY_PENDING_WINDOWS: readonly { from: string; to: string; note: string }[] = [
   { from: "2026-08-20", to: "2026-08-31", note: "Prophet's Birthday 1448 — not announced when compiled" },
 ];
+
+/**
+ * Is this string one of the six court systems `COURT_CALENDARS` describes?
+ *
+ * Exported, and a type predicate rather than a boolean, because the database does not answer this question
+ * uniformly. `court_rules.jurisdiction` carries a CHECK constraint (00031 B) listing exactly these six, so a
+ * rule row's value is safe to index with. `court_rule_calcs.jurisdiction` is plain TEXT with no CHECK — the
+ * column was written to record what a calculation was performed under, and nothing has ever narrowed it — so
+ * a history row can perfectly legally hold a seventh value written straight through the API, or the name of
+ * a jurisdiction a later release adds and an older client does not know.
+ *
+ * `COURT_CALENDARS[thatValue]` is then `undefined` at runtime while TypeScript, having been handed a
+ * `Jurisdiction` by a cast somewhere upstream, believes it is a `CourtCalendar`. The next property access
+ * throws inside a render. Every read of a stored jurisdiction goes through this guard first, so the failure
+ * is a caveat we decline to derive rather than a page that will not paint.
+ *
+ * `hasOwnProperty` rather than `in`: `in` walks the prototype chain, so "toString" and "constructor" would
+ * both come back true and take a rule's worth of nonsense straight into the lookup.
+ */
+export function isJurisdiction(value: string | null | undefined): value is Jurisdiction {
+  return value != null && Object.prototype.hasOwnProperty.call(COURT_CALENDARS, value);
+}
 
 function isWeekend(d: Date, jurisdiction: Jurisdiction): boolean {
   return COURT_CALENDARS[jurisdiction].weekend.includes(d.getUTCDay());
@@ -699,6 +738,56 @@ export function urgencyClasses(u: Urgency): string {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Corpus freshness
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * How long a verification of the corpus stays good before the product should say so out loud.
+ *
+ * Six months is a judgement, not a rule anyone published, and it is set by what actually moves underneath
+ * these citations. Federal Decree-Law No. 22 of 2025 replaced four articles of the Civil Procedure Law with
+ * effect from 1 January 2026; Federal Decree-Law No. 20 of 2025 replaced fifteen articles of the Companies
+ * Law. Neither touched an article this corpus relies on, which is luck as much as anything, and the interval
+ * between those two amendments was well under a year. Half a year is short enough that a legislative change
+ * is unlikely to sit unnoticed for a second cycle, and long enough that the notice is not background noise a
+ * reader learns to skip — which is the failure mode of every warning that fires too often.
+ *
+ * The holiday table has the same problem and is handled the same way: `HOLIDAY_YEARS_COVERED` states the
+ * span the data is good for instead of trusting that someone remembers to extend it.
+ */
+export const CORPUS_STALE_AFTER_DAYS = 180;
+
+/**
+ * Has the corpus gone longer than `CORPUS_STALE_AFTER_DAYS` without a verification pass?
+ *
+ * The point of this function is that `CORPUS_VERIFIED_AS_OF` should not be decorative. A date printed under a
+ * list of legal citations is read as reassurance — someone checked these — and it goes on reading that way
+ * for exactly as long as nobody re-checks them, which is precisely when it stops being true. A build that
+ * shipped in August and is still serving in the following June is the case that matters, because nothing
+ * about it looks wrong: the page renders, the rules render, the date renders. Turning the line amber on its
+ * own is what makes an un-redeployed build visible to the lawyer relying on it, without anyone having to
+ * remember to go and look.
+ *
+ * `now` is injectable so the check script can stand either side of the threshold. The comparison runs through
+ * `daysUntilDate`, which is the same calendar-day-to-calendar-day subtraction every other date in this module
+ * uses — never a difference of instants, so the answer does not flip somewhere in the small hours of the day
+ * the window closes.
+ *
+ * FAILS LOUD. An unparseable date returns TRUE — stale — rather than false. The alternative is the worst
+ * outcome available: a typo in the constant, or a future edit that puts a month name or an empty string
+ * there, would silently disable the only mechanism telling anyone the citations have not been looked at. A
+ * corpus we cannot date is a corpus we cannot vouch for, and those two should read the same on the page.
+ */
+export function corpusIsStale(now: Date = new Date()): boolean {
+  const verified = parseIsoDay(CORPUS_VERIFIED_AS_OF);
+  if (!verified) return true;
+  // `daysUntilDate` counts FORWARD to its argument, so a past verification date comes back negative and the
+  // age of the corpus is that value negated. Written as a comparison against the negative threshold to keep
+  // the arithmetic in one direction.
+  return daysUntilDate(verified, now) < -CORPUS_STALE_AFTER_DAYS;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Rule helpers
 // ---------------------------------------------------------------------------------------------
 
@@ -806,6 +895,90 @@ export interface CourtRuleCalcRow {
 }
 
 /**
+ * The caveats a STORED calculation carries, re-derived from the columns the row already holds.
+ *
+ * A calculation in the history list is the same answer the calculator gave, and it has to read as the same
+ * answer. `computeDeadline` returns four or five qualifications alongside the date — this period is counted
+ * in working days although the rule says calendar days, this deadline lands on a half day, we do not hold a
+ * holiday list for the year it crosses — and every one of them is part of what makes the date safe to rely
+ * on. A history row that shows the date stripped of them is not a shorter version of the answer, it is a more
+ * confident one, and confidence is the thing this whole feature was rebuilt to stop overstating.
+ *
+ * FOUR OF THE FIVE ARE DERIVED HERE RATHER THAN STORED, AND ONE IS STORED. That split is the decision worth
+ * explaining, because the obvious move — add a `caveats` column and write the array — is the wrong one:
+ *
+ *   · `hours_from_event_time`, `short_period_working_days` and `half_day` are pure functions of columns the
+ *     row already has. `period_unit` says whether the period ran in hours. `(period_value, period_unit,
+ *     jurisdiction)` is exactly the input `countsShortPeriodInWorkingDays` takes, so the free-zone
+ *     substitution re-derives exactly. `due_date` plus the jurisdiction's calendar answers the half day.
+ *     Persisting them would create a second source of truth for a fact the first source already carries —
+ *     and worse, it would FREEZE it. Two of the three depend on court practice, not on the instrument:
+ *     the RDC/ADGM threshold, and whether the Friday counter really shuts at 11:30. When one of those is
+ *     corrected in `COURT_CALENDARS`, every stored row should start telling the truth immediately. A written
+ *     column would go on repeating the old claim, and there would be no way to tell which rows were written
+ *     before the correction.
+ *
+ *   · `holidays_unknown` is the exception and it must stay persisted, for the mirror-image reason.
+ *     `HOLIDAY_YEARS_COVERED` only ever GROWS. Re-deriving this caveat would mean that the moment 2027 is
+ *     added to the table, every 2027 calculation ever given retroactively becomes certain — including the
+ *     ones printed, attached to a matter and relied on while the answer genuinely was not certain. The row
+ *     records what we knew when we said it, which is the only honest thing a history row can record. The
+ *     `holidays_complete` column exists precisely so this one does not move.
+ *
+ *   · `rolled_forward` is NOT derivable and is deliberately not surfaced. It compares the raw arithmetic
+ *     result with the final date, and only the final date is stored — there is no `raw_due_date` column.
+ *     Guessing it backwards from the due date is not possible either: a date landing on a working day tells
+ *     you nothing about whether it was rolled there. Omitting a qualification is a real loss, but it is the
+ *     mildest of the five (the date is right either way; the roll only explains how it got there), and
+ *     inventing it would be worse than missing it. If it is ever wanted, it wants a column, not a heuristic.
+ *
+ * Caveats come back in the same order `computeDeadline` pushes them, so a history row and a fresh result
+ * render identically rather than merely containing the same items. `court-rules.check.mts` asserts the two
+ * agree across every jurisdiction and unit, which is what stops this function and the engine drifting apart.
+ */
+export function caveatsForStoredCalc(
+  calc: Pick<
+    CourtRuleCalcRow,
+    "jurisdiction" | "due_date" | "period_value" | "period_unit" | "holidays_complete"
+  >
+): DeadlineCaveat[] {
+  const caveats: DeadlineCaveat[] = [];
+
+  // See `isJurisdiction`: unlike `court_rules`, this column has no CHECK behind it, so the stored string is
+  // not known to be one of the six. Where it is not, the two caveats that need a court calendar are simply
+  // not derivable — and the honest response to a row we cannot read is to say less about it, not to pick a
+  // calendar for it. The other two do not depend on the jurisdiction at all and are still reported.
+  const jurisdiction = isJurisdiction(calc.jurisdiction) ? calc.jurisdiction : null;
+
+  if (calc.period_unit === "hours") caveats.push("hours_from_event_time");
+
+  // The cast is safe in the only direction that matters: `countsShortPeriodInWorkingDays` opens by demanding
+  // the literal "calendar_days" and returns false for anything else, so a `period_unit` this module has never
+  // heard of takes the same path an ordinary working-day period takes — no substitution claimed.
+  if (
+    jurisdiction &&
+    countsShortPeriodInWorkingDays(
+      { value: calc.period_value, unit: calc.period_unit as PeriodUnit },
+      jurisdiction
+    )
+  ) {
+    caveats.push("short_period_working_days");
+  }
+
+  // `parseIsoDay` returns null for a due date outside the four-digit year range or otherwise unreadable.
+  // Rows written before that guard existed can still hold one, and a stored row is read, never re-validated,
+  // so this has to tolerate it rather than assert. An unreadable date has no weekday to test.
+  const due = parseIsoDay(calc.due_date);
+  if (due && jurisdiction && due.getUTCDay() === 5 && COURT_CALENDARS[jurisdiction].fridayIsHalfDay) {
+    caveats.push("half_day");
+  }
+
+  if (!calc.holidays_complete) caveats.push("holidays_unknown");
+
+  return caveats;
+}
+
+/**
  * The `source_key` written onto a `case_deadlines` row, and the value 00031's partial unique index
  * dedupes on.
  *
@@ -880,6 +1053,16 @@ export const COURT_RULE_ERROR_CODES = {
   calcRuleMissing: "CR003",
   /** One case has reached the maximum number of attached deadlines (00033 C, 500 per case). */
   tooManyDeadlines: "CR004",
+  /** A suppression was written without a reason, or with a blank one (00037). The dialog requires it
+   *  client-side, so reaching this means a direct API call — the guard exists because the reason is the
+   *  whole record of why a rule a colleague is looking for has gone. */
+  suppressReasonRequired: "CR005",
+  /** Only an admin may suppress or restore a built-in rule (00037). Covers INSERT and DELETE both, per the
+   *  00030 lesson that an admin guard covering one verb is not an admin guard. */
+  suppressNotAdmin: "CR006",
+  /** A stored suppression is immutable (00037): its reason cannot be rewritten after the fact, or the
+   *  record of why becomes whatever the last person to touch it preferred. */
+  suppressImmutable: "CR007",
 } as const;
 
 /** Map a Postgres/PostgREST error code to a key in the `courtRules` namespace. Returns null when there is no
@@ -897,6 +1080,17 @@ export function courtRuleErrorKey(code: string | null | undefined): string | nul
       return "errorTooManyDeadlines";
     case COURT_RULE_ERROR_CODES.calcRuleMissing:
       return "errorInvalid";
+    // 00037's three guards. Without these the suppression flow falls through to the generic "could not save,
+    // try again" — advice that can never work for any of them: a non-admin retrying stays a non-admin, a firm
+    // at the cap stays at the cap, and an immutable row stays immutable. `suppressImmutable` is mapped to the
+    // not-permitted copy rather than a fourth string because from the user's side it IS a permission fact:
+    // the reason cannot be rewritten, by them or by anyone.
+    case COURT_RULE_ERROR_CODES.suppressReasonRequired:
+      return "errorSuppressReasonRequired";
+    case COURT_RULE_ERROR_CODES.suppressNotAdmin:
+      return "errorSuppressNotAdmin";
+    case COURT_RULE_ERROR_CODES.suppressImmutable:
+      return "errorNotPermitted";
     // A CHECK constraint refused the row. The page validates the same rules first, so reaching this means
     // either a race or a direct API call — "check what you entered" is the honest advice either way.
     case "23514":

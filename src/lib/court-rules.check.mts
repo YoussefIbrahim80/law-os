@@ -13,25 +13,38 @@
  *   3. the weekend was the pre-2022 Friday/Saturday,
  *   4. "OVERDUE" appeared at 04:00 Gulf time on the morning a filing was actually due.
  *
+ * It has since grown two sections that are not about arithmetic, for the same underlying reason. One asserts
+ * that a calculation read back out of history carries the same qualifications the calculator gave — the risk
+ * there is not a wrong date but a silently more confident one. The other asserts that the corpus verification
+ * date is a working mechanism rather than a decoration, because a stale legal citation reads exactly like a
+ * fresh one.
+ *
  * Run it under several timezones before trusting a change to the arithmetic:
  *
  *     for TZ in Asia/Dubai America/New_York Pacific/Kiritimati UTC; do TZ=$TZ npx tsx src/lib/court-rules.check.mts; done
  */
 
 import {
+  addDays,
   addMonths,
+  caveatsForStoredCalc,
   computeDeadline,
+  corpusIsStale,
   countsShortPeriodInWorkingDays,
   daysUntil,
+  isJurisdiction,
   parseIsoDay,
   toIsoDay,
   urgencyOf,
   BUILT_IN_RULES,
+  CORPUS_STALE_AFTER_DAYS,
+  CORPUS_VERIFIED_AS_OF,
   COURT_CALENDARS,
   JURISDICTIONS,
   HOLIDAY_YEARS_COVERED,
   PUBLIC_HOLIDAYS,
 } from "./court-rules";
+import type { PeriodUnit } from "./court-rules";
 
 let failures = 0;
 
@@ -240,6 +253,201 @@ check("addMonths clamps 31 Jan + 1", toIsoDay(addMonths(parseIsoDay("2026-01-31"
     days.filter((d) => !parseIsoDay(d) || !d.startsWith(`${year}-`))
   );
   check("every holiday is a valid date inside its own year", malformed, []);
+}
+
+// ── A stored calculation says what the fresh one said ───────────────────────────────────────────
+// `caveatsForStoredCalc` re-derives four of the five qualifications from the columns a `court_rule_calcs`
+// row already holds, so the history list can render a past answer as completely as the calculator rendered
+// it. The risk it carries is drift: the derivation lives in one function and the engine's own decisions live
+// in another, and nothing in the type system ties them together. So the first assertion below is not a
+// handful of examples, it is the whole cross-product — if either side ever gains a condition the other does
+// not, this fails.
+{
+  const units: readonly (readonly [number, PeriodUnit])[] = [
+    [3, "calendar_days"],
+    [5, "calendar_days"],
+    [6, "calendar_days"],
+    [30, "calendar_days"],
+    [6, "hours"],
+    [48, "hours"],
+    [3, "working_days"],
+    [10, "working_days"],
+    [1, "months"],
+    [2, "years"],
+  ];
+  // Dates chosen to land on every interesting shape: the New Year holiday, the Eid Al Adha block, a
+  // roll-forward onto a Friday, the unannounced-holiday window, and a year with no published list at all.
+  const eventDates = ["2026-01-01", "2026-05-21", "2026-08-18", "2026-11-02", "2030-03-01"];
+
+  const drift: string[] = [];
+  for (const j of JURISDICTIONS) {
+    for (const [value, unit] of units) {
+      for (const eventDate of eventDates) {
+        const fresh = computeDeadline({ eventDate, value, unit, jurisdiction: j });
+        if (!fresh) continue;
+        // Exactly the row the calculate path writes, built from the result rather than by hand — a stored
+        // row is this and nothing more, which is the claim being tested.
+        const derived = caveatsForStoredCalc({
+          jurisdiction: j,
+          due_date: fresh.dueDate,
+          period_value: value,
+          period_unit: unit,
+          holidays_complete: fresh.holidaysComplete,
+        });
+        // `rolled_forward` is the one the row cannot carry: it compares the raw date with the final one and
+        // only the final one is stored. Everything else must match, IN ORDER, so the two render identically
+        // rather than merely agreeing on a set.
+        const expected = fresh.caveats.filter((c) => c !== "rolled_forward");
+        if (JSON.stringify(derived) !== JSON.stringify(expected)) {
+          drift.push(`${j}/${value} ${unit}/${eventDate}: ${JSON.stringify(derived)} ≠ ${JSON.stringify(expected)}`);
+        }
+      }
+    }
+  }
+  check("a stored row re-derives exactly the caveats the calculation gave", drift, []);
+}
+{
+  // Friday 4 December 2026 — the date the Eid Al Etihad roll-forward above lands on. In Dubai Friday is a
+  // working day but a HALF one, so the deadline expires hours before the date implies and the row must say
+  // so. This is the assertion that fails if the derivation reads the weekday and forgets the calendar.
+  const friday = {
+    jurisdiction: "dubai",
+    due_date: "2026-12-04",
+    period_value: 30,
+    period_unit: "calendar_days",
+    holidays_complete: true,
+  };
+  check("a Friday-landing Dubai row raises the half-day caveat", caveatsForStoredCalc(friday), ["half_day"]);
+  // The same Friday at the DIFC Registry, which runs Monday to Friday 08:30–16:00. Same weekday, same date,
+  // no caveat — the answer comes from `COURT_CALENDARS`, not from the day number.
+  check(
+    "...but the same Friday at the DIFC does not",
+    caveatsForStoredCalc({ ...friday, jurisdiction: "difc" }),
+    []
+  );
+  // Sharjah's four-day week: Friday is not a working day at all there, so a stored row could not legitimately
+  // hold this date — and the half-day claim would be wrong twice over if it fired anyway.
+  check(
+    "...nor does a jurisdiction where Friday is not worked at all",
+    caveatsForStoredCalc({ ...friday, jurisdiction: "sharjah" }),
+    []
+  );
+}
+{
+  // An hours row. The period ran from the MOMENT of the event and the form collected only a date, so the
+  // stored date is the earlier of the two days the true expiry could fall on — the qualification is the part
+  // of the answer the date column cannot carry, and it survives into the history list.
+  check(
+    "an hours row keeps the from-the-moment-of-the-event caveat",
+    caveatsForStoredCalc({
+      jurisdiction: "abudhabi",
+      due_date: "2026-01-07",
+      period_value: 48,
+      period_unit: "hours",
+      holidays_complete: true,
+    }),
+    ["hours_from_event_time"]
+  );
+  // A DIFC three-day period was counted in working days under RDC 2.13–2.14 although the rule says calendar
+  // days, and `period_unit` deliberately stores what the INSTRUMENT says. Without this caveat the history row
+  // shows a date the stored unit does not explain.
+  check(
+    "a short free-zone period keeps the working-days substitution",
+    caveatsForStoredCalc({
+      jurisdiction: "difc",
+      due_date: "2026-01-06",
+      period_value: 3,
+      period_unit: "calendar_days",
+      holidays_complete: true,
+    }),
+    ["short_period_working_days"]
+  );
+  // The one caveat that must NOT be re-derived. `HOLIDAY_YEARS_COVERED` only grows, so deriving this would
+  // retroactively upgrade an answer that was genuinely uncertain when it was given. It comes off the column.
+  check(
+    "holidays_unknown comes off the stored column, not off today's table",
+    caveatsForStoredCalc({
+      jurisdiction: "dubai",
+      due_date: "2026-06-02",
+      period_value: 3,
+      period_unit: "working_days",
+      holidays_complete: false,
+    }),
+    ["holidays_unknown"]
+  );
+}
+{
+  // `court_rule_calcs.jurisdiction` is plain TEXT with no CHECK behind it, unlike `court_rules` — so a row
+  // written through the API, or by a later release this build has never heard of, can carry a value
+  // `COURT_CALENDARS` has no key for. Indexing it unguarded is `undefined.fridayIsHalfDay`, thrown inside a
+  // render. The two caveats that need a court calendar are declined; the two that do not are still given.
+  check("an unknown jurisdiction is not a jurisdiction", isJurisdiction("ras_al_khaimah"), false);
+  check("...nor is an inherited property name", isJurisdiction("toString"), false);
+  check("...nor is an empty string or a null", [isJurisdiction(""), isJurisdiction(null)], [false, false]);
+  check("a real one is", isJurisdiction("dubai"), true);
+  check(
+    "a row with an unreadable jurisdiction still reports what it can",
+    caveatsForStoredCalc({
+      jurisdiction: "ras_al_khaimah",
+      due_date: "2026-12-04",
+      period_value: 3,
+      period_unit: "calendar_days",
+      holidays_complete: false,
+    }),
+    ["holidays_unknown"]
+  );
+  // ...and an unreadable DUE DATE — a row written before the four-digit-year guard existed — has no weekday
+  // to test, so the half-day question is declined rather than thrown on.
+  check(
+    "a row with an unreadable due date still reports what it can",
+    caveatsForStoredCalc({
+      jurisdiction: "dubai",
+      due_date: "0202-12-04",
+      period_value: 6,
+      period_unit: "hours",
+      holidays_complete: true,
+    }),
+    ["hours_from_event_time"]
+  );
+}
+
+// ── The corpus verification date is load-bearing, not decorative ─────────────────────────────────
+// A date printed under a list of legal citations reads as "someone checked these", and it goes on reading
+// that way for exactly as long as nobody re-checks them. `corpusIsStale` is what turns that line amber on its
+// own, so an August build still serving the following June says so without anyone remembering to look.
+{
+  const verified = parseIsoDay(CORPUS_VERIFIED_AS_OF);
+  check("the corpus verification date is a readable calendar day", verified !== null, true);
+  // A verification cannot have happened in the future. This catches the ordinary slip of bumping the year on
+  // a date nobody re-reads, which would also push the staleness window out by twelve months.
+  check("...and is not in the future", (daysUntil(CORPUS_VERIFIED_AS_OF) ?? 1) <= 0, true);
+  check("the staleness window is a real window", CORPUS_STALE_AFTER_DAYS > 0, true);
+
+  if (verified) {
+    // `corpusIsStale` reads the LOCAL calendar day out of `now`, the same way `daysUntil` does, so a `now`
+    // built as a UTC instant would land on the previous day west of Greenwich and move the boundary by one.
+    // Noon local on the intended day is unambiguous in every timezone and survives a DST transition.
+    const localNoonOn = (d: Date): Date => {
+      const [y, m, day] = toIsoDay(d).split("-").map(Number);
+      return new Date(y, m - 1, day, 12, 0, 0);
+    };
+    check("the corpus is fresh on the day it was verified", corpusIsStale(localNoonOn(verified)), false);
+    check(
+      "...still fresh on the last day of the window",
+      corpusIsStale(localNoonOn(addDays(verified, CORPUS_STALE_AFTER_DAYS))),
+      false
+    );
+    check(
+      "...and stale the day after it",
+      corpusIsStale(localNoonOn(addDays(verified, CORPUS_STALE_AFTER_DAYS + 1))),
+      true
+    );
+    check(
+      "...and still stale much later",
+      corpusIsStale(localNoonOn(addDays(verified, CORPUS_STALE_AFTER_DAYS * 4))),
+      true
+    );
+  }
 }
 
 // ── daysUntil compares CALENDAR DAYS, not instants ──────────────────────────────────────────────

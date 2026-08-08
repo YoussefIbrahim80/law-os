@@ -32,7 +32,28 @@
  *   "unverified"  — could not be confirmed; shown with a warning and never presented as authority.
  *
  * ⚠️ This corpus is a drafting aid, not legal advice, and the Arabic text was written for this codebase
- *    rather than taken from an official Arabic gazette. Both facts are surfaced in the UI.
+ *    rather than taken from an official Arabic gazette. NEITHER FACT REACHES THE USER YET. This paragraph
+ *    used to end "Both facts are surfaced in the UI", and that was never true at any point: a grep of
+ *    src/i18n/messages for gazette, unofficial, rendering or authored returns nothing in either locale, and
+ *    the only caveat the rules page renders — `courtRules.disclaimer` — speaks about the calculator's
+ *    ARITHMETIC ("confirm every deadline against the instrument and the court's own calendar"). That is a
+ *    different claim on a different surface: it is rendered on the calculation result, and a lawyer reading a
+ *    rule off the list is told nothing whatever about where its words came from.
+ *
+ *    The distinction is easy to lose, so state it plainly. `verification` above grades how well the CITATION
+ *    was checked, and it IS rendered, by VerificationNote. Provenance grades where the TEXT came from, and it
+ *    is not rendered at all. They are independent: an entry can be `primary` — its citation read against the
+ *    instrument's own official text — while its English statement is still an unofficial rendering and the
+ *    Arabic beside it a sentence this repository composed. Shipping the first badge does not discharge the
+ *    second disclosure, and a comment asserting the disclosure exists is worse than no comment at all,
+ *    because it retires the problem in the mind of the next maintainer without retiring it in the product.
+ *    That is exactly what happened here, which is why the correction is recorded rather than quietly swapped.
+ *
+ *    WHERE IT GOES: on the rule list beside the corpus, not on the calculator, because the list is where the
+ *    words are read. Stage B renders it from `courtRules.corpusProvenance` in src/i18n/messages/{en,ar}.json.
+ *    Do NOT take this paragraph's word that it landed — grep the message files for that key, and grep
+ *    court-rules/page.tsx for where it is read. If either grep comes back empty then the disclosure does not
+ *    exist, whatever this comment says, and you are back to the state described above.
  *
  * TEXT VINTAGE — checked 6 Aug 2026, and CLEAR, with one residual noted.
  *    Most onshore entries cite Federal Decree-Law No. 42 of 2022, which has been amended by Federal
@@ -62,6 +83,23 @@
  *    is therefore an unofficial rendering, and the Arabic beside it was written for this codebase rather
  *    than lifted from the gazette. Neither is a substitute for reading the article.
  */
+
+/**
+ * The date the TEXT VINTAGE paragraph directly above was checked — 6 August 2026 — as a value and not only as
+ * prose, so the product can tell a lawyer how old this corpus is instead of leaving them to assume it is
+ * current. It sits here, against that paragraph, for one reason: the two are the same fact stated twice, and
+ * a date kept anywhere else drifts from the prose that justifies it inside a single editing session. Whoever
+ * changes one has the other on screen.
+ *
+ * ⚠️ MOVING THIS DATE IS PART OF EVERY CITATION EDIT, NOT A SEPARATE CHORE. Adding a rule below, retiring
+ * one, re-citing one, or re-verifying one against a newer text all change what this date asserts, because
+ * what it asserts is that the corpus AS IT NOW STANDS was checked that day. Change it in the same commit and
+ * amend the TEXT VINTAGE paragraph to say what you actually checked and against which source. A stale date
+ * here is worse than no date at all: an unchanged 2026-08-06 tells the reader the corpus was confirmed
+ * current on a day when the entry they are looking at did not yet exist, and it does so in the confident
+ * register of a verified fact.
+ */
+export const CORPUS_VERIFIED_AS_OF = "2026-08-06";
 
 export type Jurisdiction = "dubai" | "abudhabi" | "difc" | "adgm" | "sharjah" | "federal";
 export type RuleCategory = "filing" | "procedural" | "service";
@@ -93,6 +131,33 @@ export interface BuiltInRule {
   citation: string;
   /** An official URL that was actually fetched and actually concerned this instrument, or null. */
   sourceUrl: string | null;
+  /**
+   * The REST of the official sources, for the entries whose citation rests on more than one instrument.
+   *
+   * `sourceUrl` is singular, and for most rules that is honest — one provision, one gazette. It stops being
+   * honest the moment a citation names two instruments, because the reader is handed a link to whichever one
+   * happened to be written into the field first and has no route at all to the other. `federal/fe4` is the
+   * entry that forced this and shows why it matters rather than merely tidies: its single link went to the
+   * Evidence Law scan, while the claim a reader is most likely to act on — that the UAE is not a Contracting
+   * Party to the Hague Apostille Convention, so an apostille alone will not do — rests entirely on the HCCH
+   * depositary status table. That table is a LIVE page which an accession would invert overnight. The one
+   * fact in the entry with an expiry date was the one fact with nowhere to go and check it.
+   *
+   * Deliberately on `BuiltInRule` ONLY. A firm's own rule is a `court_rules` row carrying a single
+   * `source_url` column, so giving firm rules a second URL would mean a migration, a new column, the RLS and
+   * validation paths that come with it, and a second editing surface in the dialog — real cost for something
+   * no firm has asked for. Built-ins are code, so this costs nothing but the field.
+   *
+   * `label` is a single untranslated string, like the `citation` it sits beside and for the same reason: it
+   * names an instrument, and an instrument's name is not a UI string that changes per locale.
+   *
+   * Every URL here is rendered through the same `isSafeSourceUrl` guard as `sourceUrl`. That guard is
+   * per-URL, which is the whole point — this field is a NEW path reaching the same rendering decision, so it
+   * has to cross the same check rather than acquire its own. Nothing may be added to it that is not already
+   * read and cited somewhere in this file; an unread URL beside a verified citation launders the one into
+   * the other.
+   */
+  extraSources?: { url: string; label: string }[];
   /** Null when the rule is a requirement rather than a time limit — which is most of them. */
   period: { value: number; unit: PeriodUnit } | null;
   verification: "primary" | "secondary" | "unverified";
@@ -343,6 +408,12 @@ const DUBAI: readonly BuiltInRule[] = [
     citation:
       "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 10(2); Federal Decree-Law No. 32 of 2021 on Commercial Companies, Art. 13(1) (as amended by Federal Decree-Law No. 20 of 2025)",
     sourceUrl: "https://www.moet.gov.ae/companies-legislations",
+    // Two instruments, and the single link went to the companies one. Art. 10(2) is the half a litigator
+    // actually needs, because it is what governs HOW the company is served once the address exists, and it
+    // lives in the Civil Procedure Law already hoisted at the top of this file.
+    extraSources: [
+      { url: CPL_2022, label: "Federal Decree-Law No. 42 of 2022, Civil Procedure Law (official Arabic text)" },
+    ],
     period: null,
     verification: "primary",
   },
@@ -359,6 +430,12 @@ const DUBAI: readonly BuiltInRule[] = [
 // non-business days (RDC 2.13); a period of 6 days or more counts working and non-working days alike
 // (RDC 2.14); and an act due when the Registry is closed is in time on the next day it opens (RDC 2.15).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
+
+// RDC Part 9 is the service part, and three entries below reach it — f7 and f8 as their own subject, and f2
+// because its acknowledgment-of-service period has a different length for service out of the DIFC. Hoisted
+// on the same reasoning as CPL_2022 above: the same page reached from three places should be one string.
+const RDC_PART_9 = "https://www.difccourts.ae/rules-decisions/rules/part-9";
+
 const DIFC: readonly BuiltInRule[] = [
   {
     key: "difc/f1",
@@ -384,6 +461,11 @@ const DIFC: readonly BuiltInRule[] = [
       "يجب تقديم الإقرار باستلام صحيفة الدعوى خلال أربعة عشر يومًا من إعلانها (وثمانية وعشرين يومًا إذا تم الإعلان خارج المركز أو خارج دبي)",
     citation: "Rules of the DIFC Courts, RDC 11.5 (and RDC 9.57 for service out of the DIFC or Dubai)",
     sourceUrl: "https://www.difccourts.ae/rules-decisions/rules/part-11",
+    // The 28-day limb is RDC 9.57, which is in Part 9, not Part 11 — and 28 days rather than 14 is precisely
+    // the case where a reader will want to see the rule for themselves before relying on the longer period.
+    extraSources: [
+      { url: RDC_PART_9, label: "Rules of the DIFC Courts, Part 9 (service out of the DIFC or Dubai)" },
+    ],
     period: { value: 14, unit: "calendar_days" },
     verification: "primary",
   },
@@ -447,7 +529,7 @@ const DIFC: readonly BuiltInRule[] = [
     titleAr:
       "لا يلزم إذن المحكمة للإعلان خارج مركز دبي المالي العالمي، ويقع على الطرف القائم بالإعلان الالتزام بقواعد الإعلان في مكان إجرائه",
     citation: "Rules of the DIFC Courts, RDC 9.53–9.55",
-    sourceUrl: "https://www.difccourts.ae/rules-decisions/rules/part-9",
+    sourceUrl: RDC_PART_9,
     period: null,
     verification: "primary",
   },
@@ -460,7 +542,7 @@ const DIFC: readonly BuiltInRule[] = [
     titleAr:
       "يجوز للمحكمة أن تأذن بالإعلان بطريقة بديلة متى وُجد سبب وجيه، ولا يشترط عدد معيّن من محاولات الإعلان الفاشلة",
     citation: "Rules of the DIFC Courts, RDC 9.31–9.33",
-    sourceUrl: "https://www.difccourts.ae/rules-decisions/rules/part-9",
+    sourceUrl: RDC_PART_9,
     period: null,
     verification: "primary",
   },
@@ -472,7 +554,24 @@ const DIFC: readonly BuiltInRule[] = [
 // The instrument the mock cited — "ADGM Courts Rules 2015" — has never existed. The real one is the ADGM
 // Court Procedure Rules 2016 (enacted 30 May 2016, re-issued 17 October 2025), made under s.187 of the ADGM
 // Courts, Civil Evidence, Judgments, Enforcement and Judicial Appointments Regulations 2015.
+//
+// Almost every ADGM entry here is a Practice Direction paragraph read together with the rule it was made
+// under, so the two documents below are each reached from several entries and are hoisted for the same
+// reason as CPL_2022. Both are the 17 October 2025 re-issues, which is the currency the citations claim.
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
+const ADGM_CPR_2016 =
+  "https://assets.adgm.com/download/assets/ADGM+Courts+Procedure+Rules+2016+-+17102025.pdf/1e4cdd0c45c011efa7762ac4d0cba84b";
+const ADGM_PD2 =
+  "https://assets.adgm.com/download/assets/Practice+Direction+2+-+Commercial+and+Civil+Claims+-+17102025.pdf/5c82008e45ca11efa420ae00860b11ec";
+
+// Used by the extraSources of every entry whose citation names the Rules but whose own link goes to a
+// Practice Direction. The label names the instrument, not the paragraph, because it is the document the
+// reader is being sent to.
+const ADGM_CPR_2016_SOURCE: { url: string; label: string } = {
+  url: ADGM_CPR_2016,
+  label: "ADGM Court Procedure Rules 2016 (re-issued 17 October 2025)",
+};
+
 const ADGM: readonly BuiltInRule[] = [
   {
     key: "adgm/g1",
@@ -484,8 +583,10 @@ const ADGM: readonly BuiltInRule[] = [
       "تبدأ الدعوى بصحيفة تتضمن الطلبات الختامية وبيانات دعوى المدعي في فقرات مرقّمة، ولا يوجد في السوق العالمي مستند مستقل باسم «صحيفة الادعاء»",
     citation:
       "ADGM Court Procedure Rules 2016, r. 27(3), read with ADGM Courts Practice Direction 2 (Commercial and Civil Claims), para 2.2",
-    sourceUrl:
-      "https://assets.adgm.com/download/assets/Practice+Direction+2+-+Commercial+and+Civil+Claims+-+17102025.pdf/5c82008e45ca11efa420ae00860b11ec",
+    sourceUrl: ADGM_PD2,
+    // The operative requirement is r. 27(3); PD 2 para 2.2 only elaborates it. Linking the Practice Direction
+    // alone sent the reader to the gloss and not to the rule.
+    extraSources: [ADGM_CPR_2016_SOURCE],
     period: null,
     verification: "primary",
   },
@@ -498,8 +599,7 @@ const ADGM: readonly BuiltInRule[] = [
     titleAr:
       "يجب تقديم مذكرة الدفاع وإعلانها خلال ثمانية وعشرين يومًا من إعلان الدعوى أمام دائرة المنازعات التجارية والمدنية (وسبعة أيام في دائرة الدعاوى الصغيرة، وواحد وعشرين يومًا في المسار السريع)",
     citation: "ADGM Court Procedure Rules 2016, r. 44(2), read with r. 35(3) and r. 37(2)",
-    sourceUrl:
-      "https://assets.adgm.com/download/assets/ADGM+Courts+Procedure+Rules+2016+-+17102025.pdf/1e4cdd0c45c011efa7762ac4d0cba84b",
+    sourceUrl: ADGM_CPR_2016,
     period: { value: 28, unit: "calendar_days" },
     verification: "primary",
   },
@@ -512,8 +612,7 @@ const ADGM: readonly BuiltInRule[] = [
     titleAr:
       "يجب تقديم طلب الإذن بالاستئناف أمام محكمة الاستئناف خلال واحد وعشرين يومًا من تاريخ الأمر المستأنف (وسبعة أيام بالنسبة لأوامر إدارة الدعوى والأوامر الوقتية، وأربعة عشر يومًا من دائرة الدعاوى الصغيرة)",
     citation: "ADGM Court Procedure Rules 2016, r. 206(2)(c); see also r. 206(2)(a)–(b), r. 206(4), r. 205(6)",
-    sourceUrl:
-      "https://assets.adgm.com/download/assets/ADGM+Courts+Procedure+Rules+2016+-+17102025.pdf/1e4cdd0c45c011efa7762ac4d0cba84b",
+    sourceUrl: ADGM_CPR_2016,
     period: { value: 21, unit: "calendar_days" },
     verification: "primary",
   },
@@ -527,8 +626,10 @@ const ADGM: readonly BuiltInRule[] = [
       "تحدد المحكمة أول جلسة لإدارة الدعوى خلال أربعة عشر يومًا من إقفال باب المذكرات، وعلى كل طرف إيداع استمارة التوجيهات قبل الجلسة بثلاثة أيام كاملة على الأقل",
     citation:
       "ADGM Courts Practice Direction 2 (Commercial and Civil Claims), para 2.44, made under ADGM Court Procedure Rules 2016, r. 79 and Part 12",
-    sourceUrl:
-      "https://assets.adgm.com/download/assets/Practice+Direction+2+-+Commercial+and+Civil+Claims+-+17102025.pdf/5c82008e45ca11efa420ae00860b11ec",
+    sourceUrl: ADGM_PD2,
+    // A Practice Direction has force only through the rule it was made under, and this entry cites both. The
+    // 14 days is a computed date, so a reader checking it needs r. 79 and Part 12 as well as para 2.44.
+    extraSources: [ADGM_CPR_2016_SOURCE],
     period: { value: 14, unit: "calendar_days" },
     verification: "primary",
   },
@@ -544,6 +645,9 @@ const ADGM: readonly BuiltInRule[] = [
       "ADGM Court Procedure Rules 2016, r. 13(1), r. 15(9), r. 15(3)(f) and r. 16B; ADGM Courts Practice Direction 6 (Service of Documents), section D",
     sourceUrl:
       "https://assets.adgm.com/download/assets/Practice+Direction+6+-+Service+of+Documents+-+17102025.pdf/56f07fd845ca11ef8b36024ee1b41222",
+    // Four of the five provisions cited here are Rules, not Practice Direction 6, and it is the Rules that
+    // make electronic filing mandatory rather than merely describe how it is done.
+    extraSources: [ADGM_CPR_2016_SOURCE],
     period: null,
     verification: "primary",
   },
@@ -559,6 +663,12 @@ const ADGM: readonly BuiltInRule[] = [
       "Divisions and Jurisdiction (Court of First Instance) Rules 2015, r. 4(2)(c), read with ADGM Courts Practice Direction 3 (Small Claims), para 3.1; procedure at ADGM Court Procedure Rules 2016, Part 37",
     sourceUrl:
       "https://assets.adgm.com/download/assets/Divisions+and+Jurisdiction+%28Court+of+First+Instance%29+Rules+2015+-+17102025.pdf/18e1355a45b811ef9467aea60603587f",
+    // ⚠️ STILL INCOMPLETE, and knowingly so. This entry cites THREE instruments and can now link two: the
+    // Divisions and Jurisdiction Rules (the US$100,000 ceiling) and the Court Procedure Rules (Part 37, the
+    // procedure). Practice Direction 3 (Small Claims), which para 3.1 comes from, has no URL anywhere in this
+    // file, and a plausible-looking assets.adgm.com link guessed from the shape of the other two would be
+    // exactly the fabrication this corpus was rewritten to remove. Add it only once it has been fetched.
+    extraSources: [ADGM_CPR_2016_SOURCE],
     period: null,
     verification: "primary",
   },
@@ -778,6 +888,18 @@ const FEDERAL: readonly BuiltInRule[] = [
     citation:
       "Federal Decree-Law No. 35 of 2022 promulgating the Law of Evidence in Civil and Commercial Transactions, Art. 52; Hague Apostille Convention status table (the UAE is not a Contracting Party as at 30 June 2026)",
     sourceUrl: EVIDENCE_2022,
+    // This entry is the reason `extraSources` exists. `sourceUrl` points at the Evidence Law scan, which
+    // supports the certification half of the rule and says nothing at all about the Apostille half — and the
+    // Apostille half is the time-sensitive one, resting on the depositary's own status table as at 30 June
+    // 2026. A reader who wants to know whether that is still true (see the ⚠️ above: recheck quarterly) had
+    // no way to reach the one page that would tell them. It is a live table, so it answers the question at
+    // the moment it is opened rather than at the moment this file was last edited.
+    extraSources: [
+      {
+        url: "https://www.hcch.net/en/instruments/conventions/status-table/?cid=41",
+        label: "Hague Apostille Convention — status table (HCCH, the depositary)",
+      },
+    ],
     period: null,
     verification: "primary",
   },
