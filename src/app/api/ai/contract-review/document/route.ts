@@ -4,17 +4,24 @@
 // its text (for reviewing a library document that has no prior review). AUTHORIZATION is the RLS read:
 // we look the document up through the caller's RLS client, so a document from another tenant simply
 // isn't found (404). Only after that check does the SERVICE-ROLE client sign the object URL.
+//
+// The RLS read is only half of it, though, and the weaker half. It proves the ROW is the caller's; it
+// says nothing about the object that row's storage_path points at, and that column is writable by any
+// tenant member through PostgREST. So the path is separately validated as a whole key by
+// @/lib/storage-key before the service-role client — which bypasses RLS and Storage policies both — is
+// allowed to see it. See that module for what the old first-segment check let through.
 
 import type { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
 import { log, newRequestId } from "@/lib/log";
 import { recordAudit } from "@/lib/ai/usage";
+import { CONTRACTS_BUCKET, parseContractObjectKey } from "@/lib/storage-key";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
 
-const BUCKET = "contracts";
+const BUCKET = CONTRACTS_BUCKET;
 const SIGNED_URL_TTL = 120; // seconds
 
 export async function POST(request: NextRequest) {
@@ -46,23 +53,34 @@ export async function POST(request: NextRequest) {
   if (!doc) {
     return Response.json({ error: "Document not found.", code: "not_found" }, { status: 404 });
   }
-  const storagePath = (doc as { storage_path: string }).storage_path ?? "";
-  if (!storagePath.startsWith(`${BUCKET}/`)) {
-    // Legacy/seeded documents point at files that were never uploaded to Storage.
-    return Response.json({ error: "This document has no downloadable file.", code: "no_file" }, { status: 404 });
-  }
-  const objectKey = storagePath.slice(BUCKET.length + 1);
-
-  // Bind the signed object to the caller's OWN tenant. The RLS read above proves this documents ROW
-  // belongs to the caller, but objectKey is derived from a caller-controllable storage_path — without
-  // this check a user could plant a row in their own tenant whose storage_path points at ANOTHER
-  // tenant's object and have the service-role client (which bypasses RLS + Storage policies) sign a URL
-  // for it. RLS guarantees doc.tenant_id is the caller's tenant, so requiring the object to sit under
-  // that tenant prefix (contracts/<tenant_id>/…, exactly how upload/route.ts writes it) closes the gap.
+  // Validate the stored path as a WHOLE KEY before it goes anywhere near Storage. storage_path is
+  // attacker-writable (RLS on `documents` constrains tenant_id, not this column), and the client below is
+  // the SERVICE-ROLE one, which bypasses RLS and Storage policies alike — so this string, and nothing
+  // else, decides which object gets signed.
+  //
+  // The previous guard here compared only the FIRST SEGMENT to the row's tenant and claimed that pinned
+  // the object inside the caller's folder. It did not. @supabase/storage-js interpolates the key raw into
+  // `${url}/object/sign/contracts/${key}`, and the WHATWG URL parser collapses dot segments before the
+  // request leaves the process, so `contracts/<caller>/../<victim>/<uuid>.pdf` started in the right
+  // folder, passed, and then resolved to the victim's object — or, with one more `..`, out of the bucket
+  // entirely. parseContractObjectKey instead matches the entire path against the exact three-segment
+  // shape upload/route.ts writes and then compares the tenant segment for equality, so the segment count
+  // is pinned and a traversal has nowhere to live. Migration 00035's CHECK enforces the same shape in the
+  // database, so a regression here is still not exploitable.
   const rowTenantId = (doc as { tenant_id: string | null }).tenant_id;
-  if (!rowTenantId || objectKey.split("/")[0] !== rowTenantId) {
+  const key = parseContractObjectKey((doc as { storage_path: string | null }).storage_path, rowTenantId);
+  if (!key.ok) {
+    // Legacy/seeded documents point at files that were never uploaded to Storage — a real, expected state
+    // worth naming for the user. A path that CLAIMS to be a §8 upload but is malformed or foreign is a
+    // different thing: it is either corruption or an attempt, and it gets the same opaque 404 as a
+    // document from another tenant so a prober learns nothing from the difference.
+    if (key.reason === "empty" || key.reason === "not_contracts") {
+      return Response.json({ error: "This document has no downloadable file.", code: "no_file" }, { status: 404 });
+    }
+    log.warn("document_storage_path_rejected", { rid, documentId, reason: key.reason });
     return Response.json({ error: "Document not found.", code: "not_found" }, { status: 404 });
   }
+  const objectKey = key.objectKey;
 
   let service;
   try {
@@ -91,8 +109,8 @@ export async function POST(request: NextRequest) {
 // DELETE /api/ai/contract-review/document — erase a stored contract FILE that never became a review (or
 // whose review is already gone). PDPL right-to-erasure for an orphaned upload: the review-delete path
 // only reaches files via a reviewId, so a failed-review upload would otherwise be unreachable in-product.
-// Authorization + tenant-prefix binding mirror POST; a document still referenced by a review is refused
-// (erase it via the review so the two stay consistent).
+// Authorization + the whole-key validation mirror POST; a document still referenced by a review is
+// refused (erase it via the review so the two stay consistent).
 export async function DELETE(request: NextRequest) {
   const rid = newRequestId();
   const body = (await request.json().catch(() => null)) as { documentId?: unknown } | null;
@@ -139,23 +157,33 @@ export async function DELETE(request: NextRequest) {
     );
   }
 
-  const storagePath = (doc as { storage_path: string | null }).storage_path ?? "";
   const rowTenantId = (doc as { tenant_id: string | null }).tenant_id;
+  const key = parseContractObjectKey((doc as { storage_path: string | null }).storage_path, rowTenantId);
 
-  // Remove the Storage object first (tenant-prefix-bound, same guard as POST) if this doc has a real file.
-  if (storagePath.startsWith(`${BUCKET}/`)) {
-    const objectKey = storagePath.slice(BUCKET.length + 1);
-    if (!rowTenantId || objectKey.split("/")[0] !== rowTenantId) {
-      return Response.json({ error: "Document not found.", code: "not_found" }, { status: 404 });
-    }
+  // Remove the Storage object first, through the SAME whole-key validation as POST. `storage.remove()`
+  // sends its paths in the JSON BODY rather than the URL, so the dot-segment collapse that makes the
+  // download path exploitable does not apply here TODAY and this call is not currently traversable. The
+  // guard was still wrong in exactly the same way, and "not exploitable because of how the SDK happens to
+  // frame this one request" is not a property this route controls or can keep — a switch to a
+  // URL-carrying endpoint, or an SDK that starts encoding paths differently, would turn a delete into a
+  // cross-tenant erasure with no warning. One rule, enforced identically on every path that reaches
+  // Storage.
+  if (key.ok) {
     try {
       const service = createServiceClient();
-      const { error: rmErr } = await service.storage.from(BUCKET).remove([objectKey]);
+      const { error: rmErr } = await service.storage.from(BUCKET).remove([key.objectKey]);
       if (rmErr) log.warn("document_object_remove_failed", { rid, msg: rmErr.message });
     } catch (e) {
       log.error("document_delete_service_init_failed", { rid, err: e instanceof Error ? e.message : String(e) });
       return Response.json({ error: "Storage is not configured.", code: "storage_unconfigured" }, { status: 500 });
     }
+  } else if (key.reason !== "empty" && key.reason !== "not_contracts") {
+    // A legacy/seeded row (no object of ours to remove) falls through to the row delete, exactly as
+    // before — erasure of the record must still work for it. A path that claims to be a §8 upload but is
+    // malformed or foreign is refused outright instead: we will not delete a row whose file we could not
+    // safely identify, because that would strand the object with nothing left pointing at it.
+    log.warn("document_storage_path_rejected", { rid, documentId, reason: key.reason });
+    return Response.json({ error: "Document not found.", code: "not_found" }, { status: 404 });
   }
 
   // Delete the DB row through the RLS client (tenant-scoped) so we can never remove another tenant's row.

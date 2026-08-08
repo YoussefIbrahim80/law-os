@@ -1,7 +1,50 @@
 # Supabase runbook — migrations, seeds, scheduled jobs
 
-All SQL is applied by hand in the Supabase **SQL Editor** (there is no migration runner yet). Files are
-idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Apply in the order below.
+All SQL is applied by hand in the Supabase **SQL Editor** (there is no migration runner yet). Every file is
+individually idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so **running a file twice cannot fail**.
+That is not the same claim as "re-applying is safe", and the difference has bitten this project five times.
+
+> ⚠️ **Re-apply the CHAIN FROM THAT FILE FORWARD, never one file out of the middle.**
+>
+> Idempotent means each file converges to *its own* end state. A file in the middle of a chain converges to
+> the state of the schema **as it was when that file was written** — which a later file may deliberately have
+> moved on from. An `IF NOT EXISTS` guard tests for ABSENCE, and a later migration that dropped or replaced
+> something is exactly what makes that guard pass, so the earlier file puts the old form straight back. A
+> `CREATE OR REPLACE` does not even need a guard to fail this way: it simply wins.
+>
+> This has happened **five times** on the `00031`–`00036` chain alone. Re-running `00031` alone used to put
+> back the CHECK that `00032` drops (making a used firm rule undeletable), restore the *rejecting* body of the
+> calculation-history cap that `00033` replaces with a ring buffer (wedging every Calculate click for a firm
+> past 5000 rows), re-create an index `00033` drops, **and** overwrite the shared health probe with an older
+> body that reported green through all of it. The fifth is the same object one file further along: `00036`
+> must strengthen `court_rules_migrations_ok()` to assert its new provenance columns, so `00033` and `00036`
+> would both have created it.
+>
+> All five are fixed the same way — every object is now created in exactly one file, and where two files
+> disagree about its form, that file is the LAST one — and the probe now checks the cap function's *body*
+> rather than its existence, so a restored old body reports `court_rules_behaviour_00031: false` instead of
+> green. **The rule still stands regardless:** if you need to re-apply anything, re-apply from that file
+> forward to the end of the chain. It is the only procedure that is safe without reading the files first.
+>
+> ### 📌 The rule this chain has now paid for five times
+>
+> **When a later migration must strengthen a function, MOVE the definition. Do not copy it.**
+>
+> `court_rules_migrations_ok()` was created in `00031`, moved to `00033`, and has now moved again to
+> `00036`, which is the only file that knows about the provenance columns. Each move deleted the earlier
+> file's block and left a pointer comment in its place explaining where the definition went and why. Copying
+> instead would have been the obvious, tidy-looking thing to do, and it is the defect: two `CREATE OR REPLACE`
+> statements for one function means whichever file ran last wins, and the file that runs last during a
+> re-apply is chosen by whoever is debugging at the time — not by which body is correct.
+>
+> The failure mode is specific and it is why this keeps costing something: the object being duplicated is the
+> **health probe**, so the copy does not merely revert a behaviour, it reverts the thing that would have told
+> you a behaviour was reverted. Green while incomplete, every time.
+>
+> There is **no compatibility loss** from moving it. On a fresh database the probe does not exist until
+> `00036` runs, and `/api/health` reports `court_rules_behaviour_00031: false` until the chain is complete —
+> which is accurate, not alarming. On a database already at `00033` the function is present and `00036`
+> replaces it in place.
 
 ## Fresh database (from empty)
 
@@ -29,14 +72,230 @@ idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-applying is safe. Appl
 21. `migrations/00028_profiles_privilege_lockdown.sql`           (SECURITY: profiles self-escalation)
 22. `migrations/00029_onboarding_readiness.sql`                  (§5 product-readiness follow-ups)
 23. `migrations/00030_default_guard_covers_insert.sql`           (SECURITY: 00029's guard missed INSERT)
+24. `migrations/00031_court_rules.sql`                           (§3 court rules + case deadlines)
+25. `migrations/00032_calc_identity_is_insert_only.sql`          (§3 fix: could not delete a used rule)
+26. `migrations/00033_court_rules_review_fixes.sql`              (§3 code review: grants, caps, index)
+27. `migrations/00034_harden_signup_trigger.sql`                 (SECURITY: signup trusted client metadata)
+28. `migrations/00035_documents_storage_path_lockdown.sql`       (SECURITY: `..` walked out of the tenant)
+29. `migrations/00036_case_deadline_provenance.sql`              (§3 readiness: deadline provenance + probe)
+30. `migrations/00037_court_rule_suppressions.sql`               (§3 readiness: suppress a wrong built-in)
+31. `migrations/00038_audit_lockdown_and_deadline_actor.sql`     (SECURITY + §3: audit_log lockdown, actor)
 
-> **Note on `00004`:** the signup-hardening migration lives on the `feat/mohammed/harden-signup` branch,
-> not in this branch's `migrations/` folder. When that branch merges, apply `00004` between `00003` and
-> `00005`.
+> **Note on `00004`:** the older signup-hardening migration lives on the `feat/mohammed/harden-signup`
+> branch, not in this branch's `migrations/` folder. **`00034` on this branch does the same job** and is the
+> one the health probe (`signup_hardened_00034`) asserts, so a database migrated from this chain alone does
+> not need `00004`. If that branch merges anyway, `00004` applies between `00003` and `00005` and `00034`
+> still has the last word — it is the later file, which is this chain's whole rule about two files owning one
+> object.
 
-## Incremental (this branch adds §5 client onboarding)
+## Incremental (this branch adds §3 court rules)
 
-The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply one file:
+The base of this branch is §5 (client onboarding), so an existing DB should already be at `00030`. Apply
+these files, in numeric order:
+
+```
+00031_court_rules.sql
+00032_calc_identity_is_insert_only.sql
+00033_court_rules_review_fixes.sql
+00034_harden_signup_trigger.sql                  ← SECURITY, not §3
+00035_documents_storage_path_lockdown.sql        ← SECURITY, not §3
+00036_case_deadline_provenance.sql               ← §3 product readiness
+00037_court_rule_suppressions.sql                ← §3 product readiness
+00038_audit_lockdown_and_deadline_actor.sql      ← SECURITY + §3 product readiness
+```
+
+**All of them, in order.** `00031` alone leaves a defect `00032` fixes, and leaves
+`court_rules_migrations_ok()` undefined — `00036` owns it, as the last file that has to change it — so
+`/api/health` will report `court_rules_behaviour_00031: false` until the chain is complete. That is accurate
+rather than alarming.
+
+`00034` and `00035` are **not §3 work**. They ship on this branch because this is the branch whose migrations
+are being applied and both holes are open on the live database right now: `00034` stops the signup trigger
+treating client-supplied `raw_user_meta_data` as an authorization source (`tenant_id`, `role`, `permissions`
+were all attacker-supplied through the anon key that sits in the browser bundle), and `00035` removes the
+bootstrap `GRANT ALL` on `documents` and replaces `00014`'s prefix CHECK, which a `..` segment walked
+straight through into another tenant's Storage prefix. Apply them promptly and out of order with the §3 work
+if that is what gets them applied sooner — neither touches a §3 object.
+
+> ⚠️ **`00036`, `00037` and `00038` are NOT yet applied to the live database.** The application code degrades
+> rather than breaks without them (see below), and `/api/health` reports `migrationsComplete: false` with
+> `court_rules_behaviour_00031`, `court_rule_suppressions_00037` and `audit_lockdown_00038` all reading
+> false. That is the honest answer for a chain that is not fully applied.
+
+### `00036` — `case_deadlines` remembers where its date came from
+
+Adds `source_origin`, `source_url` and `source_verification`, their CHECKs as closed NULL-tolerant sets, the
+URL-scheme constraint that stops the new clickable link being a stored-XSS vector, and column comments. It
+also takes over `court_rules_migrations_ok()` from `00033` — read the ⛔ note further down before re-running
+anything.
+
+Every column is nullable and every CHECK tolerates NULL, deliberately: existing rows predate the file and
+their provenance is genuinely unrecorded, and the page renders NULL as exactly what the tab shows today
+rather than *inferring* an origin from the shape of `source_key`. An inferred "primary" beside a real one, on
+a legal deadline, is a claim the product cannot stand behind.
+
+**Verify after applying:**
+
+```sql
+SELECT public.court_rules_migrations_ok();          -- must be true
+```
+
+That single call is the verification — the probe asserts the three columns AND that their constraints are
+present **and `convalidated`**, on top of everything `00033` already asserted. A constraint added `NOT VALID`
+exists without ever having been checked against the stored rows, which is exactly the state a probe that only
+looked for the row in `pg_constraint` would report green. Confirm it surfaces as
+`court_rules_behaviour_00031: true` in the authed `/api/health` body (the key name is historical — it is the
+whole §3 chain's behavioural probe, owned by `00036`).
+
+### `00037` — a firm can suppress a built-in rule it knows to be wrong
+
+The verified corpus is application code, so correcting it is a deploy. Until one ships, a firm that has found
+an error can add a corrected rule beside the wrong one but cannot remove it — and because the list is
+`[...builtIn, ...firm]`, the wrong rule renders **above** the correction and carries no "Firm rule" badge, so
+it reads as the authoritative of the two. `00037` adds `court_rule_suppressions`, and a suppression
+**requires a reason** because the reason *is* the bug report: one mechanism rather than a suppression plus a
+"report a problem" nobody wires up.
+
+Admin-gated on `INSERT` **and** `DELETE` (`00030` exists because a guard covered `UPDATE` and not `INSERT` —
+enumerate every verb that reaches the state), `UPDATE` revoked from `anon` and `authenticated` **by name** so
+a stated reason cannot be rewritten after the fact, a per-tenant cap in the `00033` style, and its own probe.
+
+**Verify after applying:**
+
+```sql
+SELECT public.court_rule_suppressions_ok();         -- must be true
+```
+
+The probe asserts the privileges in **both** directions — `UPDATE` absent *and* `SELECT`/`INSERT`/`DELETE`
+present — so a revoke that overshot is caught as well as one that never landed; that the tenant policy has a
+`WITH CHECK` and not just a `USING` (the `00028` defect shape, asked directly); the guard trigger's event
+bitmap; and that the bodies still raise the literal SQLSTATEs `CR005`, `CR006` and `CR007`. Those codes are
+the contract with `COURT_RULE_ERROR_CODES` in `src/lib/court-rules.ts`: renumber one without the other and
+every structural check stays green while a lawyer reads "could not save, try again" — advice that can never
+work for a non-admin, who stays a non-admin however many times they retry. Surfaces as
+`court_rule_suppressions_00037`.
+
+### `00038` — lock the audit trail down BEFORE anything writes it
+
+`public.audit_log` has existed since `00001` with RLS enabled and **zero policies** — deny-all, so not
+exploitable today — but with no `GRANT` or `REVOKE` anywhere in `00001`–`00035`, which by this project's own
+`00022`/`00028` canon means it still runs on Supabase's bootstrap `GRANT ALL … TO authenticated`. The first
+permissive policy anyone adds to make an audit feature work would hand `authenticated` every verb including
+`UPDATE` and `DELETE`: a self-erasable trail, which reads as a trail and is worse than none. So the revoke
+lands **first**, before the first writer.
+
+Then `case_deadlines.updated_by`, stamped by an **unconditional** `BEFORE UPDATE` trigger — the column exists
+to say who acted, and a conditional stamp is a way for a caller-supplied value to survive. Then an
+`AFTER DELETE` trigger writing the removed row into `audit_log`, guarded on `auth.uid() IS NULL` because
+`audit_log.user_id` is `NOT NULL` and an unguarded insert would make every `service_role` and cron delete
+fail outright.
+
+`updated_by` is `ON DELETE SET NULL`, deliberately unlike `created_by`'s restrict: `created_by` is written
+once, while this is stamped on every status toggle, so under restrict a departing colleague's profile
+deletion would fail against a pile of routine flips. The durable record of who did what lives in `audit_log`,
+not in this column.
+
+**Verify after applying:**
+
+```sql
+SELECT public.court_rules_audit_lockdown_ok();      -- must be true
+```
+
+The probe asks what the database will **do**: that the stamp trigger is `BEFORE`, row-level and carries **no
+`WHEN` clause** (a `WHEN` clause is the most natural-looking "optimisation" to add here and is exactly how a
+client-supplied `updated_by` gets back in); that the delete auditor is `SECURITY DEFINER` and still names
+`audit_log` and still contains the NULL guard; and that the lockdown holds in both directions — the write
+verbs absent AND `SELECT` still present. Surfaces as `audit_lockdown_00038`.
+
+⚠️ Two of the probe's assertions match literal text in the trigger bodies (`public.audit_log` and
+`auth.uid() IS NULL`). If either statement is ever reworded, update the pattern with it, or the probe goes
+back to reporting green for a body that no longer does the thing.
+
+**`00033` is the database half of the §3 code review.** It revokes `UPDATE`/`DELETE` on the append-only
+`court_rule_calcs` from `authenticated` (any tenant member could otherwise PATCH a stored due date), turns the
+5000-row history cap into a ring buffer (it previously wedged: once hit, every calculation failed to save
+forever, and the only relief was a service_role prune that deletes by AGE), adds the missing per-case cap on
+`case_deadlines`, and replaces an index built for a predicate the feature never sends.
+
+> 🔁 **If your database was migrated before the `00033` revision, re-run `00033` once — but only in the right
+> order.** Every statement in it is `CREATE OR REPLACE` / `IF NOT EXISTS` / a re-attached identical trigger /
+> a REVOKE of an already-absent privilege, so it is safe to run against a database where it has already run.
+> Nothing about the schema changes; what changes is that `00033` now also CREATES the history-cap function's
+> trigger (`00031` no longer does).
+>
+> ⛔ **`00033` still carries its own `CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()`, and
+> `00036` replaces that function with a body that also asserts the provenance columns.** So if both must be
+> applied, the order is **`00033` THEN `00036`**. Re-running `00033` *after* `00036` reinstalls a probe body
+> that knows nothing about `00036 A`/`B`, leaving `/api/health` reporting `court_rules_behaviour_00031: true`
+> on a database where the provenance columns never landed — green while incomplete, which is the precise
+> failure `00033` was written to end, one file further along. The mechanical fix is to delete `00033`'s probe
+> block exactly as `00031` and `00032` had theirs deleted, so the definition lives in one file; until someone
+> does that, **this paragraph is the whole of the protection**, and a note in a runbook is a weaker
+> enforcement point than a deletion. That is the §5 canon admitted rather than papered over.
+
+**`00032` fixes a defect in `00031` and must be applied with it.** `00031` gave `court_rule_calcs` a CHECK
+requiring every history row to name its rule (`rule_id IS NOT NULL OR builtin_rule_key <> ''`). That is right
+for an INSERT and wrong as a CHECK, because a CHECK is re-evaluated on every UPDATE — including the one
+Postgres performs itself when `rule_id`'s `ON DELETE SET NULL` fires. So deleting a firm rule that had ever
+been used in a calculation was **refused** with `23514`, and the rule could never be removed. `00032` drops
+the CHECK and enforces the same rule with a `BEFORE INSERT` trigger, which the FK cannot trip. Found by
+clicking the app's own delete button.
+
+`00031` wires up the two tables `00002` created and never used. It adds the columns a real rule needs
+(Arabic text, a category, a jurisdiction, and — the important one — the UNIT a period is counted in),
+creates `court_rule_calcs` for the calculation history, and closes the open columns on `case_deadlines`.
+
+**Until it is applied the feature still works.** The verified official corpus is a BUILT-IN defined in
+`src/lib/court-rules-catalogue.ts`, not a seed, so all the rules, the search, the six jurisdictions and the
+whole deadline calculator run with no database at all. What degrades: the firm's own added rules read as
+empty (with an amber "needs a database update" banner rather than a retry loop), calculation history is not
+saved, and "Add to case" fails on the missing `source_feature`/`source_key` columns. Nothing white-screens.
+
+**The same holds for `00036`–`00038`, which is why they can sit unapplied while the branch is reviewed.**
+Each read against a new column or table tolerates its absence — a `42703` (undefined column), `42P01`
+(undefined table) or `PGRST205` (unknown relation) degrades the surface instead of breaking it:
+
+- **`00036`** — the Deadlines tab falls back to the legacy column list on `42703`, so it renders exactly as it
+  did before provenance existed: the citation string, no badge, no source link. This is the one argument that
+  was ever raised against adding columns to `case_deadlines` — that an un-applied column-adding migration
+  breaks the tab outright — and the fallback is what answers it. The write side degrades the same way: the
+  insert and the `23505` repair drop the provenance fields rather than failing the attach.
+- **`00037`** — the table is absent, so the read fails with `PGRST205`, and the page is **tolerant to the
+  point of silence, deliberately**. There is no banner for it. The read returns "not asked" rather than an
+  empty result, and the only consequence is that the suppress control is not offered — a firm that has never
+  suppressed a rule and a firm whose database lacks the table see the same screen, the rules. Offering a
+  control whose sole possible outcome is an error would be worse than not offering it, and a suppression is
+  additive: the feature without it is the feature exactly as it shipped. Note this read folds `42501` in with
+  the absent-table codes, unlike the firm-rules and history reads which report a permission fault separately.
+  The distinction those two draw exists because the firm's OWN rows are missing from a list that claims to
+  show them; here no list is making a claim, so both faults produce the same honest UI.
+- **`00038`** — deadlines still toggle and delete. `updated_by` is stamped by a trigger that does not exist
+  yet and the delete writes no `audit_log` row, so the *attribution* is missing while the operation is not.
+  Nothing in the app writes either object directly, which is exactly why they belong in the database.
+
+Three things in `00031` are worth knowing before you hand-edit it:
+
+- **It RENAMES `court_rules.period_days` to `period_value`.** Safe here in a way it normally would not be —
+  the table has never held a row and `grep -rn court_rules src/` returned nothing before this branch — and
+  guarded so re-applying is a no-op. The rename exists because a column called `period_days` cannot honestly
+  hold the `48` of "within 48 hours", which is exactly the ambiguity that made the shipped calculator answer
+  42 calendar days for a 30-day appeal window.
+- **A `case_deadlines` row must now name a case and a date** (`case_deadlines_case_required`,
+  `case_deadlines_due_date_required`). A deadline with no case is invisible in this product — every surface
+  that renders one hangs off a case — so a caseless row is a write that reports success and shows the user
+  nothing. This is the same rule §9 enforces in its apply route with a 409; here it lives in the database.
+- **`court_rules.source_url` is CHECK-constrained to `^https?://`.** It is rendered as a clickable link on a
+  page listing firm-authored rows, so an unconstrained value is a stored-XSS vector (`javascript:` in an
+  href executes in the reader's session). The page validates too, but the page is only the affordance.
+- **Three objects it reads as though it should create, it deliberately does not:** the calculation-history cap
+  function and its trigger, the rules-list index, and `court_rules_migrations_ok()`. Each is corrected further
+  down the chain, so each is created only in the file that knows the corrected form (`00033` for all three).
+  In-file comments say so at each site. Do not "restore" them here — that is the bug, not a tidy-up.
+
+## Incremental (§5 client onboarding)
+
+The base of this branch is §9 (email-to-case), so an existing DB should already be at `00024`. Apply these
+files, in order:
 
 ```
 00025_client_onboarding.sql
@@ -151,6 +410,33 @@ probes:
   attached, the create/stats RPCs exist, the one-default-per-firm unique index is present, the progress view
   is `security_invoker`, and the lockdown held in BOTH directions (the trigger functions are NOT callable by
   `authenticated`, and the two user-facing RPCs ARE).
+- `court_rules_behaviour_00031` — **`00036`'s** `court_rules_migrations_ok()` (the key name is historical;
+  so, now, is the file number in every earlier revision of this line — the function is owned by the LAST file
+  that has to change it, which is `00036`): the three statement-level cap triggers are
+  attached, the Add-to-case duplicate index exists, the caseless-deadline and source-URL-scheme CHECKs are
+  present, the `period_days` → `period_value` rename actually ran, `00032`'s identity trigger replaced the
+  CHECK that made a used rule undeletable, `court_rule_calcs` is append-only for a user session, and the
+  prune/cap functions are NOT callable by `authenticated`. One assertion goes further than existence: the
+  history cap must be the **ring buffer** — SECURITY DEFINER, with a body that actually trims — because
+  `00031`'s superseded body had the same name and signature, so a probe that only asked whether the function
+  existed reported green on a database where every Calculate click was being refused. `00036` adds the three
+  `case_deadlines` provenance columns and their constraints to the same call, asserted as **validated** and
+  not merely present.
+- `court_rule_suppressions_00037` — `00037`'s `court_rule_suppressions_ok()`: the suppression table with its
+  uniqueness and its two CHECKs, RLS on, the tenant policy carrying a `WITH CHECK` and not only a `USING`,
+  the admin guard covering `INSERT` and `DELETE` rather than one of them, the privileges in both directions,
+  and the `CR005`/`CR006`/`CR007` SQLSTATEs the bodies raise.
+- `audit_lockdown_00038` — `00038`'s `court_rules_audit_lockdown_ok()`: `audit_log` is readable by a firm and
+  writable by nobody holding a browser session, the `updated_by` stamp is `BEFORE`, row-level and
+  unconditional, and the delete auditor is `SECURITY DEFINER` with its NULL guard intact.
+
+Two further behavioural probes cover the security migrations on this branch, and neither is visible to a
+column head-count: `signup_hardened_00034` asks whether the *deployed body* of `handle_new_user()` is the
+hardened one (the vulnerable and fixed versions are indistinguishable from outside, so an existence check
+would have reported green for the entire window in which any anonymous caller could sign up as a firm admin
+inside an existing tenant), and `documents_lockdown_00035` asserts the privilege state itself, because a
+REVOKE is the least visible kind of migration there is — no column appears, no column disappears, and a head
+count on `documents` succeeds identically either way.
 
 So a half-migrated deploy where a trigger, a grant or the view's `security_invoker` is missing now reports
 `migrationsComplete: false`. If it is `false`, those protections/routes are silently off or broken — finish
@@ -160,6 +446,26 @@ applying before onboarding a firm.
 
 The private `contracts` bucket is created automatically by the upload route on first use (service-role).
 No manual dashboard step. Objects live at `contracts/{tenant_id}/{uuid}.ext`.
+
+## Deploy checklist
+
+Written down because more than one deferral in this repo has been justified by pointing at a step that lives
+in a file nobody has run. A scheduled job is not a control until someone schedules it.
+
+| | Step | Where | Done? |
+|---|---|---|---|
+| 1 | Apply every migration through `00038`, in numeric order | SQL Editor | see the sections above |
+| 2 | Confirm `migrationsComplete: true` with every probe green | `GET /api/health` with `x-health-secret` | — |
+| 3 | **Run `supabase/scheduled/crons.sql`** | SQL Editor (needs `pg_cron` + `pg_net`) | ⬜ **never yet run — the app has never been deployed** |
+| 4 | Set `ERROR_WEBHOOK_URL` to a real collector | env | ⬜ |
+| 5 | Set `OPENAI_DPA_ACK=1` once the DPA + ZDR are in place | env | ⬜ |
+| 6 | Grant the demo account `role = 'admin'` if the admin paths are to be demoable | SQL Editor | ⬜ |
+
+Step 3 is the one that keeps being assumed. `scheduled/crons.sql` is a **hand-run file**, not something a
+deploy performs, so every job in it — the embedding workers, the prunes, and §3's
+`prune_court_rule_calcs` — is currently unscheduled on every environment. Nothing in §3 depends on it
+(`00033` made the history cap self-trimming precisely so the prune is optional), but do not let a decision
+elsewhere cite it as an active control until this box is ticked.
 
 ## Scheduled jobs (after deploy)
 
@@ -186,6 +492,46 @@ in-file in `crons.sql`.
 - **`maxDuration=90`:** the extraction route's `after()` corpus-warm runs inside it. Confirm the deploy tier's
   per-function cap is ≥ 90s (or lower `maxDuration` to match); a lower clamp only shortens the best-effort
   corpus warm, never the user-facing extraction.
+
+## Operability notes (§3)
+
+- **The history bound in force is `00033`'s ring buffer, NOT the cron.** This bullet used to say
+  `prune_court_rule_calcs` "is scheduled in `scheduled/crons.sql`", which is true of the file and false of
+  every environment — see the deploy checklist. What actually bounds `court_rule_calcs` is `00033 B`: the
+  5000-row per-tenant cap is a **self-trimming ring buffer**, deleting the oldest rows past the cap inside
+  the trigger on the write that would have exceeded it. No schedule, no operator, no deploy step. That is why
+  §3 can ship with the cron unrun, and it is the right dependency direction for a step nobody tracks.
+  `prune_court_rule_calcs(INTERVAL)` (default 18 months) is a **post-deploy addition** on top of it: a
+  retention policy that trims by AGE, not a size guarantee. Unlike §8's and §9's retention jobs it is safe to
+  enable by default — it touches no Storage object and holds no correspondence, since a row is a rule title,
+  two dates and a period. The ring buffer's honest cost is that it trims **silently**: nothing records a
+  high-water mark, so a firm past 5000 calculations cannot distinguish a history that was never written from
+  one that rotated out. Surfacing that is backlog, and it affects no deadline of record — the deadline of
+  record lives on the case, not in this log.
+- **No orphan sweep is needed.** `case_deadlines.case_id` is `ON DELETE CASCADE` (unlike §9's tasks, which
+  are `ON DELETE SET NULL` and needed 00024's sweep), and `00031` makes the column NOT NULL besides, so a
+  case deletion cannot strand a deadline in an invisible state.
+- **No AI, no spend.** §3 makes no model call, so none of the token-cap, consent or DPA machinery applies.
+- **The rule corpus is CODE, not data.** Correcting a citation, adding a jurisdiction or updating the public
+  holiday list is a deploy of `src/lib/court-rules-catalogue.ts`, not a migration and not a SQL edit. That is
+  deliberate — a per-tenant seed would have missed every firm created after it ran — but it does mean the
+  holiday table has a coverage window that someone has to extend. The calculator says so on screen when a
+  computation crosses an uncovered year rather than silently skipping no holidays, which is what the mock did
+  for every date after 2026. The corpus now dates itself: `CORPUS_VERIFIED_AS_OF` is rendered on the page and
+  `corpusIsStale()` turns it amber after 180 days, so an environment running an un-redeployed build says so
+  rather than presenting stale citations as current. **That is an operator signal — when it goes amber, the
+  action is a corpus re-verification and a deploy, not a database change.**
+- **Correcting a built-in rule is an OPERATOR PROCEDURE with a manual follow-up.** Because the corpus is code,
+  a correction ships in a deploy — and a deploy has no user session to hang an in-app notice on, so the
+  product cannot tell a firm that deadlines already on their matters were computed from the superseded
+  version. Those rows keep the old date with a live urgency badge. **The procedure is written up in
+  `docs/court-rules.md` under "The corrections procedure"**: find the affected rows with
+  `source_feature = 'court_rules' AND source_key LIKE '<ruleKey>@%' AND status = 'pending'`, then re-attach
+  each through the product so the existing `23505` repair branch performs the write. Do not repair them with
+  a hand-written `UPDATE` — the repair path also carries the deadline type, the caveat text and the
+  provenance columns, and a bare `due_date` update leaves a row whose date is right and whose stated
+  reasoning describes the rule that was wrong. A firm can also **suppress** a built-in rule it knows to be
+  wrong (`00037`) while it waits for the deploy.
 
 ## Operability notes (§5)
 

@@ -48,6 +48,15 @@ async function probe(): Promise<Body> {
     // on). Not a hard gate (it is paperwork the operator attests), but SURFACED so a firm is not onboarded and
     // sending real correspondence to OpenAI (US) with this silently unset. Set OPENAI_DPA_ACK=1 once signed.
     openai_dpa_ack: !!process.env.OPENAI_DPA_ACK,
+    // Whether the client-side error beacon has anywhere to report to. Non-critical, because the product
+    // works without it — but §3's deadline calculator is the one surface whose failures are almost entirely
+    // invisible from the server: a calculation that throws in the browser, a rule table that will not render,
+    // a stale-corpus caveat that never reaches the page all leave no server-side trace at all, and the beacon
+    // is the ONLY signal an operator gets that any of it happened. Unset, the app degrades silently and
+    // correctly (the beacon is a no-op), which is exactly the failure mode worth surfacing here: nothing
+    // breaks, nothing is logged, and nobody finds out. Reported as presence only, never the URL, which can
+    // itself carry a collector token.
+    error_webhook: !!process.env.ERROR_WEBHOOK_URL, // optional
     db: false,
   };
   // Whether each later feature migration's objects exist (service-role bypasses RLS, so a head count on a
@@ -78,6 +87,70 @@ async function probe(): Promise<Body> {
     // admin-only guard on the firm default. All of them are triggers/functions/constraints, so a column
     // head-count cannot see any of it.
     onboarding_readiness_00029: false,
+    // §3 court rules: a COLUMN probe for the schema half (00031 adds court_rules.period_unit, and renames
+    // period_days, so its presence also proves the rename ran), plus an RPC probe for everything a column
+    // head-count cannot see — the two statement-level caps, the CHECK that stops a caseless (invisible)
+    // deadline, the source_url scheme constraint, the duplicate guard on Add-to-case, and the grant
+    // lockdown in both directions.
+    court_rules_00031: false,
+    court_rules_behaviour_00031: false,
+    // 00034 rewrites handle_new_user() so the signup trigger stops trusting client-supplied
+    // raw_user_meta_data for tenant_id, role and permissions. Nothing about that fix is visible to a table or
+    // column probe: it is a FUNCTION BODY, and the table it writes to (`profiles`) is unchanged in shape
+    // before and after. The probe therefore has to assert behaviour — signup_trigger_hardened() answers
+    // whether the deployed body is the hardened one, not whether the trigger merely exists. That distinction
+    // is the whole point here: the vulnerable version and the fixed version are indistinguishable from the
+    // outside, so an existence check would have reported green for the entire window in which any anonymous
+    // caller could sign up with { tenant_id, role: 'admin' } and be handed a firm-admin identity inside an
+    // existing tenant. Note also that this is 00034 and NOT the older 00004, which hardens the same function
+    // but lives only on the sibling harden-signup branch — a database migrated from this stack alone never
+    // saw it, so the check must not be satisfied by 00004's presence.
+    signup_hardened_00034: false,
+    // 00035 stops a Storage object being bound to a tenant by string-prefix comparison on an attacker-writable
+    // `documents.storage_path`. Its enforcement is a REVOKE of INSERT/UPDATE on `documents` from anon and
+    // authenticated (the path is only ever written by the service client) plus a tightened path constraint —
+    // and a REVOKE is the single least visible kind of migration there is. No column appears, no column
+    // disappears, and a head count on `documents` succeeds identically whether the grant is still there or
+    // not. documents_storage_path_locked_down() asserts the privilege state itself.
+    //
+    // Both of the above assert BEHAVIOUR rather than existence, and on this branch that is not a stylistic
+    // preference. court_rules_migrations_ok() was defined in two files at once; re-running the earlier one
+    // silently reinstalled the older body, and the probe went on reporting green while the object it was
+    // meant to vouch for had been reverted underneath it. A probe that only proves an object EXISTS cannot
+    // tell you which version of it exists. These two ask the database what it will actually do.
+    documents_lockdown_00035: false,
+    // 00037 adds the per-firm suppression of a BUILT-IN rule. Its table is new, so a head count would at
+    // least see something — but everything that makes a suppression safe is invisible to one. The row is
+    // meant to be insert-and-delete only (a reason a firm can no longer edit after the fact), admin-only,
+    // capped, and tenant-isolated with a WITH CHECK; all of that lives in a REVOKE, two trigger bodies and a
+    // policy's check expression, and a table that exists with every one of them missing head-counts exactly
+    // the same. court_rule_suppressions_ok() asserts the privileges in BOTH directions (UPDATE absent AND
+    // SELECT/INSERT/DELETE present, so a revoke that overshot is caught as well as one that never landed),
+    // the guard trigger's event bitmap (an UPDATE-only guard is precisely the hole 00029 shipped and 00030
+    // had to close), and the SQLSTATEs CR005/CR006/CR007 the bodies raise — because those codes are the
+    // contract with src/lib/court-rules.ts, and a reworded raise would leave the structure green while a
+    // lawyer read a generic failure instead of "only an admin can do this".
+    court_rule_suppressions_00037: false,
+    // 00038 locks `audit_log` down to append-by-trigger-only and stamps case_deadlines.updated_by. There is
+    // nothing here for a head count to find: the lockdown is a REVOKE (no column appears or disappears, and
+    // `audit_log` counts identically whether authenticated can still DELETE from it or not), and the actor
+    // stamp is a trigger BODY. court_rules_audit_lockdown_ok() asserts the properties that make each one
+    // actually hold — that the stamp trigger is BEFORE, row-level and carries NO WHEN clause (a WHEN clause
+    // is the most natural-looking "optimisation" to add, and it is also exactly how a client-supplied
+    // updated_by gets back in), and that the delete auditor is SECURITY DEFINER and still names audit_log.
+    //
+    // Both of these assert BEHAVIOUR rather than existence for the same reason given above for 00034/00035,
+    // and on this branch that reason is not hypothetical: court_rules_migrations_ok() was created in two
+    // files at once, re-applying the earlier one silently reinstalled the older body, and the probe went on
+    // reporting green over a function that had been reverted underneath it. A probe that proves an object
+    // EXISTS cannot tell you WHICH VERSION of it exists. Each of these two is therefore created in exactly
+    // one migration and owned by it alone.
+    //
+    // NOTE: 00036/00037/00038 are not applied to the live database yet, so these two read false today and
+    // migrationsComplete is false with them. That is the honest answer for a chain that is not fully
+    // applied — the alternative (omit the probes until someone remembers to add them) is how 00019 came to
+    // be missing from this map while every Create-task click was broken and the body still said true.
+    audit_lockdown_00038: false,
   };
   try {
     const service = createServiceClient();
@@ -105,6 +178,12 @@ async function probe(): Promise<Body> {
       onboardingBehaviour,
       profilesLockdown,
       onboardingReadiness,
+      courtRules,
+      courtRulesBehaviour,
+      signupHardened,
+      documentsLockdown,
+      suppressions,
+      auditLockdown,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -121,6 +200,22 @@ async function probe(): Promise<Body> {
         // so nothing about the table's shape reveals whether the lockdown landed.
         service.rpc("profiles_update_locked_down"),
         service.rpc("onboarding_readiness_ok"),
+        // A COLUMN probe, not a table probe: `court_rules` has existed since 00002 (unused and empty), so
+        // its presence proves nothing — period_unit is a column only 00031 adds.
+        service.from("court_rules").select("period_unit", { head: true, count: "exact" }).limit(1),
+        service.rpc("court_rules_migrations_ok"),
+        // A TRIGGER-BODY probe. There is no column to select and no table to count: the fix is entirely
+        // inside handle_new_user(), and the vulnerable and hardened versions have identical outward shape.
+        service.rpc("signup_trigger_hardened"),
+        // A GRANT probe, like profiles_lockdown_00028 above and for the same reason: 00035's protection is a
+        // REVOKE, which changes nothing a head count can observe.
+        service.rpc("documents_storage_path_locked_down"),
+        // Two more behavioural probes, for the same reason as the two above: a REVOKE and a trigger body are
+        // both invisible to a table or column head-count. The suppressions TABLE is new, so a head count on
+        // it would return something — but it would return the same something for a table whose UPDATE grant
+        // was never revoked, whose guard trigger covers only one verb, and whose policy has no WITH CHECK.
+        service.rpc("court_rule_suppressions_ok"),
+        service.rpc("court_rules_audit_lockdown_ok"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -133,6 +228,18 @@ async function probe(): Promise<Body> {
     migrations.onboarding_behaviour_00025 = !onboardingBehaviour.error && onboardingBehaviour.data === true;
     migrations.profiles_lockdown_00028 = !profilesLockdown.error && profilesLockdown.data === true;
     migrations.onboarding_readiness_00029 = !onboardingReadiness.error && onboardingReadiness.data === true;
+    migrations.court_rules_00031 = !courtRules.error;
+    migrations.court_rules_behaviour_00031 = !courtRulesBehaviour.error && courtRulesBehaviour.data === true;
+    // Same shape as every other behavioural probe: an error (the function does not exist yet, so the
+    // migration has not been applied) and a non-true result (it exists but reports the protection is NOT in
+    // force) are both "not migrated". Neither is allowed to read as green.
+    migrations.signup_hardened_00034 = !signupHardened.error && signupHardened.data === true;
+    migrations.documents_lockdown_00035 = !documentsLockdown.error && documentsLockdown.data === true;
+    // Same shape again, and deliberately so: an error means the function is not there (the migration has not
+    // been applied at all), and a false result means it is there and reports the protection is NOT in force.
+    // Both are "not migrated", and neither is allowed to read as green. Today both of these are the former.
+    migrations.court_rule_suppressions_00037 = !suppressions.error && suppressions.data === true;
+    migrations.audit_lockdown_00038 = !auditLockdown.error && auditLockdown.data === true;
   } catch {
     checks.db = false;
   }

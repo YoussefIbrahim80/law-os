@@ -60,6 +60,12 @@ SELECT cron.schedule('prune-orphaned-email-tasks', '30 3 * * *',
 --    but the reopen-audits-on-every-view path makes it the highest-write-rate table, so give it a lever.
 SELECT cron.schedule('prune-ai-audit', '35 3 * * *', $$ SELECT public.prune_ai_audit('730 days'); $$);
 
+-- 8. Trim §3 court-rule calculation history (00031). Safe to schedule by DEFAULT, unlike the two retention
+--    jobs below: a row here is a rule title, an event date, a due date and a period — no correspondence, no
+--    document, and no Storage object, so nothing orphans and nothing privileged is destroyed.
+SELECT cron.schedule('prune-court-rule-calcs', '40 3 * * *',
+  $$ SELECT public.prune_court_rule_calcs('18 months'); $$);
+
 -- NOTE: §9 email retention (prune_old_email_extractions, 00020) is intentionally NOT scheduled — like §8
 -- contract retention, ai_email_extractions.raw_email is verbatim client/opposing-party correspondence, kept
 -- by default. §9 is PASTE-ONLY (no Storage objects), so unlike §8 it needs no Storage sweep first — enable it
