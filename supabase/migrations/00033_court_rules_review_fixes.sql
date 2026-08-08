@@ -11,11 +11,11 @@
 --      had no cap at all, while its two siblings had one each.
 --   D. `court_rules_tenant_jurisdiction_idx` indexes a predicate the feature never sends.
 --
--- It also takes SOLE OWNERSHIP of `court_rules_migrations_ok()`. That function was defined twice, in 00031
--- and again in 00032, with the same signature — so re-running 00031 (which the RUNBOOK calls safe) replaced
--- 00032's probe with the older body and blinded the check that would have caught the constraint 00031 was
--- simultaneously resurrecting. A probe belongs in exactly one file: the LAST one, which is the only file
--- that knows every object that ought to exist.
+-- It USED TO own `court_rules_migrations_ok()`, taking it from 00031 for the reason section E now records.
+-- The probe has since moved on again, to 00036, which must assert the provenance columns that migration adds.
+-- The principle is unchanged and is the point: a probe belongs in exactly one file, the LAST one, because
+-- that is the only file that knows every object which ought to exist by then. When a later migration has to
+-- strengthen it, the definition MOVES rather than being copied — see E.
 --
 -- And it takes sole ownership of TWO MORE objects that turned out to have the same problem, because B and D
 -- as first written only REPLACED what 00031 still created: `enforce_court_rule_calc_cap()` with its trigger,
@@ -174,80 +174,21 @@ CREATE INDEX IF NOT EXISTS court_rules_tenant_created_idx
 DROP INDEX IF EXISTS public.court_rules_tenant_jurisdiction_idx;
 
 -- ============================================================
--- E. The health probe — ONE definition, in the last file of the chain.
+-- E. The health probe used to live here. It now lives in 00036, and ONLY there.
 --
---    Asserts the objects of all three migrations. Both directions of every lockdown per 00025 G.3: a
---    too-narrow REVOKE is caught as well as a missing one, which is what makes A and B verifiable from
---    /api/health rather than from someone's memory of having run this.
+--    This block created `court_rules_migrations_ok()`. 00036 has to replace it — the probe must also assert
+--    the provenance columns that migration adds, or /api/health reports green on a database where they never
+--    landed. Two files creating one function is precisely the trap this chain has now hit five times: 00031
+--    and 00033 both owned the calc-cap function, 00031 and 00033 both owned an index, 00031 and 00034 and
+--    00002 all owned `handle_new_user()`. `CREATE OR REPLACE` means whoever runs LAST wins, so a re-run of an
+--    EARLIER file silently reinstalls an older body while every existence check stays true.
 --
---    And for B specifically it asserts a BODY, not an object. Every other line here can ask whether something
---    EXISTS, because every other object in this feature has only ever had one correct form. B's function has
---    had two — 00031's, which refused the insert, and this file's, which trims — and
---    `to_regprocedure('public.enforce_court_rule_calc_cap()') IS NOT NULL` is true of both. That was the
---    original line, and it meant a database on which the wrong body had been restored went on reporting
---    `court_rules_behaviour_00031: true` while every Calculate click failed. A probe that cannot tell the
---    regression from the fix is not a probe; green while broken is the outcome this section exists to end.
+--    So the definition moved forward rather than being duplicated. There is no compatibility loss: on a fresh
+--    database the probe simply does not exist until 00036 runs, and `/api/health` reports
+--    `court_rules_behaviour_00031: false` until then — which is the honest answer for a chain that is not
+--    fully applied. On a database already at 00033 the function is present and 00036 replaces it in place.
+--
+--    The rule this leaves behind, and it is the only one worth carrying forward: when a later migration must
+--    strengthen a function, MOVE it, do not copy it.
 -- ============================================================
-CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-BEGIN
-  RETURN
-     -- 00031 F: the firm-rule cap. 00031 G: the retention function.
-         to_regprocedure('public.enforce_court_rule_cap()') IS NOT NULL
-     AND to_regprocedure('public.prune_court_rule_calcs(interval)') IS NOT NULL
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rules_cap' AND NOT tgisinternal)
-     -- 00031 D: the duplicate guard on Add-to-Case.
-     AND EXISTS (SELECT 1 FROM pg_indexes
-                  WHERE schemaname = 'public' AND indexname = 'case_deadlines_source_unique')
-     -- 00031 B/C: the constraints that make a deadline reachable and a link safe.
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_deadlines_case_required')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_source_url_scheme')
-     AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_period_paired')
-     -- 00031 B.1: the rename happened (a database still on 00002 has period_days).
-     AND EXISTS (SELECT 1 FROM information_schema.columns
-                  WHERE table_schema = 'public' AND table_name = 'court_rules'
-                    AND column_name = 'period_unit')
-     -- 00032: identity is enforced on INSERT, and the CHECK that made a used rule undeletable is GONE.
-     AND to_regprocedure('public.court_rule_calc_identifies_rule()') IS NOT NULL
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_identify' AND NOT tgisinternal)
-     AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rule_calcs_rule_identified')
-     -- 00033 B: the history cap is the RING BUFFER, not 00031's rejecting body. Three properties, all
-     -- inside ONE EXISTS over pg_proc so the privilege test cannot be handed a function that is missing:
-     --   • SECURITY DEFINER — load-bearing, not cosmetic. A alone revoked DELETE on this table from
-     --     `authenticated`, so a trim running with the caller's rights is refused with 42501 on the very
-     --     insert it is meant to make room for. 00031's rejecting body never needed it and never had it,
-     --     which is what makes it the cleanest single signal that the wrong body is installed.
-     --   • the source contains the trim. A future body could be SECURITY DEFINER and still not trim.
-     --   • it is NOT executable by `authenticated`, asserted here rather than beside its two siblings
-     --     below because this is the one of the three that runs as the owner.
-     AND EXISTS (
-           SELECT 1
-             FROM pg_proc p
-             JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname  = 'enforce_court_rule_calc_cap'
-              AND p.pronargs = 0
-              AND p.prosecdef
-              AND p.prosrc LIKE '%DELETE FROM public.court_rule_calcs%'
-              AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')
-         )
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)
-     -- 00033 C: the third cap.
-     AND to_regprocedure('public.enforce_case_deadline_cap()') IS NOT NULL
-     AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'case_deadlines_cap' AND NOT tgisinternal)
-     -- 00033 D: the index the read actually uses.
-     AND EXISTS (SELECT 1 FROM pg_indexes
-                  WHERE schemaname = 'public' AND indexname = 'court_rules_tenant_created_idx')
-     -- 00033 A: history is append-only for a user session. Asserted as the ABSENCE of a privilege, which is
-     -- the only way a revoke that silently failed to apply is distinguishable from one that worked.
-     AND has_table_privilege('authenticated', 'public.court_rule_calcs', 'UPDATE') = FALSE
-     AND has_table_privilege('authenticated', 'public.court_rule_calcs', 'DELETE') = FALSE
-     AND has_table_privilege('authenticated', 'public.court_rule_calcs', 'INSERT') = TRUE
-     -- The internal trigger functions must NOT be reachable from a user session.
-     AND has_function_privilege('authenticated', 'public.enforce_court_rule_cap()', 'EXECUTE') = FALSE
-     AND has_function_privilege('authenticated', 'public.enforce_case_deadline_cap()', 'EXECUTE') = FALSE
-     AND has_function_privilege('authenticated', 'public.prune_court_rule_calcs(interval)', 'EXECUTE') = FALSE;
-END;
-$$;
-REVOKE ALL ON FUNCTION public.court_rules_migrations_ok() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.court_rules_migrations_ok() TO service_role;
+
