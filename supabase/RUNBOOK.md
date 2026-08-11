@@ -80,6 +80,8 @@ That is not the same claim as "re-applying is safe", and the difference has bitt
 29. `migrations/00036_case_deadline_provenance.sql`              (§3 readiness: deadline provenance + probe)
 30. `migrations/00037_court_rule_suppressions.sql`               (§3 readiness: suppress a wrong built-in)
 31. `migrations/00038_audit_lockdown_and_deadline_actor.sql`     (SECURITY + §3: audit_log lockdown, actor)
+32. `migrations/00039_court_rules_rak_jurisdiction.sql`           (§3.1 coverage: a SEVENTH court system)
+33. `migrations/00040_court_rules_subject.sql`                    (§3.1 coverage: what kind of matter)
 
 > **Note on `00004`:** the older signup-hardening migration lives on the `feat/mohammed/harden-signup`
 > branch, not in this branch's `migrations/` folder. **`00034` on this branch does the same job** and is the
@@ -102,7 +104,27 @@ these files, in numeric order:
 00036_case_deadline_provenance.sql               ← §3 product readiness
 00037_court_rule_suppressions.sql                ← §3 product readiness
 00038_audit_lockdown_and_deadline_actor.sql      ← SECURITY + §3 product readiness
+00039_court_rules_rak_jurisdiction.sql            ← §3.1 coverage — APPLY WITH 00040
+00040_court_rules_subject.sql                    ← §3.1 coverage — APPLY WITH 00039
 ```
+
+> 🔴 **`00039` AND `00040` ARE A PAIR. Apply both or neither.**
+>
+> Between them the product is in a state neither file is responsible for. `00039` alone widens the
+> jurisdiction CHECK, so the UI offers a Ras Al Khaimah tab and the database accepts rules filed under it —
+> but `COURT_RULE_COLS` selects `subject`, which `00040` adds, so every firm-rules read takes its 42703
+> fallback and loses `jurisdiction`, the column the page GROUPS BY. `00040` alone adds a filter for a court
+> system that cannot be saved. Neither failure is loud.
+>
+> ⚠️ **`00039` MOVES AN OBJECT OUT OF `00031`.** `court_rules_jurisdiction_check` used to be created inside
+> `00031`'s DO-loop and its row there is now a comment. That is deliberate — one object, one owner, the
+> defect this chain hit five times — but it has a consequence for anyone re-running files: **re-running
+> `00031` on a database at `00039` no longer restores the jurisdiction CHECK at all.** It is dropped and
+> recreated only by `00039`. If you re-run `00031`, re-run `00039` after it.
+>
+> Health probes: `court_rules_coverage_00039` and `court_rules_subject_00040`, reported separately because
+> they fail for different reasons and need different fixes. Both assert the CHECK's *definition text* rather
+> than its existence — the six-value constraint `00039` replaces satisfies every existence test there is.
 
 **All of them, in order.** `00031` alone leaves a defect `00032` fixes, and leaves
 `court_rules_migrations_ok()` undefined — `00036` owns it, as the last file that has to change it — so
@@ -117,6 +139,13 @@ bootstrap `GRANT ALL` on `documents` and replaces `00014`'s prefix CHECK, which 
 straight through into another tenant's Storage prefix. Apply them promptly and out of order with the §3 work
 if that is what gets them applied sooner — neither touches a §3 object.
 
+> ⚠️ **STATUS OF `00036`–`00038` IS DISPUTED — CHECK BEFORE TRUSTING EITHER CLAIM.** This warning says they
+> are unapplied. The session notes for 8 Aug 2026 say the opposite: `00031`–`00038` all applied and verified
+> live, with `/api/health` reporting `migrationsComplete: true` and 16/16 probes green. One of the two is
+> stale and this file cannot tell which. Resolve it by calling `/api/health` with the secret header and
+> reading the `migrations` map, which is the only source here that observes the database rather than
+> remembering it. The original warning follows, unedited:
+>
 > ⚠️ **`00036`, `00037` and `00038` are NOT yet applied to the live database.** The application code degrades
 > rather than breaks without them (see below), and `/api/health` reports `migrationsComplete: false` with
 > `court_rules_behaviour_00031`, `court_rule_suppressions_00037` and `audit_lockdown_00038` all reading

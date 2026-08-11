@@ -184,6 +184,8 @@ async function probe(): Promise<Body> {
       documentsLockdown,
       suppressions,
       auditLockdown,
+      coverage,
+      subject,
     ] = await Promise.all([
         service.from("tenants").select("id", { head: true, count: "exact" }).limit(1),
         head("contract_review_chunks"),
@@ -216,6 +218,14 @@ async function probe(): Promise<Body> {
         // was never revoked, whose guard trigger covers only one verb, and whose policy has no WITH CHECK.
         service.rpc("court_rule_suppressions_ok"),
         service.rpc("court_rules_audit_lockdown_ok"),
+        // 00039/00040 — the coverage pass. Both are CONSTRAINT-CONTENT probes rather than existence ones,
+        // and the distinction is the entire reason they can fail usefully: `court_rules_jurisdiction_check`
+        // and `court_rules_subject_check` both EXIST on a database that has not been migrated, they just
+        // list the wrong values. A head count, a column probe and `EXISTS (... WHERE conname = ...)` are all
+        // true of exactly the broken state these guard against, which is the 00033 lesson — a probe must
+        // assert BEHAVIOUR, and for a CHECK the behaviour is its definition text.
+        service.rpc("court_rules_coverage_ok"),
+        service.rpc("court_rules_subject_ok"),
       ]);
     checks.db = !db.error;
     migrations.chunks_00015 = !chunks.error;
@@ -240,6 +250,12 @@ async function probe(): Promise<Body> {
     // Both are "not migrated", and neither is allowed to read as green. Today both of these are the former.
     migrations.court_rule_suppressions_00037 = !suppressions.error && suppressions.data === true;
     migrations.audit_lockdown_00038 = !auditLockdown.error && auditLockdown.data === true;
+    // The pair is reported SEPARATELY rather than ANDed into one flag, because they fail for different
+    // reasons and the fix differs: 00039 missing means the UI offers a Ras Al Khaimah tab the database will
+    // refuse, and 00040 missing means the subject column is absent and COURT_RULE_COLS degrades the whole
+    // firm-rules read. An operator seeing one combined red would have to go and find out which.
+    migrations.court_rules_coverage_00039 = !coverage.error && coverage.data === true;
+    migrations.court_rules_subject_00040 = !subject.error && subject.data === true;
   } catch {
     checks.db = false;
   }

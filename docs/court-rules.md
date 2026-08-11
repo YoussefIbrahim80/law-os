@@ -3,13 +3,142 @@
 ## What
 
 `/court-rules` is the firm's UAE procedural reference and its deadline calculator. It ships a verified
-corpus of 46 rules across six court systems (Dubai onshore, Abu Dhabi, DIFC, ADGM, Sharjah, Federal),
-searchable in English and Arabic, each with its citation and — where one could be verified — a link to the
-official source. Selecting a rule with a time limit and entering the triggering event date computes the
+corpus of 150 rules across **seven** court systems (Dubai onshore, Abu Dhabi, DIFC, ADGM, Sharjah, Ras Al
+Khaimah, Federal), searchable in English and Arabic, each with its citation and — where one could be
+verified — a link to the official source. Selecting a rule with a time limit and entering the triggering event date computes the
 deadline, records it in the firm's history, and can attach it to a real case as a `case_deadlines` row that
 appears on a new **Deadlines** tab on `/cases/[id]`.
 
 A firm can also add, edit and delete its own rules alongside the built-in corpus.
+
+## Coverage — the ninth readiness dimension
+
+> This section is the record of a pass run on 11 August 2026, **after** §3 had already shipped and passed
+> everything else. It is the reason the corpus is 150 rules and not 46.
+
+Every other review this feature had asks whether what was built is RIGHT. None of them asks whether it is
+ALL OF IT. §3 shipped six `jurisdiction` values and cleared two code reviews, a whole-branch security
+review, an eight-dimension readiness pass, a ten-agent audit of all 46 rules against primary sources, 79
+engine assertions and a 24/24 bilingual click-through.
+
+**Not one of those gates could have gone red**, because every one is written *against* the set: the check
+script iterates `JURISDICTIONS`, the parity gate confirms both locales carry a label for each member,
+`Record<Jurisdiction, CourtCalendar>` refuses to compile only for a value someone has already added, and the
+`00031` CHECK enforced exactly the six it was given. **An audit that walks the list cannot find what is not
+on the list.** Verify the members; then, separately, challenge the membership. Budget them as two jobs.
+
+### What the pass found
+
+| | Was | Is |
+|---|---|---|
+| Court systems | 6 | 7 — Ras Al Khaimah has run its own courts since 1971 and its own Court of Tamyeez since 2006 |
+| ADGM response periods | 1 (28 days) | 6 — `r. 44(1)` disapplies rule 44 to three Divisions and `44(2)` excludes the Fast Track |
+| DIFC acknowledgment periods | 1 (14 days) | 4 — probate is 28 (`RDC 55.4(2)`), and `55.4(3)` carries that to the defence |
+| DIFC appeal deadline | none at all | 21 days (`RDC 44.10`), plus the SCT's 14 (`RDC 53.107`) |
+| Abu Dhabi / Sharjah cassation | fell through to the Federal Supreme Court | their own Courts of Cassation |
+| Dubai rental appeal | 30 days (the general CPL rule) | 15 days (`Decree 26/2013 Art. 18(a)`) |
+| Subject matter | no axis at all | `civil_commercial` / `personal_status` / `rental` / `other` |
+
+The four in the middle were **wrong answers being given confidently today**, and every one erred in the same
+direction — overstating the time available, which is the direction that loses a client's right.
+
+### The membership rule is external, and citable
+
+The set is not a product decision. Article Two(2) of the decree issuing Federal Decree-Law No. 42 of 2022
+turns on whether an emirate "has not transferred its local judiciary to the federal judiciary", and Article
+Four addresses "the heads of the local judicial authorities". Abu Dhabi, Dubai and Ras Al Khaimah have local
+judiciaries; Sharjah acquired one on 1 June 2025. **Ajman, Umm Al Quwain and Fujairah have none — the
+federal courts ARE their courts**, which is why they need a label rather than a bucket, and why the
+`federal` tab now names all three.
+
+### Two axes below the forum
+
+`Jurisdiction` answers *which court*. Nothing answered *which division of it* or *what kind of matter*, and
+a single-axis model of a multi-axis domain does not fail loudly — it pins every other axis to one implicit
+value. `RuleCategory` (`filing | procedural | service`) even reads like a subject tag while actually being a
+lifecycle tag, so "this corpus is civil-only" was true, unstatable and untestable at once.
+
+- **`track`** — the division. Also written into `titleEn`/`titleAr`, which is not redundant: a badge lives on
+  a screen, and `case_deadlines.title` outlives every screen that made it.
+- **`subject`** — the matter type. Ships **before** the rows that need it, per the canon; adding
+  personal-status rules to a corpus with no subject field puts a custody deadline and a commercial one in
+  one undifferentiated list.
+
+### The cross-feature contradiction
+
+§7 classifies a case into the seeded `case_type` codes, two of which are **`criminal` and `family`**. §3's
+original corpus had zero rules for either and said nothing about it — so the product could confidently tell
+a lawyer "this is a family matter" and then hand them a deadline calculator with nothing for family matters.
+Neither feature is wrong alone, and no per-feature review of either could have surfaced it. **Diff every
+enum against every other enum describing the same domain.** The mapping between the two is written into the
+`Subject` type so the remaining gaps stay legible.
+
+### Half of "personal status" is not a deadline
+
+Arts. 72, 76(1), 77, 79(1), 151(2), 187(2) and 69(3) of FDL 41/2024 read *"لا تزيد على"* — **not exceeding**.
+They cap a period the **court** sets; they do not start one. There is no triggering event to count from, so
+"30 days from X" is not a shorter way of saying it, it is a different and false claim — and it would render
+with a countdown badge and an Add-to-case button. A numbers-only build ships every one of these wrong.
+
+Hence `notComputable`, a field rather than a note, because a field is something the next person adding a
+rule has to answer. Seven provisions ship computable; the ceilings, the lunar composite (Art. 86(1), *four
+months and ten days in lunar months*), the annual quota (Art. 116) and the backward-counting look-backs ship
+as cited, searchable cards that say why they are not computed.
+
+### The defect was silence, not narrowness
+
+Covering civil procedure only is a legitimate scope. Covering it without saying so is a trap, because a
+closed picker makes *"we don't cover this"* indistinguishable from *"this doesn't apply to you"*. The scope
+line renders under the tab strip — against the control that asks the question, not beside the provenance
+note in the header, which is about where the *words* came from rather than which *questions* have answers.
+
+### What is still not covered, and why
+
+- **Criminal, military, State Security, juvenile** — instrument numbers circulate in search results; not one
+  was fetchable from an official source. Writing them down is precisely what produced the mock's five
+  fictitious ADJD instruments.
+- **Family guidance / mandatory pre-litigation clock** — no duration exists anywhere in FDL 41/2024's 95
+  pages. `u.ae` calls the stage mandatory while Art. 8 reads discretionary. Highest fabrication risk on the
+  axis; ship no number.
+- **Tax (FTA → TDRC → court)** — a whole statute counted in *business days*, a unit no federal rule here
+  uses, plus two jurisdictional preconditions a numbers-only build would state backwards.
+- **Non-Muslim civil personal status (FDL 41/2022)** — Article Four of 41/2024 expressly replaces **only**
+  Federal Law 28/2005, and 41/2022 was still listed Active in a February 2026 capture, so they appear to
+  coexist. Its status *today* is unconfirmed.
+- **An RDSC reconsideration deadline** — the decree creates none (zero hits for النقض, التماس, إعادة النظر in
+  the full Arabic text), but the Centre's own live FAQ advertises a 30-day route. FAQ-sourced, so it awaits
+  its own pass. *Deleting a real deadline because a decree is silent is the same class of error as inventing
+  one.*
+
+### Sourcing discipline, and three official sources that failed it
+
+A claim without a fetchable official source does not ship. **Official domain is necessary, not sufficient** —
+proven three times in this pass:
+
+- **`u.ae`**, an official federal portal last updated 30 December 2024 and the `sourceUrl` of five entries in
+  this corpus, still publishes the **repealed 60-day** cassation period. Art. 178 halved it to 30 in 2023.
+- **`courts.rak.ae`** serves a PDF of the *repealed* Federal Law 11/1992, showing sixty days at Art. 176.
+- **ADJD's own English PDF** header reads "Amended by Law No. 15 of **2012**" where its body says 2021.
+
+FDL 41/2024 is marked `secondary` throughout, and not because the reading is shaky: `uaelegislation.gov.ae`
+returns 403 domain-wide, so it was read through `web.archive.org` captures **of the official URLs**. The
+words are the instrument's own; the chain of custody is not.
+
+### Where the follow-up brief was itself wrong
+
+The brief that commissioned this work was confident and wrong in five places, each caught only because it
+flagged the item as single-source and demanded a re-read:
+
+1. **`r. 35(3)` was correct all along.** Rule 35 is headed "Answering a claim", the 28-day text sits at
+   paragraph (3), and limb (c) names the defence. `r. 37(2)` was the wrong cite — but as a *category error*
+   (it is the acknowledgment-of-service period), not a numbering slip.
+2. **`r. 205(6)`'s 14 days goes to the Commercial and Civil Division**, not the Court of Appeal, and
+   `r. 205(3)` bars any onward appeal. Right number, wrong forum.
+3. **Sharjah's decree numbers exist** — Emiri Decrees 70, 71 and 72 of 2024, dated **23** October, not 31.
+4. **RAK's premise** — courts founded 1971 and Cassation 2006, not "independent since 2002"; and the
+   instrument numbers *are* on an official page.
+5. **The Abu Dhabi family rule is not in Law 14/2021**, which contains no litigation deadline at all. It is
+   in Chairman's Decision 8/2022, Art. 14(4).
 
 ## Why
 
