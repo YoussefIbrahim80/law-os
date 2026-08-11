@@ -135,6 +135,60 @@ export type Jurisdiction =
   | "rak"
   | "federal";
 export type RuleCategory = "filing" | "procedural" | "service";
+
+/**
+ * What KIND OF MATTER a rule governs.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * THE AXIS THAT DID NOT EXIST, AND WHY ITS ABSENCE WAS INVISIBLE
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * `Jurisdiction` answers WHICH FORUM and `RuleTrack` answers WHICH DIVISION OF IT. Nothing answered WHAT
+ * KIND OF MATTER, and all 46 original rules were civil or commercial — zero on personal status, zero on
+ * criminal — in a product whose users practise both.
+ *
+ * A single-axis model of a multi-axis domain does not fail loudly. It silently pins every other axis to one
+ * implicit value. `RuleCategory` even reads as though it might be this axis — `filing | procedural |
+ * service` looks like a subject tag — while actually being a LIFECYCLE tag, so "civil only" was true,
+ * unstatable, and untestable all at once. Ask of any taxonomy: what OTHER question would a user reasonably
+ * assume this answers?
+ *
+ * 🔴 THE CONTRADICTION THAT ONLY SHOWS UP ACROSS FEATURES. §7 classifies a case into `CASE_TYPE_CODES` —
+ * the seeded `case_type` lookup codes — and two of the eight are `criminal` and `family`. So the product
+ * could confidently tell a lawyer "this is a family matter" and then hand them a deadline calculator with
+ * nothing whatever for family matters, and say nothing about it. Neither feature is wrong alone; the
+ * contradiction is visible only across them, and no per-feature review of either could have surfaced it.
+ * Diff every enum against every other enum describing the same domain.
+ *
+ * THE MAPPING TO §7's CODES, stated so the two can be joined later and so the gap stays legible:
+ *
+ *     §3 subject          §7 CASE_TYPE_CODES        covered?
+ *     civil_commercial    civil, commercial         yes
+ *     personal_status     family                    yes, federal statute only
+ *     rental              real_estate (in part)     Dubai only
+ *     —                   criminal                  NO
+ *     —                   labor                     NO
+ *     —                   administrative            NO
+ *     —                   execution                 folded into civil_commercial: the execution
+ *                                                   periods here are CPL articles, not a separate code
+ *
+ * ⚠️ `civil_commercial` IS ONE VALUE ON PURPOSE AND MUST NOT BE SPLIT. The onshore Civil Procedure Law
+ * governs civil and commercial procedure with one set of periods and does not distinguish them, so
+ * splitting would mean re-deciding all 46 existing entries on a distinction the instrument does not draw —
+ * false precision bought with a re-verification pass. §7 splits them because a CASE has a practice area;
+ * a PROCEDURAL RULE mostly does not.
+ */
+export type Subject =
+  /** Onshore civil and commercial procedure, and the free-zone equivalents. The default. */
+  | "civil_commercial"
+  /** Personal status — governed by its own federal statute, which displaces the CPL where it speaks. */
+  | "personal_status"
+  /** Landlord and tenant, which in Dubai has its own decree, its own centre and its own appeal period. */
+  | "rental"
+  /**
+   * A firm's own rule about something this corpus does not cover. Never used by a built-in — a built-in
+   * with no better home than "other" is a rule that has not been thought about yet.
+   */
+  | "other";
 export type PeriodUnit = "calendar_days" | "working_days" | "hours" | "months" | "years";
 
 /**
@@ -226,6 +280,31 @@ export const RULE_CATEGORIES: readonly RuleCategory[] = ["filing", "procedural",
  * ⚠️ It is NOT a claim that these are all the tracks each court has — only that these are the ones the
  * corpus states a rule for. That distinction is what the scope line beside the picker exists to carry.
  */
+/** Filter order for the subject control. `other` is last because no built-in ever carries it. */
+export const SUBJECTS: readonly Subject[] = [
+  "civil_commercial",
+  "personal_status",
+  "rental",
+  "other",
+] as const;
+
+/**
+ * A rule's subject, with the default applied.
+ *
+ * ONE RULE, ONE ENFORCEMENT POINT — the §5 canon, applied to a default rather than to a constraint. The
+ * absent-means-civil_commercial convention has to hold identically for a built-in (where `subject` is an
+ * optional TypeScript field) and for a firm row (where it is a nullable column that existing rows carry as
+ * NULL, because nobody ever asked those firms what their rules were about). Two places deciding what an
+ * absent value means is two places that can disagree, and the disagreement would show as a rule appearing
+ * under one filter on the rules page and a different one in the case Deadlines tab.
+ *
+ * Takes a structural type rather than `BuiltInRule` so the projection layer can hand it a `court_rules` row
+ * without the two shapes having to converge first.
+ */
+export function subjectOf(rule: { subject?: Subject | null }): Subject {
+  return rule.subject ?? "civil_commercial";
+}
+
 export const RULE_TRACKS: readonly RuleTrack[] = [
   "adgm_commercial_civil",
   "adgm_fast_track",
@@ -252,6 +331,14 @@ export interface BuiltInRule {
    * See `RuleTrack` for why an absent value here is a fact and not a gap.
    */
   track?: RuleTrack;
+  /**
+   * What kind of matter this rule governs. ABSENT MEANS `civil_commercial` — see `subjectOf` below.
+   *
+   * Optional rather than required so that adding this axis left all 46 pre-existing entries untouched and
+   * needing no re-verification: every one of them is civil or commercial procedure, which was true before
+   * the field existed and is what the default records.
+   */
+  subject?: Subject;
   titleEn: string;
   titleAr: string;
   /** The citation as it should be shipped, in full. */
@@ -581,6 +668,7 @@ const DUBAI: readonly BuiltInRule[] = [
     jurisdiction: "dubai",
     category: "filing",
     track: "dubai_rdsc",
+    subject: "rental",
     // The half-deposit is in the title rather than the citation because it is not a formality: an appeal
     // filed inside the fifteen days is still inadmissible without it, so a lawyer who knows only the period
     // knows only half the requirement — and the half they are missing needs the client's money.
@@ -599,6 +687,7 @@ const DUBAI: readonly BuiltInRule[] = [
     jurisdiction: "dubai",
     category: "filing",
     track: "dubai_rdsc",
+    subject: "rental",
     // Ships BESIDE d19 rather than inside it, because it answers a question that comes first: whether there
     // is an appeal to be filed at all. A calculator that returns a confident date for a judgment that is
     // final by law is worse than one that returns nothing.
@@ -617,6 +706,7 @@ const DUBAI: readonly BuiltInRule[] = [
     jurisdiction: "dubai",
     category: "procedural",
     track: "dubai_rdsc",
+    subject: "rental",
     titleEn:
       "Before a rental claim proceeds, the Centre's conciliation stage runs for 15 days from the parties' appearance — the supervising judge may extend it, and more than once",
     titleAr:
