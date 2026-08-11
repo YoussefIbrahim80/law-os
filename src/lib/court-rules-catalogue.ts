@@ -1878,10 +1878,19 @@ const SHARJAH: readonly BuiltInRule[] = [
 // first half is right: CPL Article One applies it "before the courts in the State" and Article Four tasks
 // the heads of the local judicial authorities with implementing it. But Article Two(2) expressly preserves
 // each such emirate's power to constitute "special courts or judicial committees" deciding specified
-// claims ACCORDING TO ITS OWN LAW, and RAK has used it twice — the Commercial Court (Law No. 1 of 2019,
-// with its own tamyeez circuits) and the Financial Court (Law No. 8 of 2018). So "RAK = Dubai numbers" is
-// true of the ordinary civil courts and false of those, and shipping it unqualified would put a confident
-// federal deadline on a matter governed by an emirate statute.
+// claims ACCORDING TO ITS OWN LAW, and RAK has used it: the Commercial Court, established by RAK Law No. 1
+// of 2019 with its own tamyeez circuits, read from the emirate's own law library. So "RAK = Dubai numbers"
+// is true of the ordinary civil courts and false of that one, and shipping it unqualified would put a
+// confident federal deadline on a matter governed by an emirate statute.
+//
+// ⚠️ A SECOND SPECIALISED COURT — a "Financial Court" under a RAK Law No. 8 of 2018 — WAS ASSERTED BY THE
+// RESEARCH AND IS NOT CITED ANYWHERE IN THIS FILE, because that number never survived verification. Of
+// RAK's law library only two instruments were actually read, and both had to be rendered to images because
+// the PDFs carry no text layer: Law No. 1 of 2019 and Emiri Decree No. 18 of 2019 (mediation and amicable
+// settlement). The number is recorded HERE, once, as something to check — not repeated in a citation, where
+// it would read as verified. That distinction is the whole discipline: the mock's five fictitious ADJD
+// instruments were all numbers of exactly this shape, carried forward by people who assumed an earlier
+// reader had checked.
 //
 // ⚠️ NOT SHIPPED, DELIBERATELY: the instrument establishing the Court of Tamyeez. RAK Law No. 4 of 2006 is
 // almost certainly it — an official RAK government domain indexes a gazette page for "Law No. 3 of 2016
@@ -1988,12 +1997,23 @@ const RAK: readonly BuiltInRule[] = [
     // federal period, and a lawyer who reads four of them will reasonably conclude the fifth applies too.
     // `period: null` is exactly right here — this is a requirement to go and read a different statute, not
     // a date anything can compute, and inventing one would be worse than the silence it replaces.
+    // ⚠️ THIS ENTRY BRIEFLY CITED "the Financial Court (RAK Law No. 8 of 2018)" AND THAT NUMBER WAS NEVER
+    // SOURCED. It came from a research summary and did not survive verification: of RAK's own law library
+    // only two instruments were actually read, and both had to be rendered to images because the PDFs carry
+    // no text layer — Law No. 1 of 2019 (Commercial Court) and Emiri Decree No. 18 of 2019 (mediation and
+    // amicable settlement section). Nothing anywhere confirmed an 8/2018.
+    //
+    // Removed rather than softened, because a plausible instrument number in a citation is not a smaller
+    // version of a correct one — it is the exact defect this corpus was rebuilt to remove, and the mock's
+    // five fictitious ADJD instruments all looked like this. The POINT of the entry survives intact without
+    // it: one sourced specialised court is enough to establish that not every RAK claim runs on the federal
+    // periods, which is the whole warning.
     titleEn:
-      "Not every Ras Al Khaimah claim runs on the federal Civil Procedure Law: the emirate has constituted specialised courts under its own legislation — the Commercial Court (RAK Law No. 1 of 2019) and the Financial Court (RAK Law No. 8 of 2018) — whose procedure and time limits come from those statutes, so confirm which court has the claim before relying on a federal period",
+      "Not every Ras Al Khaimah claim runs on the federal Civil Procedure Law: the emirate has constituted specialised courts under its own legislation — including the Commercial Court (RAK Law No. 1 of 2019), which has its own tamyeez circuits — whose procedure and time limits come from those statutes, so confirm which court has the claim before relying on a federal period",
     titleAr:
-      "لا تخضع كل دعوى في رأس الخيمة لقانون الإجراءات المدنية الاتحادي، فقد أنشأت الإمارة محاكم متخصصة بتشريعاتها الخاصة، ومنها المحكمة التجارية (قانون رأس الخيمة رقم 1 لسنة 2019) والمحكمة المالية (قانون رأس الخيمة رقم 8 لسنة 2018)، وتخضع إجراءاتها ومواعيدها لتلك القوانين، فتحقّق من المحكمة المختصة قبل الاعتماد على ميعاد اتحادي",
+      "لا تخضع كل دعوى في رأس الخيمة لقانون الإجراءات المدنية الاتحادي، فقد أنشأت الإمارة محاكم متخصصة بتشريعاتها الخاصة، ومنها المحكمة التجارية (قانون رأس الخيمة رقم 1 لسنة 2019) ولها دوائر تمييز خاصة بها، وتخضع إجراءاتها ومواعيدها لتلك القوانين، فتحقّق من المحكمة المختصة قبل الاعتماد على ميعاد اتحادي",
     citation:
-      "Federal Decree-Law No. 42 of 2022, issuing decree Art. Two(2) (an emirate that has not transferred its local judiciary may constitute special courts or judicial committees deciding specified claims under its own law); RAK Law No. 1 of 2019 (Commercial Court)",
+      "Federal Decree-Law No. 42 of 2022, issuing decree Art. Two(2) (an emirate that has not transferred its local judiciary may constitute special courts or judicial committees deciding specified claims under its own law); RAK Law No. 1 of 2019 (Commercial Court); see also RAK Emiri Decree No. 18 of 2019 (mediation and amicable settlement section)",
     sourceUrl: "https://courts.rak.ae/wp-content/uploads/2024/08/Law_No_1_of_2019_.pdf",
     extraSources: [
       { url: RAK_COURTS_ORG, label: "Ras Al Khaimah Courts Department — organizational structure" },
