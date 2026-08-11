@@ -58,6 +58,49 @@
  *    court-rules/page.tsx for where it is read. If either grep comes back empty then the disclosure does not
  *    exist, whatever this comment says, and you are back to the state described above.
  *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * TEXT VINTAGE — THE COVERAGE PASS, 11 Aug 2026. Read this first; the 6 Aug entry below is still true of
+ * the rules it covered and is kept because it records what was checked against what.
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * The 6 Aug pass verified every rule in the corpus and closed clean at 35 primary / 11 secondary / 0
+ * unverified. It asked of each entry: is this instrument still in force, and does it say what we claim?
+ * It never asked WHAT SHOULD BE HERE AND IS NOT — a question no per-entry audit can reach, however
+ * thorough, because it walks the list it is given. That question was asked on 11 Aug and the answer was
+ * three separate omissions, four confidently wrong answers, and a whole missing court system.
+ *
+ * WHAT WAS FETCHED AND READ ON 11 AUG, so a later reader knows the depth rather than taking "checked" on
+ * trust:
+ *   · ADGM Court Procedure Rules 2016, 17 October 2025 re-issue — downloaded (841,413 bytes, 125 pages,
+ *     text layer intact) and read rule by rule for rr. 3, 6, 35, 37, 44, 205, 206, 311, 317, 328, 338. The
+ *     live ADGM legislation page was checked for a later amendment: the list tops out at Amendment No. 1 of
+ *     2025.
+ *   · Rules of the DIFC Courts — Parts 8, 11, 16, 44 (BOTH the amended and former appeals parts), 53 and
+ *     55, fetched from difccourts.ae.
+ *   · Dubai Decree No. 26 of 2013, from the Dubai Legislation portal in English and Arabic.
+ *   · Sharjah Official Gazette — Emiri Decrees 70, 71 and 72 of 2024 and Law No. 7 of 2025 (all 89
+ *     articles), each fetched individually from og.shj.ae.
+ *   · Ras Al Khaimah — rak.ae and courts.rak.ae for the forum facts and the instrument numbers.
+ *   · Federal Decree-Law No. 41 of 2024 — via web.archive.org captures of the official uaelegislation.gov.ae
+ *     URLs, which 403 domain-wide. Hence `secondary` on every personal-status entry.
+ *
+ * ⚠️ AND THREE OFFICIAL SOURCES PROVEN STALE OR WRONG IN THE PROCESS, which is the argument for reading
+ * instruments rather than the portals describing them:
+ *   · u.ae — an official federal portal, last updated 30 December 2024, and the `sourceUrl` of five entries
+ *     in this file — still publishes the REPEALED 60-day cassation period. Art. 178 halved it to 30 with
+ *     effect from 2 January 2023.
+ *   · courts.rak.ae serves a PDF of "قانون الإجراءات المدنية" that is the repealed Federal Law No. 11 of
+ *     1992, showing sixty days at Art. 176.
+ *   · ADJD's own English PDF header reads "Amended by Law No. 15 of 2012" where its body says 2021.
+ *
+ * ⚠️ CORRECTION TO THE 6 AUG ENTRY BELOW, made here rather than by editing it, because the entry is a dated
+ * record of what was believed then. It states that Federal Decree-Law No. 22 of 2025 "replaces the texts of
+ * Arts. 32, 164, 175 and 176". That list came from a commercial database and an official announcement, and
+ * a targeted re-check on 11 Aug could not stand it up: two of the four specifics were contradicted and two
+ * could not be confirmed from any fetchable source. The CONCLUSION it supports — that none of the fifteen
+ * articles this corpus relies on was touched — still holds, and Art. 12 in particular was separately
+ * confirmed intact. But the paragraph asserts more precision than is sourced, and precision nobody can check
+ * is exactly the kind of claim this corpus exists to keep out. Treat the article list as unverified.
+ *
  * TEXT VINTAGE — checked 6 Aug 2026, and CLEAR, with one residual noted.
  *    Most onshore entries cite Federal Decree-Law No. 42 of 2022, which has been amended by Federal
  *    Decree-Law No. 22 of 2025 (in force 1 January 2026). That amendment replaces the texts of
@@ -102,7 +145,7 @@
  * current on a day when the entry they are looking at did not yet exist, and it does so in the confident
  * register of a verified fact.
  */
-export const CORPUS_VERIFIED_AS_OF = "2026-08-06";
+export const CORPUS_VERIFIED_AS_OF = "2026-08-11";
 
 /**
  * The court systems the corpus covers.

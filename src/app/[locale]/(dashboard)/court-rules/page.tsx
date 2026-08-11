@@ -52,6 +52,7 @@ import {
   JURISDICTIONS,
   MAX_FIRM_RULES,
   RULE_CATEGORIES,
+  SUBJECTS,
   caveatsForStoredCalc,
   computeDeadline,
   corpusIsStale,
@@ -61,6 +62,7 @@ import {
   isSafeSourceUrl,
   localizedRuleTitle,
   normalizeSourceUrl,
+  subjectOf,
   urgencyClasses,
   urgencyOf,
   type DeadlineResult,
@@ -69,6 +71,7 @@ import {
   type Jurisdiction,
   type PeriodUnit,
   type RuleCategory,
+  type Subject,
 } from "@/lib/court-rules";
 import { formatIsoDay, formatTimestamp, todayIsoDay } from "@/lib/format-date";
 import { useAnnouncer } from "@/lib/ui/announcer";
@@ -187,6 +190,15 @@ function projectFirmRule(row: CourtRuleListRow): PageRule {
     rowId: row.id,
     jurisdiction: row.jurisdiction as Jurisdiction,
     category: row.category as RuleCategory,
+    // A firm's own rule has no track. `RuleTrack` names divisions of the two free-zone courts and the Dubai
+    // rental centre — a closed set of OFFICIAL divisions — so there is nothing here for a firm to pick, and
+    // no column for it. Same reasoning as `extraSources` below: real cost, nobody has asked.
+    track: null,
+    // ⚠️ `subjectOf` is what makes a NULL column and an absent field mean the same thing. Every row written
+    // before 00040 carries NULL, deliberately un-backfilled, so this is the common case rather than an edge
+    // one — and reading it as "civil_commercial" HERE while the built-in path read it somewhere else is how
+    // the same rule would land under two different filters on two different screens.
+    subject: subjectOf({ subject: row.subject as Subject | null }),
     titleEn: row.title,
     titleAr: row.title_ar ?? "",
     citation: row.citation ?? "",
@@ -195,6 +207,9 @@ function projectFirmRule(row: CourtRuleListRow): PageRule {
       row.period_value != null && row.period_unit
         ? { value: row.period_value, unit: row.period_unit as PeriodUnit }
         : null,
+    // A firm rule states a period or it does not; there is no column in which a firm could explain that its
+    // rule states an uncountable one, and inventing a reason on their behalf would be worse than silence.
+    notComputable: null,
     isOfficial: false,
     verification: "firm" as const,
     updatedAt: row.updated_at ?? null,
@@ -356,6 +371,19 @@ export default function CourtRulesPage() {
 
   // ---- view state ---------------------------------------------------------------------------
   const [jurisdiction, setJurisdiction] = useState<Jurisdiction>("dubai");
+  /**
+   * The subject filter, and it is a FILTER rather than a second row of tabs on purpose.
+   *
+   * Tabs are spent on the court system, which is the first question a lawyer answers and the one the whole
+   * corpus is organised around. A second tab strip would read as a second navigation of equal weight and
+   * would multiply out — seven court systems times four subjects is twenty-eight states to reason about,
+   * most of them empty.
+   *
+   * "all" is the default and is NOT one of the SUBJECTS values, deliberately: an unfiltered view is the
+   * absence of a choice, not a fifth kind of matter. Keeping it outside the enum is what stops it leaking
+   * into a rule's own `subject` field, where it would mean nothing.
+   */
+  const [subjectFilter, setSubjectFilter] = useState<Subject | "all">("all");
   const [query, setQuery] = useState("");
   /**
    * The query the LIST filters on, deferred from the one the box shows.
@@ -772,11 +800,17 @@ export default function CourtRulesPage() {
       rowId: null,
       jurisdiction: r.jurisdiction,
       category: r.category,
+      track: r.track ?? null,
+      // Through `subjectOf` rather than `r.subject ?? "civil_commercial"` inline, so the built-in path and
+      // the firm-row path below apply the SAME default from the same function — the §5 canon about one rule
+      // needing one enforcement point, applied to a default.
+      subject: subjectOf(r),
       titleEn: r.titleEn,
       titleAr: r.titleAr,
       citation: r.citation,
       sourceUrl: r.sourceUrl,
       period: r.period,
+      notComputable: r.notComputable ?? null,
       isOfficial: true,
       verification: r.verification,
       // A built-in cannot be edited or authored, so it has no concurrency token and no author. Stating that
@@ -830,13 +864,18 @@ export default function CourtRulesPage() {
     let other = 0;
     for (const r of allRules) {
       if (!matchesQuery(r)) continue;
+      // The subject filter narrows the TAB, not the search. `elsewhere` answers "your search also matched in
+      // another court system", and a rule excluded by the subject control is one the reader has deliberately
+      // set aside rather than one they might want to go and find — counting it would send them tab-hunting
+      // for something they just filtered out.
+      if (subjectFilter !== "all" && r.subject !== subjectFilter) continue;
       if (r.jurisdiction === jurisdiction) inTab.push(r);
       else other++;
     }
     // With no query every rule "matches", so a count of the other jurisdictions' rules would be a number
     // about nothing — the notice it feeds only makes sense as "your SEARCH also matched elsewhere".
     return { visible: inTab, elsewhere: normalizedQuery ? other : 0 };
-  }, [allRules, jurisdiction, matchesQuery, normalizedQuery]);
+  }, [allRules, jurisdiction, matchesQuery, normalizedQuery, subjectFilter]);
 
   // `elsewhere` above is how many rules the current search matches in the OTHER jurisdictions. The tabs
   // scope the search, so without it a lawyer searching "cassation" on the DIFC tab is told "no rules found"
@@ -1252,6 +1291,15 @@ export default function CourtRulesPage() {
   }, [visible]);
 
   const jurisdictionLabel = useCallback((j: Jurisdiction) => t(`jurisdictions.${j}`), [t]);
+  /** Base UI renders the raw value unless the root is handed a label map — the single most repeated bug in
+   *  this codebase. Includes "all", which is not a `Subject`, because the trigger has to render it too. */
+  const subjectFilterItems = useMemo(
+    () => ({
+      all: t("subjectAll"),
+      ...Object.fromEntries(SUBJECTS.map((s) => [s, t(`subjects.${s}`)])),
+    }),
+    [t]
+  );
 
   /**
    * The card's handlers, hoisted and stable.
@@ -1481,6 +1529,54 @@ export default function CourtRulesPage() {
                 </TabsTrigger>
               ))}
             </TabsList>
+
+            {/* 🔴 WHAT THIS CORPUS DOES NOT COVER, rendered where the choice is made.
+
+                A closed picker makes "we do not cover this" and "this does not apply to you" LOOK THE SAME.
+                A family lawyer picks Dubai, gets a confidently correct appeal figure, and never learns that
+                the periods actually governing their matter live in a different statute — because nothing on
+                the screen distinguishes a deadline we have from one we never had. The defect was never that
+                the coverage was narrow; covering civil procedure only is a legitimate scope. The defect was
+                SILENCE about it.
+
+                Deliberately here rather than beside `textProvenance` in the header, although both are
+                disclosures about the same corpus. That one is about where the WORDS came from and belongs
+                next to the words. This one is about which QUESTIONS have answers, so it belongs against the
+                control that asks them — the moment a lawyer picks a court system is the moment they form an
+                expectation about what they will find under it.
+
+                Its last clause is the load-bearing one: absence here is not evidence of inapplicability.
+                Without that sentence the list still reads as exhaustive, just shorter. */}
+            <p className="mt-3 text-xs text-muted-foreground max-w-3xl">{t("scopeNote")}</p>
+
+            {/* The subject control. Sits under the scope line rather than above it because the line is what
+                makes the control legible: knowing that personal status is covered and criminal is not is
+                what tells a reader what this filter can and cannot do for them.
+
+                `items` map given explicitly — Base UI's SelectValue renders the raw VALUE otherwise, which
+                here would print "civil_commercial" at the reader. */}
+            <div className="mt-3 flex items-center gap-2">
+              <Label htmlFor="cr-subject" className="text-xs text-muted-foreground shrink-0">
+                {t("subjectFilterLabel")}
+              </Label>
+              <Select
+                items={subjectFilterItems}
+                value={subjectFilter}
+                onValueChange={(v) => setSubjectFilter((v as Subject | "all") ?? "all")}
+              >
+                <SelectTrigger id="cr-subject" className="h-8 w-auto min-w-44 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t("subjectAll")}</SelectItem>
+                  {SUBJECTS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {t(`subjects.${s}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
             {JURISDICTIONS.map((j) => (
               <TabsContent key={j} value={j} className="space-y-6 mt-4">
@@ -1931,6 +2027,24 @@ const RuleCard = memo(function RuleCard({
             <BidiText className="text-sm text-muted-foreground" text={secondary} />
           )}
           <RuleProvenance rule={rule} />
+          {/* WHY A RULE THAT PLAINLY STATES A NUMBER HAS NO CALCULATE BUTTON.
+
+              Without this line a court-set ceiling ("the court fixes a period not exceeding 30 days")
+              renders identically to "Arabic is the language of the courts" — and a lawyer who can see the
+              30 in the text concludes the feature simply has not got to it yet, then reaches for a
+              calculator that will happily count 30 days from an event the statute never nominated.
+
+              Page-locale commentary, so not routed through BidiText: it is a sentence written in the
+              interface language with nothing in it that can be the other one. */}
+          {rule.notComputable && (
+            <p className="text-xs text-muted-foreground flex items-start gap-1">
+              <Info className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>
+                <span className="font-medium text-foreground">{t("notComputableLabel")}</span>{" "}
+                {t(`notComputable.${rule.notComputable}`)}
+              </span>
+            </p>
+          )}
           {/* A SUPPRESSED RULE STAYS VISIBLE AND SEARCHABLE. Hiding it would send the next colleague looking
               for a rule they know exists and finding nothing — which is how a firm ends up re-adding the very
               rule it retired. The reason is rendered because the reason IS the record: it is simultaneously
@@ -1960,6 +2074,19 @@ const RuleCard = memo(function RuleCard({
           {rule.period && (
             <Badge variant="outline" className="text-xs">
               {t(`periodUnits.${rule.period.unit}`, { count: rule.period.value })}
+            </Badge>
+          )}
+          {/* WHICH DIVISION OF THE COURT THIS PERIOD BELONGS TO.
+
+              The badge exists because ADGM has five response periods and DIFC four acknowledgment periods,
+              and before the track field a lawyer reading any one of them had nothing to tell them it was not
+              the only one. It is NOT the whole fix, and must not be treated as one: the division is also
+              written into the rule's own title, because a badge lives on a screen while
+              `case_deadlines.title` outlives every screen that made it. Provenance has to survive to the
+              point of commitment. */}
+          {rule.track && (
+            <Badge variant="secondary" className="text-xs font-normal">
+              {t(`tracks.${rule.track}`)}
             </Badge>
           )}
           {/* Beside where the firm badge now renders, and only for a rule that CAN be updated. A built-in has
@@ -2898,6 +3025,10 @@ function RuleEditorDialog({
 
   const [jurisdiction, setJurisdiction] = useState<Jurisdiction>(rule?.jurisdiction ?? defaultJurisdiction);
   const [category, setCategory] = useState<RuleCategory>(rule?.category ?? "filing");
+  // Seeded from the rule being edited, and from the DEFAULT on create — never from "all", which is a filter
+  // state and not a subject. A firm row written before 00040 arrives here already defaulted by `subjectOf`
+  // in `projectFirmRule`, so the form shows what the filter shows rather than an empty control.
+  const [subject, setSubject] = useState<Subject>(rule?.subject ?? "civil_commercial");
   const [titleEn, setTitleEn] = useState(rule?.titleEn ?? "");
   const [titleAr, setTitleAr] = useState(rule?.titleAr ?? "");
   const [citation, setCitation] = useState(rule?.citation ?? "");
@@ -3053,6 +3184,7 @@ function RuleEditorDialog({
         // No baseline to measure against (a create, or a first seed): take the server's version wholesale.
         setJurisdiction(fresh.jurisdiction);
         setCategory(fresh.category);
+        setSubject(fresh.subject);
         setTitleEn(fresh.titleEn);
         setTitleAr(fresh.titleAr);
         setCitation(fresh.citation);
@@ -3080,6 +3212,7 @@ function RuleEditorDialog({
 
   const jurisdictionItems = Object.fromEntries(JURISDICTIONS.map((j) => [j, t(`jurisdictions.${j}`)]));
   const categoryItems = Object.fromEntries(RULE_CATEGORIES.map((c) => [c, t(`categories.${c}`)]));
+  const subjectItems = Object.fromEntries(SUBJECTS.map((s) => [s, t(`subjects.${s}`)]));
   const unitItems: Record<string, string> = {
     "": t("periodNone"),
     ...Object.fromEntries(PERIOD_UNITS.map((u) => [u, t(`periodUnitNames.${u}`)])),
@@ -3141,6 +3274,11 @@ function RuleEditorDialog({
       source_url: normalizedUrl,
       jurisdiction,
       category,
+      // Always written, never left to the column default. The default exists for a row this app did not
+      // create; a row this dialog DID create has an answer, because the field is on the form and the form
+      // starts at civil_commercial. Relying on the default here would make an edit that clears the field
+      // indistinguishable from one that never had it.
+      subject,
       period_value: value,
       period_unit: periodUnit === "" ? null : periodUnit,
       // Never TRUE from this dialog: "official" means the verified built-in corpus, and a firm marking its
@@ -3292,6 +3430,33 @@ function RuleEditorDialog({
                 </SelectContent>
               </Select>
             </div>
+            {/* WITHOUT THIS FIELD THE SUBJECT FILTER WOULD BE HALF A FEATURE. A firm could see that the
+                built-in corpus separates personal status from civil and commercial, and could never file its
+                own rule as anything but the default — so its rules would sit under "Civil & commercial"
+                whatever they were about, and the filter would quietly lie about them. A control that reads a
+                column nobody can write is the same defect as a button that does nothing. */}
+            <div className="space-y-2">
+              <Label htmlFor="cr-subject-edit">{t("subjectFilterLabel")}</Label>
+              <Select
+                items={subjectItems}
+                value={subject}
+                onValueChange={(v) => {
+                  markDirty();
+                  setSubject((v as Subject) ?? "civil_commercial");
+                }}
+              >
+                <SelectTrigger id="cr-subject-edit">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SUBJECTS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {t(`subjects.${s}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
           {/* Paired EN/AR inputs, each pinned to its own direction — the §5 template-editor pattern. A firm
@@ -3426,6 +3591,7 @@ function RuleEditorDialog({
                         {
                           jurisdiction: "jurisdictionLabel",
                           category: "categoryLabel",
+                          subject: "subjectFilterLabel",
                           titleEn: "ruleTextEn",
                           titleAr: "ruleTextAr",
                           citation: "citationLabel",

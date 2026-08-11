@@ -25,7 +25,14 @@
 
 import { friendlyDbError, type Translator } from "./db-error";
 import { CORPUS_VERIFIED_AS_OF } from "./court-rules-catalogue";
-import type { Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
+import type {
+  Jurisdiction,
+  NotComputableReason,
+  PeriodUnit,
+  RuleCategory,
+  RuleTrack,
+  Subject,
+} from "./court-rules-catalogue";
 
 export type { Translator } from "./db-error";
 export type {
@@ -865,11 +872,19 @@ export interface DisplayRule {
   rowId: string | null;
   jurisdiction: Jurisdiction;
   category: RuleCategory;
+  /** The division or track within the court, where it has more than one. Null for every onshore CPL rule. */
+  track: RuleTrack | null;
+  /** What kind of matter the rule governs. Already defaulted through `subjectOf`, so this is never null and
+   *  every renderer can read it directly rather than each re-deciding what an absent value means. */
+  subject: Subject;
   titleEn: string;
   titleAr: string;
   citation: string;
   sourceUrl: string | null;
   period: RulePeriod | null;
+  /** Why a rule that plainly states a number nevertheless has no computable period. Null when there is
+   *  simply no period — the two are different claims and the card renders them differently. */
+  notComputable: NotComputableReason | null;
   /** True for the verified official corpus, false for a rule the firm added. */
   isOfficial: boolean;
   /** How far the citation was verified. Only meaningful for built-ins; a firm's own rule is the firm's. */
@@ -915,6 +930,9 @@ export interface CourtRuleRow {
   source_url: string | null;
   jurisdiction: string;
   category: string;
+  /** Added by 00040. NULL on every row written before it — which means "the firm never said", NOT
+   *  "civil_commercial". `subjectOf` is the one place that turns absence into the default. */
+  subject: string | null;
   period_value: number | null;
   period_unit: string | null;
   is_official: boolean | null;

@@ -556,9 +556,16 @@ export async function getOnboardingTemplateSteps(
  *
  *  Neither column widens the failure surface of this select: the tolerant read below already degrades the
  *  WHOLE list on 42703 because `jurisdiction`/`category`/`period_unit` are 00031 columns, so a database old
- *  enough to be missing anything here was already taking the fallback. */
+ *  enough to be missing anything here was already taking the fallback.
+ *
+ *  ⚠️ `subject` (00040) DOES widen it, and this is the one case where the sentence above stops being true.
+ *  A database sitting at 00039 has every other column here and would newly take the fallback for the sake of
+ *  one nullable field — losing `jurisdiction`, which the page GROUPS BY, to gain a filter. That window
+ *  should not exist: 00039 and 00040 are listed in the runbook as a pair and applied together, because 00039
+ *  alone also leaves the UI offering a Ras Al Khaimah tab the database will reject. If they are ever split,
+ *  split this constant too rather than letting the whole list degrade. */
 export const COURT_RULE_COLS =
-  "id, title, title_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_by, created_at, updated_at";
+  "id, title, title_ar, citation, source_url, jurisdiction, category, subject, period_value, period_unit, is_official, created_by, created_at, updated_at";
 
 /** A `court_rules` row as THIS file selects it: `CourtRuleRow` plus the two columns COURT_RULE_COLS adds.
  *

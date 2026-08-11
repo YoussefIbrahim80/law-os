@@ -998,9 +998,9 @@
   },
   "courtRules": {
     "title": "Court Rules Database",
-    "subtitle": "UAE procedural rules and deadline calculator by jurisdiction",
+    "subtitle": "UAE procedural rules and deadline calculator by court system",
     "statOfficialRules": "Official rules",
-    "statJurisdictions": "Jurisdictions",
+    "statJurisdictions": "Court systems",
     "statFirmRules": "Your firm's rules",
     "addRule": "Add rule",
     "editRule": "Edit rule",
@@ -1009,9 +1009,9 @@
     "rulesFor": "Rules for {jurisdiction}",
     "loadingFirmRules": "Loading your firm's rules...",
     "refreshFirmRules": "Refresh your firm's rules",
-    "noRules": "No rules in this jurisdiction yet.",
+    "noRules": "No rules in this court system yet.",
     "noMatches": "No rules match your search here.",
-    "matchesElsewhere": "{count, plural, one {1 rule matches} other {# rules match}} in another jurisdiction. Try the other tabs.",
+    "matchesElsewhere": "{count, plural, one {1 rule matches} other {# rules match}} in another court system. Try the other tabs.",
     "firmRulesTruncated": "Showing the {limit} most recently added firm rules. Older ones are not in this list, so a search may not find them.",
     "officialSource": "Official source",
     "addedBy": "Added by {name} · {date}",
@@ -1023,7 +1023,8 @@
       "difc": "DIFC",
       "adgm": "ADGM",
       "sharjah": "Sharjah",
-      "federal": "Federal"
+      "federal": "Federal Courts (Ajman, Fujairah, Umm Al Quwain)",
+      "rak": "Ras Al Khaimah"
     },
     "categories": {
       "filing": "Filing deadlines",
@@ -1122,7 +1123,7 @@
     "noCases": "No cases match that search.",
     "errorCaseSearch": "Could not search cases. Try again.",
     "deadlineDescription": "From court rule: {rule}. Event date {event}.",
-    "jurisdictionLabel": "Jurisdiction",
+    "jurisdictionLabel": "Court system",
     "categoryLabel": "Category",
     "ruleTextEn": "Rule text (English)",
     "ruleTextAr": "Rule text (Arabic)",
@@ -1190,6 +1191,37 @@
     "markDone": "Mark done",
     "markPending": "Mark not done",
     "announceDeadlineDone": "Deadline marked done.",
-    "announceDeadlineReopened": "Deadline marked not done."
+    "announceDeadlineReopened": "Deadline marked not done.",
+    "scopeNote": "Covers civil and commercial procedure in all seven court systems, personal status under the federal statute, and Dubai rental disputes. It does not cover criminal, labour, tax, administrative, juvenile or military matters — where a deadline is absent here, confirm it against the instrument rather than reading the absence as “does not apply”.",
+    "trackLabel": "Division",
+    "subjectFilterLabel": "Matter type",
+    "subjectAll": "All matters",
+    "notComputableLabel": "Stated, not calculated",
+    "tracks": {
+      "adgm_commercial_civil": "ADGM — Commercial & Civil Division",
+      "adgm_fast_track": "ADGM — Fast Track",
+      "adgm_small_claims": "ADGM — Small Claims Division",
+      "adgm_employment": "ADGM — Employment Division",
+      "adgm_real_property": "ADGM — Real Property Division",
+      "difc_general": "DIFC — Court of First Instance",
+      "difc_probate": "DIFC — probate claims",
+      "difc_part8": "DIFC — Part 8 alternative procedure",
+      "difc_sct": "DIFC — Small Claims Tribunal",
+      "dubai_rdsc": "Dubai — Rental Disputes Settlement Centre"
+    },
+    "subjects": {
+      "civil_commercial": "Civil & commercial",
+      "personal_status": "Personal status",
+      "rental": "Rental",
+      "other": "Other"
+    },
+    "notComputable": {
+      "court_set_ceiling": "The court sets this period. The figure in the rule is only its maximum, so there is no event to count from.",
+      "lunar": "Measured in lunar (Hijri) months, which this calculator does not compute.",
+      "composite": "Combines more than one unit of time, which a single period cannot express.",
+      "counts_backward": "Counted backwards from a later event, not forwards from this one.",
+      "minimum_interval": "A period that must elapse before something may be done — the opposite of a deadline.",
+      "annual_quota": "A cumulative allowance across a year, not a single period."
+    }
   }
 }
