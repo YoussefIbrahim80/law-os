@@ -41,6 +41,10 @@
 -- 00041 cannot reinstate the broken body.
 --
 -- Idempotent, and safe to re-run. Apply in the Supabase SQL Editor AFTER 00040.
+--
+-- ⚠️ IF YOU APPLIED AN EARLIER COPY OF THIS FILE THAT ENDED IN `RAISE EXCEPTION`, IT DID NOTHING. It printed
+-- a green ✅ and then rolled itself back — see the long note above the self-test at the bottom. Re-run this
+-- version; the trailing SELECT returns a row instead of throwing, so the transaction commits.
 
 SET search_path = public, extensions;
 
@@ -154,22 +158,41 @@ GRANT EXECUTE ON FUNCTION public.court_rules_subject_ok() TO service_role;
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
 -- Self-test, run at apply time, in the Editor where the operator can see it.
 --
--- A probe whose own correctness is asserted only by itself is the regress this file exists to break, so
--- this ends in a deliberate RAISE EXCEPTION carrying both observed values — visible in the SQL Editor,
--- which does not display RAISE NOTICE, and which doubles as the rollback for a check that writes nothing.
+-- 🔴 THIS BLOCK USED TO END IN `RAISE EXCEPTION`, AND THAT DESTROYED THE MIGRATION IT WAS REPORTING ON.
+-- Recorded rather than quietly swapped, because the failure is genuinely instructive and the pattern it
+-- borrowed is prescribed elsewhere in this repo.
+--
+-- `supabase/verify/00034_signup_smoke_test.sql` ends in a deliberate `RAISE EXCEPTION` carrying its observed
+-- values, and that is CORRECT — the Supabase SQL Editor does not display `RAISE NOTICE`, so a genuine pass
+-- otherwise shows only "Success. No rows returned", and a verify script WRITES NOTHING, so aborting the
+-- transaction is free. Rollback is the feature there. It doubles as the cleanup.
+--
+-- A MIGRATION is the opposite case, and the difference is total. DDL in Postgres is transactional: the SQL
+-- Editor ran this file as one transaction, so the exception at the bottom rolled back every
+-- `CREATE OR REPLACE FUNCTION` above it. The first apply printed
+--
+--     ✅ 00041 OK — court_rules_coverage_ok()=t court_rules_subject_ok()=t
+--
+-- and left the database with `constraint_is_closed_set` NOT EXISTING and both probes still running their
+-- OLD broken bodies, still returning false. The report was true of a state its own final statement then
+-- discarded — the most convincing possible way to be wrong, because ✅ with both values true is exactly
+-- what a correct apply looks like.
+--
+-- ⚠️ THE GENERAL RULE, since this repo's canon prescribes the pattern without stating its precondition:
+-- a self-test may only abort the transaction when the transaction contains nothing worth keeping. Ask
+-- "what else is in this transaction?" before reaching for RAISE EXCEPTION. In `verify/` the answer is
+-- nothing. In `migrations/` it is the entire migration.
+--
+-- A trailing `SELECT` solves the visibility problem without the rollback: the Editor renders result rows
+-- prominently — more prominently than an error, in fact — and the transaction commits. Both probe values
+-- are returned as their own columns so a ❌ says which half failed, and the verdict is a third column so
+-- nobody has to read two booleans to get an answer.
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
-DO $$
-DECLARE
-  cov BOOLEAN;
-  subj BOOLEAN;
-BEGIN
-  SELECT public.court_rules_coverage_ok() INTO cov;
-  SELECT public.court_rules_subject_ok()  INTO subj;
-
-  IF cov AND subj THEN
-    RAISE EXCEPTION '✅ 00041 OK — court_rules_coverage_ok()=% court_rules_subject_ok()=%. Both probes now agree with the constraints they describe. This exception IS the pass; nothing was written.', cov, subj;
-  ELSE
-    RAISE EXCEPTION '❌ 00041 FAILED — court_rules_coverage_ok()=% court_rules_subject_ok()=%. Expected both true. If either is false, 00039/00040 did not apply or a constraint was hand-edited.', cov, subj;
-  END IF;
-END;
-$$;
+SELECT
+  CASE
+    WHEN public.court_rules_coverage_ok() AND public.court_rules_subject_ok()
+      THEN '✅ 00041 OK — both probes now agree with the constraints they describe. Re-check /api/health: court_rules_coverage_00039 and court_rules_subject_00040 should both be true.'
+    ELSE '❌ 00041 FAILED — read the two columns beside this one. If either is false, 00039/00040 did not apply, or a constraint was hand-edited after they did.'
+  END                              AS verdict,
+  public.court_rules_coverage_ok() AS court_rules_coverage_ok,
+  public.court_rules_subject_ok()  AS court_rules_subject_ok;

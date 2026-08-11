@@ -129,9 +129,14 @@ these files, in numeric order:
 > written rather than as Postgres stores it. Postgres normalises `IN (a, b, c)` to `= ANY (ARRAY[...])`, so
 > that clause is false everywhere and `migrationsComplete` is pinned false forever — which then hides the
 > next migration that genuinely does not land. `00041` moves both function definitions out of `00039`/`00040`
-> (one object, one owner) and **ends in a deliberate `RAISE EXCEPTION` carrying both observed values**, so the
-> SQL Editor shows you ✅ or ❌ rather than "Success. No rows returned". The exception IS the pass; it writes
-> nothing.
+> (one object, one owner) and **ends in a trailing `SELECT` returning a verdict row plus both probe values**,
+> so the SQL Editor shows you ✅ or ❌ rather than "Success. No rows returned".
+>
+> ⚠️ **An earlier copy of `00041` ended in `RAISE EXCEPTION` instead, and applying it did NOTHING.** DDL is
+> transactional, so the exception rolled back every `CREATE OR REPLACE FUNCTION` in the same file — after
+> printing a green ✅ about the state it was in the act of discarding. If you ran that version, re-run this
+> one. The rule the canon leaves unstated: **`RAISE EXCEPTION` as a self-test belongs in `verify/`, where the
+> transaction contains nothing worth keeping, and never in `migrations/`, where it contains the migration.**
 >
 > Health probes: `court_rules_coverage_00039` and `court_rules_subject_00040`, reported separately because
 > they fail for different reasons and need different fixes. Both assert the CHECK's *definition text* rather
