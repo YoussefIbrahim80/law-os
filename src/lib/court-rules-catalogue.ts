@@ -104,7 +104,36 @@
  */
 export const CORPUS_VERIFIED_AS_OF = "2026-08-06";
 
-export type Jurisdiction = "dubai" | "abudhabi" | "difc" | "adgm" | "sharjah" | "federal";
+/**
+ * The court systems the corpus covers.
+ *
+ * ⚠️ THIS IS A CLAIM ABOUT THE WORLD, AND FOR A YEAR IT WAS A WRONG ONE. The set shipped with six values and
+ * passed two code reviews, a whole-branch security review, an eight-dimension readiness pass, a ten-agent
+ * audit that checked all 46 rules against primary sources, 79 engine assertions and a 24/24 bilingual
+ * click-through. None of them could have failed, because every one of those gates is written AGAINST this
+ * list: the check script iterates it, the 00031 CHECK mirrors it, the parity gate confirms both locales
+ * carry a label for each member, and `Record<Jurisdiction, CourtCalendar>` only refuses to compile for a
+ * value somebody has already added. An audit that walks the list cannot find what is not on the list.
+ *
+ * Ras Al Khaimah was missing. It has run its own Courts Department since 1971 and its own Court of Tamyeez
+ * since 2006, so a RAK lawyer had no tab and the closest-looking one sent them to the wrong final court.
+ *
+ * THE EXTERNAL AUTHORITY THAT DEFINES THIS SET, so it is not a product invention: Article Two(2) of the
+ * decree issuing Federal Decree-Law No. 42 of 2022 turns on whether an emirate "has not transferred its
+ * local judiciary to the federal judiciary", and Article Four addresses "the heads of the local judicial
+ * authorities". Abu Dhabi, Dubai and Ras Al Khaimah have local judiciaries; Sharjah acquired one in June
+ * 2025; Ajman, Umm Al Quwain and Fujairah have not, which is why they need no bucket — the FEDERAL courts
+ * ARE their courts, a fact the `federal` label now states rather than leaves to be guessed. DIFC and ADGM
+ * are the only two free-zone court systems.
+ */
+export type Jurisdiction =
+  | "dubai"
+  | "abudhabi"
+  | "difc"
+  | "adgm"
+  | "sharjah"
+  | "rak"
+  | "federal";
 export type RuleCategory = "filing" | "procedural" | "service";
 export type PeriodUnit = "calendar_days" | "working_days" | "hours" | "months" | "years";
 
@@ -178,6 +207,7 @@ export const JURISDICTIONS: readonly Jurisdiction[] = [
   "difc",
   "adgm",
   "sharjah",
+  "rak",
   "federal",
 ] as const;
 
@@ -517,6 +547,84 @@ const DUBAI: readonly BuiltInRule[] = [
       { url: CPL_2022, label: "Federal Decree-Law No. 42 of 2022, Civil Procedure Law (official Arabic text)" },
     ],
     period: null,
+    verification: "primary",
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  // RENTAL DISPUTES — the Rental Disputes Settlement Centre.
+  //
+  // Rent is Dubai's highest-volume litigation and all fifteen of the entries above are onshore Civil
+  // Procedure Law, so a rental appeal question was answered with `dubai/d1`: 30 days. The real period is
+  // 15 (Decree No. 26 of 2013, Art. 18(a)), so the product was handing a landlord or tenant DOUBLE the
+  // time they actually have — the direction that loses the right.
+  //
+  // ⚠️ FILED UNDER DUBAI, WITH A TRACK, RATHER THAN GIVEN ITS OWN TAB — and the reason is worth stating
+  // because the Centre genuinely is not a Dubai court. It is attached to the DUBAI LAND DEPARTMENT, and an
+  // appeal goes to the Centre's OWN internal Appellate Division rather than to the Dubai Court of Appeal.
+  // But a lawyer with a Dubai rental matter looks under Dubai, and a separate tab would assert the emirate
+  // has two judiciaries. The taxonomy problem here is division, not emirate, which is exactly what `track`
+  // is for.
+  //
+  // 🔴 NOT SHIPPED, AND THE ABSENCE IS DELIBERATE: a post-judgment reconsideration deadline. The follow-up
+  // brief said flatly that no post-judgment challenge exists at the Centre, and the decree supports that —
+  // a search of the full Arabic gazette text for النقض, التماس and إعادة النظر returns zero hits, and
+  // Art. 14 makes Appellate Division judgments final. But the Centre's OWN live FAQ advertises a
+  // reconsideration petition filed "after thirty days from the issuance of the judgment", with the classic
+  // CPL grounds. So a route does appear to exist in current practice, reaching the Centre through Art. 19's
+  // applicable-sources list rather than through the decree itself. That is sourced from an FAQ page and not
+  // from an instrument, so it gets its own sourcing pass before it becomes a rule. Recorded here so the
+  // next reader knows it was looked at and left out on purpose — deleting a real deadline because a decree
+  // is silent about it would be the same class of error as inventing one.
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  {
+    key: "dubai/d19",
+    jurisdiction: "dubai",
+    category: "filing",
+    track: "dubai_rdsc",
+    // The half-deposit is in the title rather than the citation because it is not a formality: an appeal
+    // filed inside the fifteen days is still inadmissible without it, so a lawyer who knows only the period
+    // knows only half the requirement — and the half they are missing needs the client's money.
+    titleEn:
+      "An appeal against a first-instance judgment of the Rental Disputes Settlement Centre must be filed within 15 days, running from the day after the hearing at which judgment was issued, and is admitted only on depositing half the judgment sum — the appeal goes to the Centre's own Appellate Division, whose judgment is final",
+    titleAr:
+      "يجب الطعن بالاستئناف في الحكم الابتدائي الصادر من مركز فض المنازعات الإيجارية خلال خمسة عشر يومًا تبدأ من اليوم التالي للجلسة التي صدر فيها الحكم، ولا يُقبل الاستئناف إلا بإيداع نصف المبلغ المحكوم به، ويكون الطعن أمام الدائرة الاستئنافية بالمركز ويكون حكمها نهائيًا",
+    citation:
+      "Dubai Decree No. 26 of 2013 concerning the Rental Disputes Settlement Centre in the Emirate of Dubai, Art. 18(a) (deposit: Art. 18(b); finality of the Appellate Division: Art. 14)",
+    sourceUrl: "https://dlp.dubai.gov.ae/Legislation%20Reference/2013/Decree%2026%20of%202013.html",
+    period: { value: 15, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "dubai/d20",
+    jurisdiction: "dubai",
+    category: "filing",
+    track: "dubai_rdsc",
+    // Ships BESIDE d19 rather than inside it, because it answers a question that comes first: whether there
+    // is an appeal to be filed at all. A calculator that returns a confident date for a judgment that is
+    // final by law is worse than one that returns nothing.
+    titleEn:
+      "A Rental Disputes Settlement Centre judgment in a claim worth less than AED 100,000 is final and cannot be appealed — unless it falls within one of the six exceptions, of which eviction is the first",
+    titleAr:
+      "يكون الحكم الصادر من مركز فض المنازعات الإيجارية نهائيًا غير قابل للطعن إذا كانت قيمة الدعوى أقل من مائة ألف درهم، ما لم يندرج ضمن إحدى الحالات الست المستثناة وأولها دعاوى الإخلاء",
+    citation:
+      "Dubai Decree No. 26 of 2013 concerning the Rental Disputes Settlement Centre in the Emirate of Dubai, Art. 17(a) (exceptions: Art. 17(b))",
+    sourceUrl: "https://dlp.dubai.gov.ae/Legislation%20Reference/2013/Decree%2026%20of%202013.html",
+    period: null,
+    verification: "primary",
+  },
+  {
+    key: "dubai/d21",
+    jurisdiction: "dubai",
+    category: "procedural",
+    track: "dubai_rdsc",
+    titleEn:
+      "Before a rental claim proceeds, the Centre's conciliation stage runs for 15 days from the parties' appearance — the supervising judge may extend it, and more than once",
+    titleAr:
+      "قبل السير في الدعوى الإيجارية تجري مرحلة التسوية الودية أمام المركز لمدة خمسة عشر يومًا من تاريخ حضور الأطراف، ويجوز للقاضي المشرف مدّها ولو أكثر من مرة",
+    citation:
+      "Dubai Decree No. 26 of 2013 concerning the Rental Disputes Settlement Centre in the Emirate of Dubai, Art. 10(f)",
+    sourceUrl: "https://dlp.dubai.gov.ae/Legislation%20Reference/2013/Decree%2026%20of%202013.html",
+    period: { value: 15, unit: "calendar_days" },
     verification: "primary",
   },
 ];
@@ -1314,6 +1422,34 @@ const ABU_DHABI: readonly BuiltInRule[] = [
     period: { value: 21, unit: "working_days" },
     verification: "secondary",
   },
+  {
+    key: "abudhabi/a9",
+    jurisdiction: "abudhabi",
+    category: "filing",
+    // Abu Dhabi had no cassation rule, so the question fell through to `federal/fe1` and told an Abu Dhabi
+    // lawyer to file at the FEDERAL SUPREME COURT. The thirty days was right and the court was not.
+    //
+    // ⚠️ AND THE OFFICIAL FEDERAL PORTAL IS STILL WRONG ABOUT THE NUMBER. u.ae — last updated 30 December
+    // 2024, and the source five entries in this corpus already cite — still publishes the REPEALED 60-day
+    // cassation period from Federal Law No. 11 of 1992. Art. 178 halved it to 30 with effect from 2 January
+    // 2023. This is the single most dangerous stale figure in the domain and it is sitting on a government
+    // site, which is the whole argument for reading the instrument rather than the portal describing it.
+    titleEn:
+      "A cassation appeal against a judgment of the Abu Dhabi Court of Appeal lies to the Abu Dhabi Court of Cassation within the Judicial Department — not to the Federal Supreme Court — and must be filed within 30 days",
+    titleAr:
+      "يكون الطعن بالنقض في الحكم الصادر من محكمة استئناف أبوظبي أمام محكمة النقض بدائرة القضاء في أبوظبي لا أمام المحكمة الاتحادية العليا، ويجب رفعه خلال ثلاثين يومًا",
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 178 (start of period: Art. 153(1), and lapse is automatic under Art. 153(4); local cassation courts contemplated by Art. 179(1)); forum: Abu Dhabi Judicial Department",
+    sourceUrl: CPL_2022,
+    extraSources: [
+      {
+        url: "https://www.adjd.gov.ae/en/pages/courts.aspx",
+        label: "Abu Dhabi Judicial Department — Courts (Court of Cassation)",
+      },
+    ],
+    period: { value: 30, unit: "calendar_days" },
+    verification: "primary",
+  },
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1517,6 +1653,181 @@ const SHARJAH: readonly BuiltInRule[] = [
     period: null,
     verification: "secondary",
   },
+  {
+    key: "sharjah/s6",
+    jurisdiction: "sharjah",
+    category: "filing",
+    // Sharjah had the same hole as Abu Dhabi and one extra wrinkle: its own supreme court is barely a year
+    // old. Law No. 7 of 2025 came into force on 1 June 2025 (Art. 89), Art. 14 constitutes Cassation, Appeal
+    // and First Instance courts, and Art. 17(1) makes the Court of Cassation the emirate's supreme judicial
+    // body with jurisdiction over appeals from the appellate courts (Art. 17(4)(a)).
+    //
+    // ⚠️ THE TRANSITIONAL LIMB IS IN THE TITLE BECAUSE IT DECIDES THE FORUM, NOT MERELY THE HISTORY.
+    // Art. 17(4)(f) gives the new court appeals REGISTERED AFTER the law's entry into force, so for a
+    // Sharjah matter the answer to "which court" depends on a registration date — and the federal portal was
+    // still describing Sharjah as a federal-judiciary emirate a year after it stopped being one.
+    //
+    // ⚠️ The PERIOD is federal and the FORUM is local: Law 7/2025 contains no cassation period of its own
+    // and leaves it to the CPL. Art. 86(2) requires the Judicial Council to issue a Court of Cassation
+    // Procedures Regulation, which has not been published — so if a Sharjah-specific period ever appears,
+    // it appears there, and this entry is the one to re-check.
+    titleEn:
+      "A cassation appeal against a judgment of the Sharjah Court of Appeal lies to the Sharjah Court of Cassation — not to the Federal Supreme Court — for appeals registered after 1 June 2025, and must be filed within the federal period of 30 days",
+    titleAr:
+      "يكون الطعن بالنقض في الحكم الصادر من محكمة استئناف الشارقة أمام محكمة النقض في الشارقة لا أمام المحكمة الاتحادية العليا، وذلك في الطعون المقيدة بعد الأول من يونيو 2025، ويجب رفعه خلال الميعاد الاتحادي البالغ ثلاثين يومًا",
+    citation:
+      "Sharjah Law No. 7 of 2025 on the organisation of the judicial authority in the Emirate of Sharjah, Arts. 17(1) and 17(4)(a) (transitional: Art. 17(4)(f); in force 1 June 2025: Art. 89); period: Federal Decree-Law No. 42 of 2022, Art. 178",
+    sourceUrl: "https://og.shj.ae/TashView.aspx?I=1753853",
+    extraSources: [
+      { url: CPL_2022, label: "Federal Decree-Law No. 42 of 2022, Civil Procedure Law (official Arabic text)" },
+    ],
+    period: { value: 30, unit: "calendar_days" },
+    verification: "primary",
+  },
+];
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════
+// Ras Al Khaimah
+//
+// The bucket that did not exist. RAK has run its own Courts Department since 1971 and its own Court of
+// TAMYEEZ since 2006, so it is one of the emirates Article Two(2) of the CPL's issuing decree describes as
+// not having transferred its local judiciary — and until now a RAK lawyer had no tab at all.
+//
+// ⚠️ THE COURT IS محكمة التمييز (Tamyeez), NOT محكمة النقض. Both render as "Court of Cassation" in English
+// and the Arabic must not be normalised to the federal term, because the Arabic name is what a RAK filing
+// is addressed to. CPL Art. 179(1) itself contemplates the difference, naming the Federal Supreme Court "or
+// the Court of Cassation or the Court of Tamyeez, as the case may be".
+//
+// 🔴 THE EQUIVALENCE WITH DUBAI IS PARTIAL, AND THE PART THAT DOES NOT HOLD IS WHY k6 EXISTS. The
+// follow-up brief said RAK "applies the same CPL and its calendar is byte-identical to `dubai`", and the
+// first half is right: CPL Article One applies it "before the courts in the State" and Article Four tasks
+// the heads of the local judicial authorities with implementing it. But Article Two(2) expressly preserves
+// each such emirate's power to constitute "special courts or judicial committees" deciding specified
+// claims ACCORDING TO ITS OWN LAW, and RAK has used it twice — the Commercial Court (Law No. 1 of 2019,
+// with its own tamyeez circuits) and the Financial Court (Law No. 8 of 2018). So "RAK = Dubai numbers" is
+// true of the ordinary civil courts and false of those, and shipping it unqualified would put a confident
+// federal deadline on a matter governed by an emirate statute.
+//
+// ⚠️ NOT SHIPPED, DELIBERATELY: the instrument establishing the Court of Tamyeez. RAK Law No. 4 of 2006 is
+// almost certainly it — an official RAK government domain indexes a gazette page for "Law No. 3 of 2016
+// amending Law No. 4 of 2006 concerning the Ras Al Khaimah Court of Tamyeez" — but that page now 404s and
+// the operative text could not be read. Unreachable is not the same as fabricated, and the distinction is
+// recorded so nobody re-derives the number from this comment and ships it. The forum facts below rest on
+// RAK's own government portal instead.
+//
+// ⚠️ AND A WARNING ABOUT RAK'S OWN LIBRARY, which is the sharpest illustration in this corpus of why an
+// official domain is necessary but not sufficient: courts.rak.ae serves a PDF of "قانون الإجراءات المدنية"
+// that is the REPEALED Federal Law No. 11 of 1992, showing "المادة (176) ميعاد الطعن بالنقض ستون يوماً" —
+// sixty days for cassation, DOUBLE the current thirty. Anyone sourcing RAK deadlines from the court's own
+// website today gets the answer this product was rebuilt to stop giving.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════
+const RAK_COURTS_ORG = "https://courts.rak.ae/home/rak-courts/organizational-structure/";
+const RAK_PORTAL =
+  "https://www.rak.ae/wps/portal/rak/government-entities/courts-department/RAK+Courts+Department";
+
+const RAK_FORUM_SOURCE: { url: string; label: string } = {
+  url: RAK_PORTAL,
+  label: "Ras Al Khaimah Government portal — Courts Department (three tiers, including the Court of Tamyeez)",
+};
+
+const RAK: readonly BuiltInRule[] = [
+  {
+    key: "rak/k1",
+    jurisdiction: "rak",
+    category: "filing",
+    titleEn:
+      "An appeal to the Court of Appeal must be filed within 30 days (10 days in urgent matters), running from the day after judgment or from service where the losing party did not appear",
+    titleAr:
+      "يجب رفع الاستئناف أمام محكمة الاستئناف خلال ثلاثين يومًا (وعشرة أيام في المسائل المستعجلة)، تبدأ من اليوم التالي لصدور الحكم أو من تاريخ إعلانه إذا لم يحضر المحكوم عليه",
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 161 (start of period: Art. 153(1); computation: Art. 12); applied in Ras Al Khaimah's ordinary civil courts by Arts. One and Four of the issuing decree",
+    sourceUrl: CPL_2022,
+    extraSources: [RAK_FORUM_SOURCE],
+    period: { value: 30, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "rak/k2",
+    jurisdiction: "rak",
+    category: "filing",
+    titleEn:
+      "The defendant must file a memorandum of defence, with signed copies of the supporting documents, within 10 working days of service of the claim — this is the general civil rule, and personal-status proceedings are governed by their own statute",
+    titleAr:
+      "على المدعى عليه أن يودع مذكرة بدفاعه وصورًا من مستنداته موقعًا عليها منه خلال عشرة أيام عمل من تاريخ إعلانه بالدعوى، وهذه هي القاعدة العامة في المسائل المدنية، أما مسائل الأحوال الشخصية فيحكمها قانونها الخاص",
+    citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 48(2)",
+    sourceUrl: CPL_2022,
+    period: { value: 10, unit: "working_days" },
+    verification: "primary",
+  },
+  {
+    key: "rak/k3",
+    jurisdiction: "rak",
+    category: "filing",
+    // THE ENTRY THIS BUCKET EXISTS FOR. Without it a RAK cassation question fell through to `federal/fe1`,
+    // which names the FEDERAL SUPREME COURT — the right number attached to a court that does not hear the
+    // appeal. The period and the forum come from two different documents, which is what `extraSources` is
+    // for: the thirty days from the CPL, the court from RAK's own government portal.
+    titleEn:
+      "A cassation appeal against a judgment of the Ras Al Khaimah Court of Appeal lies to the Ras Al Khaimah Court of Tamyeez — not to the Federal Supreme Court — and must be filed within 30 days of the appellate judgment",
+    titleAr:
+      "يكون الطعن بالتمييز في الحكم الصادر من محكمة استئناف رأس الخيمة أمام محكمة تمييز رأس الخيمة لا أمام المحكمة الاتحادية العليا، ويجب رفعه خلال ثلاثين يومًا من صدور حكم الاستئناف",
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 178 (start of period: Art. 153(1); local cassation courts contemplated by Art. 179(1)); forum: Ras Al Khaimah Courts Department",
+    sourceUrl: CPL_2022,
+    extraSources: [RAK_FORUM_SOURCE],
+    period: { value: 30, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "rak/k4",
+    jurisdiction: "rak",
+    category: "filing",
+    titleEn:
+      "A grievance against a decision of the Execution Judge must be filed within 7 working days of the day after the decision, or of service where it was made in the party's absence; the decision on it is final",
+    titleAr:
+      "يجب تقديم التظلم من قرار قاضي التنفيذ خلال سبعة أيام عمل من اليوم التالي لصدوره، أو من تاريخ الإعلان إذا صدر في غيبة المتظلم، ويكون القرار الصادر في التظلم نهائيًا",
+    citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 209(1)",
+    sourceUrl: CPL_2022,
+    period: { value: 7, unit: "working_days" },
+    verification: "primary",
+  },
+  {
+    key: "rak/k5",
+    jurisdiction: "rak",
+    category: "service",
+    titleEn:
+      "The period between service and the date fixed for appearance before the Case Management Office or the competent court is 10 working days, reducible to 3 where necessary (24 hours in urgent actions); a short period is not a nullity, but the party served may ask for the hearing to be adjourned to complete it",
+    titleAr:
+      "ميعاد الحضور أمام مكتب إدارة الدعوى أو المحكمة المختصة عشرة أيام عمل، ويجوز إنقاصه إلى ثلاثة أيام عمل عند الضرورة (وأربع وعشرين ساعة في الدعاوى المستعجلة)، ولا يترتب البطلان على عدم مراعاة هذا الميعاد، وللمعلن إليه أن يطلب تأجيل الجلسة لاستكماله",
+    citation:
+      "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 46(1) (see also Art. 46(2)–(4))",
+    sourceUrl: CPL_2022,
+    period: { value: 10, unit: "working_days" },
+    verification: "primary",
+  },
+  {
+    key: "rak/k6",
+    jurisdiction: "rak",
+    category: "procedural",
+    // The carve-out, and the reason it is a rule rather than a footnote: every OTHER entry in this tab is a
+    // federal period, and a lawyer who reads four of them will reasonably conclude the fifth applies too.
+    // `period: null` is exactly right here — this is a requirement to go and read a different statute, not
+    // a date anything can compute, and inventing one would be worse than the silence it replaces.
+    titleEn:
+      "Not every Ras Al Khaimah claim runs on the federal Civil Procedure Law: the emirate has constituted specialised courts under its own legislation — the Commercial Court (RAK Law No. 1 of 2019) and the Financial Court (RAK Law No. 8 of 2018) — whose procedure and time limits come from those statutes, so confirm which court has the claim before relying on a federal period",
+    titleAr:
+      "لا تخضع كل دعوى في رأس الخيمة لقانون الإجراءات المدنية الاتحادي، فقد أنشأت الإمارة محاكم متخصصة بتشريعاتها الخاصة، ومنها المحكمة التجارية (قانون رأس الخيمة رقم 1 لسنة 2019) والمحكمة المالية (قانون رأس الخيمة رقم 8 لسنة 2018)، وتخضع إجراءاتها ومواعيدها لتلك القوانين، فتحقّق من المحكمة المختصة قبل الاعتماد على ميعاد اتحادي",
+    citation:
+      "Federal Decree-Law No. 42 of 2022, issuing decree Art. Two(2) (an emirate that has not transferred its local judiciary may constitute special courts or judicial committees deciding specified claims under its own law); RAK Law No. 1 of 2019 (Commercial Court)",
+    sourceUrl: "https://courts.rak.ae/wp-content/uploads/2024/08/Law_No_1_of_2019_.pdf",
+    extraSources: [
+      { url: RAK_COURTS_ORG, label: "Ras Al Khaimah Courts Department — organizational structure" },
+    ],
+    period: null,
+    // The Commercial Court law was fetched and read; the Financial Court's establishing law was named on an
+    // official RAK page but its own text was not retrieved, so the entry as a whole does not claim primary.
+    verification: "secondary",
+  },
 ];
 
 /** The whole corpus, in tab order. */
@@ -1526,6 +1837,7 @@ export const BUILT_IN_RULES: readonly BuiltInRule[] = [
   ...DIFC,
   ...ADGM,
   ...SHARJAH,
+  ...RAK,
   ...FEDERAL,
 ];
 

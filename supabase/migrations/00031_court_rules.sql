@@ -126,8 +126,17 @@ BEGIN
     SELECT * FROM (VALUES
       ('court_rules', 'court_rules_category_check',
        'category IS NOT NULL AND category IN (''filing'', ''procedural'', ''service'')'),
-      ('court_rules', 'court_rules_jurisdiction_check',
-       'jurisdiction IS NOT NULL AND jurisdiction IN (''dubai'', ''abudhabi'', ''difc'', ''adgm'', ''sharjah'', ''federal'')'),
+      -- `court_rules_jurisdiction_check` IS NOT DEFINED HERE ANY MORE. It moved to 00039, which widened the
+      -- set from six court systems to seven (Ras Al Khaimah was missing; it has had its own judiciary since
+      -- 1971 and its own Court of Tamyeez since 2006).
+      --
+      -- The row was REMOVED rather than left here and overridden there, because `CREATE`/`ADD CONSTRAINT`
+      -- means whoever runs LAST wins and the RUNBOOK invites re-running a single file. Had the six-value
+      -- version stayed in this list, re-applying 00031 on a database already at 00039 would silently
+      -- reinstate the omission — and every existence check would stay green while the RAK tab began
+      -- refusing writes with 23514. Same defect this chain hit five times over 00031–00036; see 00032's
+      -- closing note. One object, one owner: the LAST file that needs it.
+
       ('court_rules', 'court_rules_period_unit_check',
        'period_unit IS NULL OR period_unit IN (''calendar_days'', ''working_days'', ''hours'', ''months'', ''years'')'),
       -- A period is a (magnitude, unit) pair or it is nothing. Half of one is unrenderable: a bare "30" with

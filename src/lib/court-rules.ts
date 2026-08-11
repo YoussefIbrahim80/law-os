@@ -316,6 +316,24 @@ export const COURT_CALENDARS: Record<Jurisdiction, CourtCalendar> = {
     fixedLengthMonths: true,
     fridayIsHalfDay: false,
   },
+  // Ras Al Khaimah: Sat–Sun weekend with a Friday half day, i.e. the same shape as Dubai and Abu Dhabi and
+  // NOT Sharjah's four-day week — worth stating because RAK is the other northern emirate with its own
+  // judiciary and the instinct is to pair it with Sharjah.
+  //
+  // ⚠️ SOURCED BY REFERENCE, NOT VERBATIM, and the difference is recorded rather than smoothed over. The
+  // official federal portal states Saturday and Sunday as the weekend for the federal government sector and
+  // then says local governments including Ras Al Khaimah "have adopted a similar work week system". So the
+  // claim rests on the word "similar" in a sentence about several emirates at once, not on a RAK court
+  // publishing its own hours — and RAK's own Courts Department page still shows the PRE-2022 Sunday–Thursday
+  // week, which cannot be right and is why it was not used. This is the weakest calendar entry in the table
+  // and the first to re-check if a RAK deadline is ever disputed.
+  rak: {
+    weekend: [6, 0],
+    shortPeriodWorkingDaysMax: 0,
+    shortPeriodCitation: null,
+    fixedLengthMonths: true,
+    fridayIsHalfDay: true,
+  },
   federal: {
     weekend: [6, 0],
     shortPeriodWorkingDaysMax: 0,
