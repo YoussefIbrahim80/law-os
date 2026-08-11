@@ -77,44 +77,16 @@ COMMENT ON CONSTRAINT court_rules_jurisdiction_check ON public.court_rules IS
 -- that is not a court system is still refused. A probe that only checks what was added reports green on a
 -- database where somebody widened the CHECK to `jurisdiction IS NOT NULL` and lost the closed set entirely.
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
-CREATE OR REPLACE FUNCTION public.court_rules_coverage_ok()
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-DECLARE
-  def TEXT;
-BEGIN
-  SELECT pg_get_constraintdef(c.oid)
-    INTO def
-    FROM pg_constraint c
-    JOIN pg_class t ON t.oid = c.conrelid
-    JOIN pg_namespace n ON n.oid = t.relnamespace
-   WHERE n.nspname = 'public'
-     AND t.relname = 'court_rules'
-     AND c.conname = 'court_rules_jurisdiction_check';
-
-  IF def IS NULL THEN
-    RETURN FALSE;
-  END IF;
-
-  RETURN
-      -- The value this migration exists to admit.
-      def LIKE '%''rak''%'
-      -- ...and the six that were already there, so a hand-edit cannot drop one while adding RAK.
-      AND def LIKE '%''dubai''%'
-      AND def LIKE '%''abudhabi''%'
-      AND def LIKE '%''difc''%'
-      AND def LIKE '%''adgm''%'
-      AND def LIKE '%''sharjah''%'
-      AND def LIKE '%''federal''%'
-      -- ...and it is still a CLOSED set. Without this, widening the constraint to admit anything at all
-      -- would satisfy every clause above.
-      AND def LIKE '%IN %'
-      AND def LIKE '%IS NOT NULL%';
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.court_rules_coverage_ok() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.court_rules_coverage_ok() TO service_role;
-
-COMMENT ON FUNCTION public.court_rules_coverage_ok() IS
-  'Readiness probe for 00039. Asserts the jurisdiction CHECK admits all seven court systems AND is still a '
-  'closed set — content, not existence, because the six-value body satisfies an existence test.';
+-- ⚠️ `court_rules_coverage_ok()` IS NOT DEFINED HERE ANY MORE. It moved to 00041.
+--
+-- The body this file used to carry was BROKEN, and broken in a way no existence check could show: among its
+-- clauses was `def LIKE '%IN %'`, matching the SQL written above rather than the SQL Postgres stores.
+-- Postgres normalises an `IN (a, b, c)` list to `= ANY (ARRAY[a, b, c])` when it parses the constraint, so
+-- that substring never appears and the clause was false on every database including a correctly migrated
+-- one. `/api/health` reported this migration red while `rak` inserted cleanly and a bogus jurisdiction was
+-- correctly refused with 23514.
+--
+-- Moved rather than corrected in place, for the reason this chain has now learned six times: two files
+-- owning one function means whichever runs LAST wins, and the RUNBOOK invites re-running a single file.
+-- Leaving a fixed copy here and another in 00041 would mean re-applying 00039 silently reinstalls the
+-- version that cannot pass. One object, one owner: the LAST file that needs it.

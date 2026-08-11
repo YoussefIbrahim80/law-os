@@ -1522,7 +1522,16 @@ export default function CourtRulesPage() {
             {t("rulesFor", { jurisdiction: jurisdictionLabel(jurisdiction) })}
           </h2>
           <Tabs value={jurisdiction} onValueChange={(v) => setJurisdiction((v as Jurisdiction) ?? "dubai")}>
-            <TabsList>
+            {/* `flex-wrap` and `h-auto` because SEVEN tabs no longer fit on one line. Measured, not guessed:
+                at a 1500px viewport the strip rendered 811px wide inside a 789px column, so the last tab —
+                Federal, whose label now also names three emirates — hung over the column edge and under the
+                calculator panel beside it. `TabsList` ships `inline-flex w-fit` with a fixed height, which
+                is right for the four or five tabs every other page has and wrong the moment a set grows.
+                A closed set gaining a member breaks more than the code that enumerates it. */}
+            {/* `justify-start` because once the strip wraps, `TabsList`'s own `justify-center` centres the
+                orphaned last tab on its own row, which reads as a heading rather than a sibling of the six
+                above it. Logical, not `justify-left`, so it flips with the page on /ar. */}
+            <TabsList className="flex-wrap h-auto justify-start">
               {JURISDICTIONS.map((j) => (
                 <TabsTrigger key={j} value={j}>
                   {jurisdictionLabel(j)}
@@ -1556,7 +1565,15 @@ export default function CourtRulesPage() {
                 `items` map given explicitly — Base UI's SelectValue renders the raw VALUE otherwise, which
                 here would print "civil_commercial" at the reader. */}
             <div className="mt-3 flex items-center gap-2">
-              <Label htmlFor="cr-subject" className="text-xs text-muted-foreground shrink-0">
+              {/* ⚠️ `w-auto` IS LOAD-BEARING AND MUST NOT BE TIDIED AWAY. The shared `Label` carries `w-full`,
+                  added during the §F RTL pass so a label above a field fills its column and aligns to the
+                  start. Every other use of it in this file is exactly that — a label STACKED above an input
+                  inside `space-y-2`. This is the only one in a flex ROW beside its control, and there `w-full`
+                  makes the label consume all 789px of the column and push the select clean out of the grid
+                  cell: the trigger rendered at x=1077 against a column ending at x=1069, underneath the
+                  calculator panel, visible but unclickable. Playwright reported it as "intercepts pointer
+                  events", which reads like a test problem and was not one. */}
+              <Label htmlFor="cr-subject" className="w-auto text-xs text-muted-foreground shrink-0">
                 {t("subjectFilterLabel")}
               </Label>
               <Select

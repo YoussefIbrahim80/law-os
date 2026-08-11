@@ -82,6 +82,7 @@ That is not the same claim as "re-applying is safe", and the difference has bitt
 31. `migrations/00038_audit_lockdown_and_deadline_actor.sql`     (SECURITY + §3: audit_log lockdown, actor)
 32. `migrations/00039_court_rules_rak_jurisdiction.sql`           (§3.1 coverage: a SEVENTH court system)
 33. `migrations/00040_court_rules_subject.sql`                    (§3.1 coverage: what kind of matter)
+34. `migrations/00041_coverage_probes_match_stored_sql.sql`        (fixes 00039/00040's own probes)
 
 > **Note on `00004`:** the older signup-hardening migration lives on the `feat/mohammed/harden-signup`
 > branch, not in this branch's `migrations/` folder. **`00034` on this branch does the same job** and is the
@@ -106,6 +107,7 @@ these files, in numeric order:
 00038_audit_lockdown_and_deadline_actor.sql      ← SECURITY + §3 product readiness
 00039_court_rules_rak_jurisdiction.sql            ← §3.1 coverage — APPLY WITH 00040
 00040_court_rules_subject.sql                    ← §3.1 coverage — APPLY WITH 00039
+00041_coverage_probes_match_stored_sql.sql       ← fixes the two probes above; self-tests on apply
 ```
 
 > 🔴 **`00039` AND `00040` ARE A PAIR. Apply both or neither.**
@@ -121,6 +123,15 @@ these files, in numeric order:
 > defect this chain hit five times — but it has a consequence for anyone re-running files: **re-running
 > `00031` on a database at `00039` no longer restores the jurisdiction CHECK at all.** It is dropped and
 > recreated only by `00039`. If you re-run `00031`, re-run `00039` after it.
+>
+> ⚠️ **`00041` IS NOT OPTIONAL POLISH — without it both probes above report RED on a correct database.**
+> Their original bodies asserted `def LIKE '%IN %'` against `pg_get_constraintdef()`, matching the SQL as
+> written rather than as Postgres stores it. Postgres normalises `IN (a, b, c)` to `= ANY (ARRAY[...])`, so
+> that clause is false everywhere and `migrationsComplete` is pinned false forever — which then hides the
+> next migration that genuinely does not land. `00041` moves both function definitions out of `00039`/`00040`
+> (one object, one owner) and **ends in a deliberate `RAISE EXCEPTION` carrying both observed values**, so the
+> SQL Editor shows you ✅ or ❌ rather than "Success. No rows returned". The exception IS the pass; it writes
+> nothing.
 >
 > Health probes: `court_rules_coverage_00039` and `court_rules_subject_00040`, reported separately because
 > they fail for different reasons and need different fixes. Both assert the CHECK's *definition text* rather
