@@ -254,10 +254,21 @@ export interface CourtCalendar {
  *
  * Sharjah is the outlier: the emirate moved its government to a FOUR-day week, weekend Friday to Sunday, and
  * its courts follow it — the Sharjah Judiciary Platform publishes Monday–Thursday only, with Friday absent.
- * That is now coherent rather than surprising, because Sharjah's courts LEFT the federal system: Emiri
- * Decrees of 31 October 2024 created a Sharjah Judicial Council and Department, and Sharjah Judicial
- * Authority Law No. 7 of 2025 regulates them. ⚠️ Before ~2025 those were federal courts, so a deadline
- * back-computed for an older Sharjah matter should not silently assume the three-day weekend.
+ * That is now coherent rather than surprising, because Sharjah's courts LEFT the federal system. Three Emiri
+ * Decrees of 23 OCTOBER 2024, all published in the Sharjah Official Gazette, did it: No. 70 of 2024 created
+ * the Judicial Council, No. 71 of 2024 the Judicial Department, and No. 72 of 2024 the Public Prosecution.
+ * Sharjah Law No. 7 of 2025 on the organisation of the judicial authority, dated 6 May 2025, then regulates
+ * them and is in force from 1 June 2025 (Art. 89); its own preamble cites all three decrees by number.
+ *
+ * ⚠️ THIS PASSAGE PREVIOUSLY SAID "Emiri Decrees of 31 October 2024" AND NAMED NO NUMBERS. The date was
+ * wrong by eight days and was carried with no source behind it, in a corpus whose whole standard is that an
+ * unsourced claim does not ship — and the missing numbers were the reason nobody could check the date. The
+ * gazette gives both, and the decrees are internally consistent about it: the signature block on No. 70
+ * reads "الأربعاء: 20 ربيع الثاني 1446ه الموافق: 23 أكتوبر 2024م", and 20 Rabi II 1446 does fall on
+ * Wednesday 23 October 2024.
+ *
+ * ⚠️ Before June 2025 these were federal courts, so a deadline back-computed for an older Sharjah matter
+ * should not silently assume the three-day weekend.
  *
  * The short-period rule is a free-zone feature only — RDC 2.13/2.14 in the DIFC and ADGM Court Procedure
  * Rules 2016 r. 6(2). Onshore, Art. 12 of Federal Decree-Law No. 42 of 2022 makes computation plain

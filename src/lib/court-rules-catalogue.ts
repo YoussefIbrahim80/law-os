@@ -308,10 +308,15 @@ const DUBAI: readonly BuiltInRule[] = [
     key: "dubai/d2",
     jurisdiction: "dubai",
     category: "filing",
+    // The scope clause is not padding. The same integer — 10 working days — governs the defence memorandum
+    // in the Abu Dhabi Civil Family Court, but counted BACKWARDS from the hearing rather than forwards from
+    // service (Regulation 8/2022, Art. 14(4)). A lawyer who recognises the number and assumes the anchor
+    // gets a date that can fall AFTER the real limit. Marking this one as the general civil rule is what
+    // stops the number being read as universal.
     titleEn:
-      "The defendant must file a memorandum of defence, with signed copies of the supporting documents, within 10 working days of service of the claim",
+      "The defendant must file a memorandum of defence, with signed copies of the supporting documents, within 10 working days of service of the claim — this is the general civil rule, and personal-status proceedings are governed by their own statute",
     titleAr:
-      "على المدعى عليه أن يودع إلكترونيًا أو ورقيًا مذكرة بدفاعه وصورًا من مستنداته موقعًا عليها منه خلال عشرة أيام عمل من تاريخ إعلانه بالدعوى",
+      "على المدعى عليه أن يودع إلكترونيًا أو ورقيًا مذكرة بدفاعه وصورًا من مستنداته موقعًا عليها منه خلال عشرة أيام عمل من تاريخ إعلانه بالدعوى، وهذه هي القاعدة العامة في المسائل المدنية، أما مسائل الأحوال الشخصية فيحكمها قانونها الخاص",
     citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 48(2)",
     sourceUrl: CPL_2022,
     period: { value: 10, unit: "working_days" },
@@ -532,6 +537,30 @@ const DUBAI: readonly BuiltInRule[] = [
 // because its acknowledgment-of-service period has a different length for service out of the DIFC. Hoisted
 // on the same reasoning as CPL_2022 above: the same page reached from three places should be one string.
 const RDC_PART_9 = "https://www.difccourts.ae/rules-decisions/rules/part-9";
+const RDC_PART_8 = "https://www.difccourts.ae/rules-decisions/rules/part-8";
+const RDC_PART_55 = "https://www.difccourts.ae/rules-decisions/rules/part-55";
+const RDC_PART_53 = "https://www.difccourts.ae/rules-decisions/rules/part-53";
+
+/**
+ * 🔴 THE DIFC COURTS PUBLISH **TWO LIVE PART 44s**, AND THEIR RULE NUMBERS COLLIDE. Read this before citing
+ * any appeal rule.
+ *
+ * "Part 44 Amended Appeals" carries its own applicability line — "These rules will apply to judgments and
+ * orders issued on or after 25 May 2017" — and "Part 44 Former Appeals" is still served, still reachable,
+ * and still governs anything older. The same numbers mean different things in each:
+ *
+ *              AMENDED (this constant)                 FORMER
+ *   44.10      appellant's notice, 21 days             adjournment
+ *   44.12      parties may not agree to extend         permission without a hearing
+ *   44.79      respondent's notice, 21 days            skeleton argument authorities
+ *
+ * The former part put the appellant's notice at 44.36 and gave it **14 days**, not 21. So a bare citation
+ * to "RDC 44.10" is not merely imprecise, it silently picks one of two different rules, and the one it
+ * picks depends on a date the citation does not mention. Every appeal entry below therefore names the
+ * amended part AND its 25 May 2017 applicability test in the citation text itself, where a reader checking
+ * the rule will see it — not in a comment they will never open.
+ */
+const RDC_PART_44_AMENDED = "https://www.difccourts.ae/rules-decisions/rules/part-44-amended-appeals";
 
 const DIFC: readonly BuiltInRule[] = [
   {
@@ -552,11 +581,24 @@ const DIFC: readonly BuiltInRule[] = [
     key: "difc/f2",
     jurisdiction: "difc",
     category: "filing",
+    track: "difc_general",
+    // ⚠️ RE-SCOPED, NOT RE-NUMBERED. The 14 days was right and stays right; what was wrong is that it was
+    // the ONLY acknowledgment period the corpus held, so it answered for claim types RDC 11.5 does not
+    // govern. A probate claim is 28 days under RDC 55.4(2) — now f9 — which is exactly double, and the
+    // earlier verification pass flagged a "14 vs 28 contradiction" it could not resolve. There was no
+    // contradiction: both are correct, for different claims. Saying which one this is resolves it.
+    //
+    // ⚠️ Two pointer errors live in the RDC ITSELF and a reader following them will land wrong: RDC 11.6(1)
+    // cites "Rule 9.56" for the out-of-DIFC acknowledgment period when the operative rule is 9.57, and RDC
+    // 16.10(1) cites "Rule 9.57" for the out-of-jurisdiction DEFENCE period when the operative rule is 9.58
+    // (45 days, or 28). Recorded here rather than corrected: this corpus does not get to renumber another
+    // court's rulebook, but it can stop a reader concluding our citation is the broken one.
     titleEn:
-      "An acknowledgment of service must be filed within 14 days of service of the claim form (28 days if served outside the DIFC or Dubai)",
+      "An acknowledgment of service must be filed within 14 days of service of the claim form (28 days if served outside the DIFC or Dubai) — this is the general rule, and a probate claim has its own, longer period",
     titleAr:
-      "يجب تقديم الإقرار باستلام صحيفة الدعوى خلال أربعة عشر يومًا من إعلانها (وثمانية وعشرين يومًا إذا تم الإعلان خارج المركز أو خارج دبي)",
-    citation: "Rules of the DIFC Courts, RDC 11.5 (and RDC 9.57 for service out of the DIFC or Dubai)",
+      "يجب تقديم الإقرار باستلام صحيفة الدعوى خلال أربعة عشر يومًا من إعلانها (وثمانية وعشرين يومًا إذا تم الإعلان خارج المركز أو خارج دبي)، وهذه هي القاعدة العامة، ولدعاوى تصفية التركات ميعادها الأطول الخاص بها",
+    citation:
+      "Rules of the DIFC Courts, RDC 11.5 (service out of the DIFC or Dubai: RDC 9.57; probate claims: RDC 55.4(2))",
     sourceUrl: "https://www.difccourts.ae/rules-decisions/rules/part-11",
     // The 28-day limb is RDC 9.57, which is in Part 9, not Part 11 — and 28 days rather than 14 is precisely
     // the case where a reader will want to see the rule for themselves before relying on the longer period.
@@ -570,6 +612,7 @@ const DIFC: readonly BuiltInRule[] = [
     key: "difc/f3",
     jurisdiction: "difc",
     category: "filing",
+    track: "difc_general",
     titleEn:
       "A defence must be filed within 28 days of service of the particulars of claim where an acknowledgment of service was filed, otherwise within 14 days",
     titleAr:
@@ -641,6 +684,138 @@ const DIFC: readonly BuiltInRule[] = [
     citation: "Rules of the DIFC Courts, RDC 9.31–9.33",
     sourceUrl: RDC_PART_9,
     period: null,
+    verification: "primary",
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  // PROBATE. Its own Part, its own periods, and until now no entry at all — so a probate defendant was
+  // being handed f2's general 14 days when the real figure is 28, and the same again on the defence.
+  // Both are read from RDC Part 55's own text.
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  {
+    key: "difc/f9",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_probate",
+    // TWO TRIGGERS, and which one applies is decided by the claim form rather than by the defendant: 55.4(2)
+    // (a) runs from service of the PARTICULARS where the claim form says particulars are to follow, and (b)
+    // from service of the CLAIM FORM in any other case. The engine takes one event date, so the title has to
+    // say which event the lawyer should be entering.
+    titleEn:
+      "In a probate claim the period for filing an acknowledgment of service is 28 days — running from service of the particulars of claim where the claim form states that particulars are to follow, and otherwise from service of the claim form",
+    titleAr:
+      "في دعاوى تصفية التركات يكون ميعاد إيداع الإقرار بالاستلام ثمانية وعشرين يومًا، تبدأ من تاريخ إعلان بيانات الدعوى إذا نصّت صحيفة الدعوى على أن البيانات ستُقدَّم لاحقًا، وإلا فمن تاريخ إعلان صحيفة الدعوى",
+    citation:
+      "Rules of the DIFC Courts, RDC 55.4(2)(a)–(b) (scope — 'probate claim' as defined by RDC 55.1(2)(a); no default judgment: RDC 55.11(1))",
+    sourceUrl: RDC_PART_55,
+    period: { value: 28, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "difc/f10",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_probate",
+    // The consequence of a single omitted phrase. RDC 55.4(3) applies rule 16.9 "as if the words 'under Part
+    // 11' were omitted from rule 16.9(2)" — and those three words are the condition that would otherwise
+    // shorten the defence to 14 days where no Part 11 acknowledgment was filed. Strike them and both limbs
+    // of a probate claim are 28, so probate is 28/28 where an ordinary claim is 28/14.
+    titleEn:
+      "In a probate claim the period for filing a defence is 28 days — RDC 55.4(3) applies the general defence rule as if the words 'under Part 11' were omitted, so the shorter 14-day limb never applies",
+    titleAr:
+      "في دعاوى تصفية التركات يكون ميعاد إيداع مذكرة الدفاع ثمانية وعشرين يومًا، إذ تُطبَّق القاعدة العامة للدفاع بعد حذف عبارة «بموجب الجزء 11»، فلا يسري الميعاد الأقصر البالغ أربعة عشر يومًا",
+    citation: "Rules of the DIFC Courts, RDC 55.4(3) read with RDC 16.9(2)",
+    sourceUrl: RDC_PART_55,
+    period: { value: 28, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "difc/f11",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_part8",
+    titleEn:
+      "Under the Part 8 alternative procedure the defendant must file an acknowledgment of service in Form P8/02 not more than 14 days after service of the claim form, and serve it on the claimant and any other party",
+    titleAr:
+      "في الإجراء البديل المنصوص عليه في الجزء 8 يجب على المدعى عليه أن يودع الإقرار بالاستلام على النموذج P8/02 خلال مدة لا تجاوز أربعة عشر يومًا من إعلان صحيفة الدعوى، وأن يعلنه إلى المدعي وإلى كل طرف آخر",
+    citation: "Rules of the DIFC Courts, RDC 8.13(1)–(2) (contents: RDC 8.14)",
+    sourceUrl: RDC_PART_8,
+    period: { value: 14, unit: "calendar_days" },
+    verification: "primary",
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  // APPEALS. The corpus had NO DIFC appeal period at all, so a lawyer asking the most common appellate
+  // question got nothing — or, worse, reached for the onshore 30 days from a neighbouring tab.
+  //
+  // ⚠️ Every citation here names the AMENDED part and its 25 May 2017 test. See RDC_PART_44_AMENDED above:
+  // the former part is still published and uses the same numbers for different rules, with a 14-day
+  // appellant's notice at 44.36.
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  {
+    key: "difc/f12",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_general",
+    // ⚠️ THE 21 DAYS IS A DEFAULT, NOT A FIXED LIMIT, and the distinction is the whole rule: 44.10(1) gives
+    // the lower Court the first word, and the 21 days in 44.10(2) applies only "where the lower Court makes
+    // no such direction". A calculator that presents 21 as the answer without saying so will be wrong
+    // whenever a direction was given — which is precisely the case a lawyer is least likely to re-check.
+    //
+    // 44.12 is stated here rather than as its own card because it is a qualification on THIS period, not a
+    // separate obligation: the parties cannot contract out of it, though 44.13 shows the Court itself may
+    // still extend on an application that explains the delay.
+    titleEn:
+      "Where the lower Court gives no direction, the appellant's notice must be filed within 21 days after the date of the decision — permission to appeal is required, and the parties may not agree to extend this time, though the Court may extend it on an application explaining the delay",
+    titleAr:
+      "إذا لم تُصدر محكمة أول درجة توجيهًا بمدة أخرى، وجب إيداع صحيفة الاستئناف خلال واحد وعشرين يومًا من تاريخ صدور القرار، ويلزم الإذن بالاستئناف، ولا يجوز للأطراف الاتفاق على مدّ هذا الميعاد، وإن جاز للمحكمة مدّه بناءً على طلب يوضّح سبب التأخير",
+    citation:
+      "Rules of the DIFC Courts, Part 44 (Amended Appeals — applying to judgments and orders issued on or after 25 May 2017), RDC 44.10(2) (permission required: RDC 44.5; no agreement to extend: RDC 44.12; application out of time: RDC 44.13)",
+    sourceUrl: RDC_PART_44_AMENDED,
+    period: { value: 21, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "difc/f13",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_general",
+    // The anchor is NOT service of the appellant's notice in the ordinary case. RDC 44.80 splits it: where
+    // permission is not required the clock starts on service of the appellant's notice (44.80(1)), but in
+    // "all other cases" — and permission is required for most DIFC appeals under 44.5 — it starts when the
+    // respondent RECEIVES the order giving permission (44.80(2)(a)). Same 21 days as f12, different event.
+    titleEn:
+      "Where the Court gives no direction, a respondent's notice must be filed within 21 days after the date fixed by RDC 44.80 — the date the respondent receives the order giving permission to appeal, or, where permission was not required, the date they were served with the appellant's notice",
+    titleAr:
+      "إذا لم تُصدر المحكمة توجيهًا بمدة أخرى، وجب إيداع مذكرة المستأنف ضده خلال واحد وعشرين يومًا من التاريخ المحدد في القاعدة 44.80، وهو تاريخ تسلّمه الأمر الصادر بالإذن بالاستئناف، أو تاريخ إعلانه بصحيفة الاستئناف إذا كان الإذن غير لازم",
+    citation:
+      "Rules of the DIFC Courts, Part 44 (Amended Appeals — applying to judgments and orders issued on or after 25 May 2017), RDC 44.79(2) read with RDC 44.80",
+    sourceUrl: RDC_PART_44_AMENDED,
+    period: { value: 21, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "difc/f14",
+    jurisdiction: "difc",
+    category: "filing",
+    track: "difc_sct",
+    // A different Part, a different period, and a filing location that catches people out: the notice goes
+    // in AT THE LOWER COURT, not at the appeal court. Part 53 governs appeals from the Small Claims
+    // Tribunal, so none of Part 44's periods apply here.
+    //
+    // ⚠️ DELIBERATELY NOT SHIPPED ALONGSIDE THIS: a respondent's period for an SCT appeal. Part 53 ends at
+    // 53.118 and contains none; 53.117(2)'s seven days describes what the Court usually directs, which is
+    // not a rule anyone can count on. Nor is there any Part 53 analogue of 44.12, so the no-agreement bar
+    // must not be carried across by analogy. Both are absences that were checked for, not gaps nobody
+    // looked at.
+    titleEn:
+      "On an appeal from the Small Claims Tribunal the appellant's notice must be filed at the lower court within 14 days after the date of the decision appealed — permission to appeal is required and is applied for in Form P53/02",
+    titleAr:
+      "في الاستئناف المرفوع عن أحكام محكمة الدعاوى الصغيرة تُودع صحيفة الاستئناف لدى المحكمة مصدرة القرار خلال أربعة عشر يومًا من تاريخ القرار المستأنف، ويلزم الإذن بالاستئناف ويُطلب على النموذج P53/02",
+    citation:
+      "Rules of the DIFC Courts, RDC 53.107 (permission: RDC 53.89 and RDC 53.91; reserved reasons: RDC 53.108)",
+    sourceUrl: RDC_PART_53,
+    period: { value: 14, unit: "calendar_days" },
     verification: "primary",
   },
 ];
@@ -1301,10 +1476,11 @@ const SHARJAH: readonly BuiltInRule[] = [
     key: "sharjah/s2",
     jurisdiction: "sharjah",
     category: "filing",
+    // Twin of dubai/d2 — see the note there for why the scope clause is load-bearing.
     titleEn:
-      "The defendant must file a memorandum of defence, with signed copies of their documents, within 10 working days of service of the claim",
+      "The defendant must file a memorandum of defence, with signed copies of their documents, within 10 working days of service of the claim — this is the general civil rule, and personal-status proceedings are governed by their own statute",
     titleAr:
-      "على المدعى عليه أن يودع مذكرة بدفاعه وصورًا من مستنداته موقعًا عليها منه خلال عشرة أيام عمل من تاريخ إعلانه بالدعوى",
+      "على المدعى عليه أن يودع مذكرة بدفاعه وصورًا من مستنداته موقعًا عليها منه خلال عشرة أيام عمل من تاريخ إعلانه بالدعوى، وهذه هي القاعدة العامة في المسائل المدنية، أما مسائل الأحوال الشخصية فيحكمها قانونها الخاص",
     citation: "Federal Decree-Law No. 42 of 2022 promulgating the Civil Procedure Law, Art. 48(2)",
     sourceUrl:
       "https://u.ae/en/information-and-services/justice-safety-and-the-law/litigation-procedures/civil-cases-",
