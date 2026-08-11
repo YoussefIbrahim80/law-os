@@ -108,6 +108,69 @@ export type Jurisdiction = "dubai" | "abudhabi" | "difc" | "adgm" | "sharjah" | 
 export type RuleCategory = "filing" | "procedural" | "service";
 export type PeriodUnit = "calendar_days" | "working_days" | "hours" | "months" | "years";
 
+/**
+ * The division, track or specialised centre WITHIN a court system whose procedure a rule states.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * WHY THIS EXISTS — the corpus was answering a question it had not been asked
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * `Jurisdiction` answers WHICH COURT. Until this field there was nothing that answered WHICH PART OF IT,
+ * and the two free-zone courts each run five or six procedural regimes that were all stored as one. The
+ * result was not a gap a reader could see. It was a single confident number standing in for five different
+ * ones:
+ *
+ *   · ADGM shipped "a defence must be filed within 28 days" citing r. 44(2). But r. 44(1) EXPRESSLY
+ *     disapplies the whole of rule 44 to the Small Claims, Employment and Real Property Divisions, and
+ *     r. 44(2)'s own tail excludes Fast Track cases "to which Rule 328 applies". So the 28 days is the
+ *     Commercial and Civil standard track and nothing else — while a short-term residential lease tenant
+ *     actually has 7 days (r. 338(2)) and an employment defendant 14 (r. 317(1)). The product was
+ *     overstating the time available by up to four times, in the direction that loses the client's right.
+ *   · DIFC shipped one acknowledgment-of-service period of 14 days citing RDC 11.5. A probate claim's is
+ *     28 (RDC 55.4(2)), and 55.4(3) carries that through to the defence as well.
+ *
+ * Neither entry was WRONG about the rule it cited. Both were wrong about the rule's REACH, and a closed
+ * picker offering one number per court makes "this is the only number" and "this is the number for the
+ * track we happen to have modelled" indistinguishable — the §0 COVERAGE canon, one level below the
+ * jurisdiction tabs.
+ *
+ * ⚠️ THE TRACK IS ALSO WRITTEN INTO THE RULE'S TITLE, DELIBERATELY, AND THAT IS NOT REDUNDANT WITH THIS
+ * FIELD. This field drives a badge and a filter, both of which live on a SCREEN. `titleEn`/`titleAr` are
+ * what `court_rule_calcs.rule_title` and `case_deadlines.title` copy, and those rows outlive every screen
+ * that made them — a deadline attached to a matter from the ADGM Employment rule has to say Employment on
+ * the row, or in six months it is an unattributed 14-day date sitting beside a 28-day one with nothing to
+ * tell them apart. Provenance must survive to the point of commitment (the §3 canon); a badge does not
+ * travel and a title does.
+ *
+ * Null for every onshore Civil Procedure Law rule, and that is the honest value rather than a placeholder:
+ * the CPL does not divide its periods by track, so there is no division to name.
+ */
+export type RuleTrack =
+  /** ADGM Commercial and Civil Division, standard track (ADGM CPR 2016, Part 8; r. 44 applies). */
+  | "adgm_commercial_civil"
+  /** ADGM Fast Track — inside the Commercial and Civil Division but with its own answer period (r. 328). */
+  | "adgm_fast_track"
+  /** ADGM Small Claims Division (Part 37; claims of US$100,000 or less, employment excluded). */
+  | "adgm_small_claims"
+  /** ADGM Employment Division (Part 38). */
+  | "adgm_employment"
+  /** ADGM Real Property Division (Part 41), including short-term residential lease claims. */
+  | "adgm_real_property"
+  /** DIFC Courts, ordinary Part 7 claim in the Court of First Instance. */
+  | "difc_general"
+  /** DIFC probate claims, as defined by RDC 55.1(2)(a) — NOT everything in Part 55. */
+  | "difc_probate"
+  /** DIFC Part 8 alternative procedure (no substantial dispute of fact). */
+  | "difc_part8"
+  /** DIFC Small Claims Tribunal, whose appeal route is Part 53 and not Part 44. */
+  | "difc_sct"
+  /**
+   * Dubai Rental Disputes Settlement Centre. A track rather than a jurisdiction on purpose: the Centre is
+   * attached to the Dubai Land Department and is NOT part of the Dubai Courts, but a lawyer looking for it
+   * looks under Dubai, and giving it its own tab would say the emirate has two judiciaries. The taxonomy
+   * problem here is division, not emirate.
+   */
+  | "dubai_rdsc";
+
 /** Tab order, and the closed set 00031's CHECK constraint mirrors. */
 export const JURISDICTIONS: readonly Jurisdiction[] = [
   "dubai",
@@ -121,6 +184,31 @@ export const JURISDICTIONS: readonly Jurisdiction[] = [
 /** Section order within a jurisdiction. */
 export const RULE_CATEGORIES: readonly RuleCategory[] = ["filing", "procedural", "service"] as const;
 
+/**
+ * Every track, in the order the filter offers them, grouped by the court system that has them.
+ *
+ * A closed set with a nameable external authority behind it, which is what the COVERAGE canon asks for: the
+ * ADGM values are the Divisions the ADGM Court Procedure Rules 2016 themselves constitute (Parts 37, 38, 41
+ * and the Fast Track of Part 33), the DIFC values are the RDC's own procedural routes, and `dubai_rdsc` is
+ * the Centre established by Dubai Decree No. 26 of 2013. None of them is a product invention, so none of
+ * them needs the "we made this set up" disclosure that an invented taxonomy would.
+ *
+ * ⚠️ It is NOT a claim that these are all the tracks each court has — only that these are the ones the
+ * corpus states a rule for. That distinction is what the scope line beside the picker exists to carry.
+ */
+export const RULE_TRACKS: readonly RuleTrack[] = [
+  "adgm_commercial_civil",
+  "adgm_fast_track",
+  "adgm_small_claims",
+  "adgm_employment",
+  "adgm_real_property",
+  "difc_general",
+  "difc_probate",
+  "difc_part8",
+  "difc_sct",
+  "dubai_rdsc",
+] as const;
+
 export interface BuiltInRule {
   /** Stable identity, `<jurisdiction>/<localId>`. Used as the calc-history key and half the deadline
    *  source key, so it must never be reused for a different rule. It contains a slash, which a UUID cannot,
@@ -128,6 +216,12 @@ export interface BuiltInRule {
   key: string;
   jurisdiction: Jurisdiction;
   category: RuleCategory;
+  /**
+   * The division or track this rule's period belongs to, where the court has more than one and they differ.
+   * Absent for every onshore Civil Procedure Law rule, because the CPL does not divide its periods that way.
+   * See `RuleTrack` for why an absent value here is a fact and not a gap.
+   */
+  track?: RuleTrack;
   titleEn: string;
   titleAr: string;
   /** The citation as it should be shipped, in full. */
@@ -597,11 +691,44 @@ const ADGM: readonly BuiltInRule[] = [
     key: "adgm/g2",
     jurisdiction: "adgm",
     category: "filing",
+    track: "adgm_commercial_civil",
+    // ⚠️ THE PARENTHETICAL THAT USED TO END THIS TITLE — "(7 days in Small Claims, 21 on the Fast Track)" —
+    // IS GONE, AND ITS REMOVAL IS THE POINT OF THIS ENTRY, NOT A TIDY-UP. Two of the five other periods were
+    // named there; three were not, and the ones that were had no rule of their own to calculate from. A
+    // parenthetical is not a rule: the badge said 28, the calculator computed 28, and `Add to case` wrote 28
+    // onto the matter no matter which Division the lawyer was actually in. Each of the five now has its own
+    // entry (g7–g11), so the corpus states them where they can be computed rather than mentioned where they
+    // cannot.
+    //
+    // The remaining scope words are load-bearing and must not be trimmed back into a bare statement of the
+    // period. r. 44(1) disapplies the WHOLE of rule 44 to the Small Claims, Employment and Real Property
+    // Divisions (naming Parts 37, 38 and 41), r. 35(1) carries a parallel disapplication that additionally
+    // names Part 40, and r. 44(2)'s own tail excludes a Fast Track claim "to which Rule 328 applies". So 28
+    // days is the Commercial and Civil standard track and nothing else.
     titleEn:
-      "A defence must be filed and served within 28 days of service of the claim in the Commercial and Civil Division (7 days in Small Claims, 21 on the Fast Track)",
+      "In the Commercial and Civil Division a defence must be filed and served within 28 days of service of the claim — the period does not apply to the Small Claims, Employment or Real Property Divisions, nor to a Fast Track claim, each of which has its own",
     titleAr:
-      "يجب تقديم مذكرة الدفاع وإعلانها خلال ثمانية وعشرين يومًا من إعلان الدعوى أمام دائرة المنازعات التجارية والمدنية (وسبعة أيام في دائرة الدعاوى الصغيرة، وواحد وعشرين يومًا في المسار السريع)",
-    citation: "ADGM Court Procedure Rules 2016, r. 44(2), read with r. 35(3) and r. 37(2)",
+      "أمام دائرة المنازعات التجارية والمدنية يجب تقديم مذكرة الدفاع وإعلانها خلال ثمانية وعشرين يومًا من إعلان الدعوى، ولا يسري هذا الميعاد على دائرة الدعاوى الصغيرة أو دائرة المنازعات العمالية أو دائرة المنازعات العقارية ولا على دعاوى المسار السريع، ولكلٍّ منها ميعادها الخاص",
+    // ⚠️ CITATION CORRECTED IN THE OPPOSITE DIRECTION TO THE ONE THE FOLLOW-UP BRIEF PRESCRIBED, and the
+    // correction is recorded rather than quietly applied because the brief was confident and wrong.
+    //
+    // It said this entry's pointers to r. 35(3) and r. 37(2) were both wrong and that the right authorities
+    // were r. 311(1) and r. 328(1). A re-read of rule 35 in the Rules' own text says otherwise: r. 35 is
+    // headed "Answering a claim", the 28-day text genuinely sits at paragraph (3) — not (2) or (4) — and
+    // limb (c) names "a defence, together with any counterclaim, if the defendant disputes the whole of the
+    // claim" expressly. r. 35(3) was right all along and stays.
+    //
+    // r. 37(2) really is wrong, but for a different reason than the brief gave, and the reason matters more
+    // than the fix: r. 37 is headed "Period for filing and serving acknowledgment of service" and sets 14
+    // days. Citing it for a DEFENCE period is a category error, not a numbering slip — it points a reader at
+    // a real rule about a different document. It is dropped here and now has its own entry at g12, where it
+    // is true.
+    //
+    // r. 311(1) and r. 328(1) were never authorities for THIS period. They are the Small Claims and Fast
+    // Track periods, which is why they now carry g7 and g8 instead of being appended to a citation for a
+    // rule they do not govern.
+    citation:
+      "ADGM Court Procedure Rules 2016, r. 44(2) read with r. 35(3) (scope of the period: r. 44(1), r. 35(1))",
     sourceUrl: ADGM_CPR_2016,
     period: { value: 28, unit: "calendar_days" },
     verification: "primary",
@@ -610,11 +737,27 @@ const ADGM: readonly BuiltInRule[] = [
     key: "adgm/g3",
     jurisdiction: "adgm",
     category: "filing",
+    // ⚠️ THIS ENTRY USED TO CARRY THREE PERIODS IN ONE PARENTHETICAL AND COULD CALCULATE ONLY THE FIRST, and
+    // one of the three was not even this rule. "(7 days for a case-management or interim order; 14 days from
+    // the Small Claims Division)" mixed r. 206(2)(a) — a real limb of this rule — with r. 205(6), which is an
+    // appeal to a DIFFERENT COURT: r. 205(1) sends a Small Claims or short-term-lease appeal to the Commercial
+    // and Civil Division of the Court of First Instance, not to the Court of Appeal, and r. 205(3) bars any
+    // onward appeal to the Court of Appeal at all. Rule 206's own title says so too, excluding both categories
+    // in terms. So the parenthetical named the right number beside the wrong forum.
+    //
+    // 🔴 AND IT WAS MISSING A LIMB THE RE-READ FOUND: r. 206(2)(b) gives only 10 days where the order refuses
+    // permission to apply for JUDICIAL REVIEW. A two-limb model silently hands that appellant 21 days — an
+    // overstatement of eleven days, in the direction that loses the right. It is now g14.
+    //
+    // Each limb is now its own entry so each can be computed: g13 (7 days, case management or interim), g14
+    // (10 days, judicial review), g15 (7 days, renewed application after refusal, r. 206(4)) and g16/g17 for
+    // the r. 205 route. This entry keeps r. 206(2)(c), the residual "in any other case".
     titleEn:
-      "Permission to appeal to the Court of Appeal must be applied for within 21 days of the order appealed (7 days for a case-management or interim order; 14 days from the Small Claims Division)",
+      "Permission to appeal to the Court of Appeal must be applied for within 21 days after the date the order or judgment was made, in any case other than a case-management or interim order or a refusal of permission to apply for judicial review — this route does not run from the Small Claims Division or from a short-term residential lease claim",
     titleAr:
-      "يجب تقديم طلب الإذن بالاستئناف أمام محكمة الاستئناف خلال واحد وعشرين يومًا من تاريخ الأمر المستأنف (وسبعة أيام بالنسبة لأوامر إدارة الدعوى والأوامر الوقتية، وأربعة عشر يومًا من دائرة الدعاوى الصغيرة)",
-    citation: "ADGM Court Procedure Rules 2016, r. 206(2)(c); see also r. 206(2)(a)–(b), r. 206(4), r. 205(6)",
+      "يجب تقديم طلب الإذن بالاستئناف أمام محكمة الاستئناف خلال واحد وعشرين يومًا من تاريخ صدور الأمر أو الحكم، وذلك في غير أوامر إدارة الدعوى والأوامر الوقتية وغير رفض الإذن بطلب المراجعة القضائية، ولا يسري هذا الطريق على أحكام دائرة الدعاوى الصغيرة ولا على دعاوى الإيجار السكني قصير الأجل",
+    citation:
+      "ADGM Court Procedure Rules 2016, r. 206(2)(c) (permission always required: r. 206(1); where order and judgment differ in date: r. 206(3); excluded appeals: r. 205)",
     sourceUrl: ADGM_CPR_2016,
     period: { value: 21, unit: "calendar_days" },
     verification: "primary",
@@ -673,6 +816,192 @@ const ADGM: readonly BuiltInRule[] = [
     // exactly the fabrication this corpus was rewritten to remove. Add it only once it has been fetched.
     extraSources: [ADGM_CPR_2016_SOURCE],
     period: null,
+    verification: "primary",
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  // THE FIVE RESPONSE PERIODS THE CORPUS DID NOT HAVE, plus the acknowledgment of service.
+  //
+  // Until these existed the product answered "how long do I have to respond at ADGM?" with a single
+  // number — 28 days, from g2 — for every defendant in every Division. r. 44(1) disapplies that period to
+  // three of them outright and r. 44(2) excludes the Fast Track, so the true answer ranges from 7 days to
+  // 28 and the shipped one was the longest. For a short-term residential lease tenant it overstated the
+  // time available FOURFOLD.
+  //
+  // Every period below was read from the Rules' own text in the 17 October 2025 re-issue. All of them run
+  // from SERVICE on the defendant, and all are clear days under r. 6(1).
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  {
+    key: "adgm/g7",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_small_claims",
+    titleEn:
+      "In the Small Claims Division a defendant must respond within 7 days after being served with the claim — by an admission, a defence with any counterclaim, or an application disputing the Court's jurisdiction",
+    titleAr:
+      "أمام دائرة الدعاوى الصغيرة يجب على المدعى عليه أن يردّ خلال سبعة أيام من إعلانه بالدعوى، إما بإقرار بالمسؤولية أو بمذكرة دفاع مع أي دعوى مقابلة أو بطلب المنازعة في اختصاص المحكمة",
+    citation: "ADGM Court Procedure Rules 2016, r. 311(1) (counterclaims: r. 311(2))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 7, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g8",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_fast_track",
+    titleEn:
+      "In a case placed on the Fast Track a defendant must file and serve an answer within 21 days after being served with the claim form",
+    titleAr:
+      "في الدعوى المحالة إلى المسار السريع يجب على المدعى عليه أن يودع ردّه ويعلنه خلال واحد وعشرين يومًا من إعلانه بصحيفة الدعوى",
+    citation: "ADGM Court Procedure Rules 2016, r. 328(1)",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 21, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g9",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_employment",
+    titleEn:
+      "In the Employment Division a defendant must respond within 14 days after being served with the claim — by an admission, a defence with any counterclaim, or an application disputing the Court's jurisdiction",
+    titleAr:
+      "أمام دائرة المنازعات العمالية يجب على المدعى عليه أن يردّ خلال أربعة عشر يومًا من إعلانه بالدعوى، إما بإقرار بالمسؤولية أو بمذكرة دفاع مع أي دعوى مقابلة أو بطلب المنازعة في اختصاص المحكمة",
+    citation: "ADGM Court Procedure Rules 2016, r. 317(1) (counterclaims: r. 317(2))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 14, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g10",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_real_property",
+    titleEn:
+      "In the Real Property Division a defendant must respond within 21 days after being served with the claim — but a short-term residential lease claim has its own, shorter period",
+    titleAr:
+      "أمام دائرة المنازعات العقارية يجب على المدعى عليه أن يردّ خلال واحد وعشرين يومًا من إعلانه بالدعوى، على أن لدعاوى الإيجار السكني قصير الأجل ميعادًا أقصر خاصًّا بها",
+    citation: "ADGM Court Procedure Rules 2016, r. 338(1) (short-term residential leases: r. 338(2))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 21, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g11",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_real_property",
+    // The shortest response period at ADGM, and the one the old single-figure entry overstated by three
+    // weeks. r. 338(3) lets the parties agree — or the defendant ask the Court — for up to 7 more days, and
+    // anything beyond that needs an application under r. 338(4); an extension that is available on request
+    // is not the same as time you already have, so the period stays 7 and the extension is stated in words.
+    titleEn:
+      "In a short-term residential lease claim in the Real Property Division a defendant must respond within 7 days after being served — the parties may agree, or the defendant may ask the Court, to extend this by up to 7 further days, and anything beyond that needs an application",
+    titleAr:
+      "في دعوى الإيجار السكني قصير الأجل أمام دائرة المنازعات العقارية يجب على المدعى عليه أن يردّ خلال سبعة أيام من إعلانه بالدعوى، ويجوز للأطراف الاتفاق على مدّ الميعاد سبعة أيام أخرى على الأكثر أو أن يطلب المدعى عليه ذلك من المحكمة، وما جاوز ذلك لا يكون إلا بطلب يُقدَّم إليها",
+    citation: "ADGM Court Procedure Rules 2016, r. 338(2) (extensions: r. 338(3)–(4))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 7, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g12",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_commercial_civil",
+    // This is the rule g2 used to cite for a DEFENCE period. It is a real rule about a real document, and
+    // now it sits where it is true. r. 37(1) excludes a claim the claimant proposes for the Fast Track.
+    titleEn:
+      "An acknowledgment of service must be filed and served within 14 days after service of the claim form — this does not apply to a claim the claimant proposes in the claim form for allocation to the Fast Track",
+    titleAr:
+      "يجب إيداع الإقرار باستلام صحيفة الدعوى وإعلانه خلال أربعة عشر يومًا من تاريخ إعلان الصحيفة، ولا يسري ذلك على الدعوى التي يقترح المدعي في صحيفتها إحالتها إلى المسار السريع",
+    citation: "ADGM Court Procedure Rules 2016, r. 37(2) (scope: r. 37(1))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 14, unit: "calendar_days" },
+    verification: "primary",
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  // THE APPEAL LIMBS. g3 keeps r. 206(2)(c); these are the ones it could only mention.
+  // ⚠️ ANCHORS DIFFER AND THE DIFFERENCE IS NOT DECORATIVE. r. 206(2) runs from the date the order or
+  // judgment was MADE, r. 206(4) from the date of the REFUSAL, r. 205(6) from the date of the JUDGMENT,
+  // and r. 205(8) from SERVICE of the notice of appeal. Two of these are 14 days and 7 days twice over, so
+  // the number alone does not identify the rule and a reader who matches on it will pick the wrong anchor.
+  // ───────────────────────────────────────────────────────────────────────────────────────────────
+  {
+    key: "adgm/g13",
+    jurisdiction: "adgm",
+    category: "filing",
+    titleEn:
+      "Where the appeal is against a case-management or interim order, permission to appeal to the Court of Appeal must be applied for within 7 days of the date when the order was made",
+    titleAr:
+      "إذا كان الاستئناف موجَّهًا إلى أمر من أوامر إدارة الدعوى أو إلى أمر وقتي، وجب تقديم طلب الإذن بالاستئناف أمام محكمة الاستئناف خلال سبعة أيام من تاريخ صدور الأمر",
+    citation: "ADGM Court Procedure Rules 2016, r. 206(2)(a)",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 7, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g14",
+    jurisdiction: "adgm",
+    category: "filing",
+    // 🔴 THE LIMB NOBODY HAD. A two-limb model routes this appellant to r. 206(2)(c)'s residual 21 days.
+    titleEn:
+      "Where the order refuses permission to apply for judicial review, permission to appeal to the Court of Appeal must be applied for within 10 days of the date when that order was made",
+    titleAr:
+      "إذا كان الأمر صادرًا برفض الإذن بطلب المراجعة القضائية، وجب تقديم طلب الإذن بالاستئناف أمام محكمة الاستئناف خلال عشرة أيام من تاريخ صدور ذلك الأمر",
+    citation: "ADGM Court Procedure Rules 2016, r. 206(2)(b)",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 10, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g15",
+    jurisdiction: "adgm",
+    category: "filing",
+    titleEn:
+      "Where the Court of First Instance refuses permission to appeal, the application may be renewed to the Court of Appeal within 7 days of the date of the refusal",
+    titleAr:
+      "إذا رفضت محكمة أول درجة الإذن بالاستئناف جاز تجديد الطلب أمام محكمة الاستئناف خلال سبعة أيام من تاريخ الرفض",
+    citation: "ADGM Court Procedure Rules 2016, r. 206(4)",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 7, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g16",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_small_claims",
+    // The rule the old g3 parenthetical named beside the wrong court. Three restrictions travel with the
+    // period and all three change what a lawyer would do, so all three are in the title rather than the
+    // citation: the appeal goes to the Commercial and Civil Division (205(1), "only by notice of appeal"),
+    // it lies on a question of law alone (205(4)), and nothing goes on to the Court of Appeal (205(3)).
+    // r. 205(5) also bars any appeal at all against a case-management or interim order in these claims.
+    titleEn:
+      "An appeal from a final judgment of the Small Claims Division, or on a short-term residential lease claim in the Real Property Division, lies only to the Commercial and Civil Division and only on a question of law — the notice of appeal must be filed and served within 14 days of the date of the judgment, and no further appeal lies to the Court of Appeal",
+    titleAr:
+      "لا يكون الطعن في الحكم النهائي الصادر من دائرة الدعاوى الصغيرة أو في دعوى إيجار سكني قصير الأجل أمام دائرة المنازعات العقارية إلا أمام دائرة المنازعات التجارية والمدنية وفي مسألة قانونية وحدها، وتُودع صحيفة الاستئناف وتُعلن خلال أربعة عشر يومًا من تاريخ الحكم، ولا يجوز الطعن بعد ذلك أمام محكمة الاستئناف",
+    citation:
+      "ADGM Court Procedure Rules 2016, r. 205(6) (forum: r. 205(1); question of law only: r. 205(4); no onward appeal: r. 205(3); interim orders not appealable: r. 205(5))",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 14, unit: "calendar_days" },
+    verification: "primary",
+  },
+  {
+    key: "adgm/g17",
+    jurisdiction: "adgm",
+    category: "filing",
+    track: "adgm_small_claims",
+    // Same integer as g16, different anchor — see the ⚠️ above. This one runs from service of the notice.
+    titleEn:
+      "A party who wishes to respond to a notice of appeal to the Commercial and Civil Division must file and serve a written response within 14 days of service of that notice",
+    titleAr:
+      "على من يرغب في الرد على صحيفة الاستئناف المرفوعة أمام دائرة المنازعات التجارية والمدنية أن يودع ردًّا مكتوبًا ويعلنه إلى باقي الخصوم خلال أربعة عشر يومًا من تاريخ إعلانه بالصحيفة",
+    citation: "ADGM Court Procedure Rules 2016, r. 205(8)",
+    sourceUrl: ADGM_CPR_2016,
+    period: { value: 14, unit: "calendar_days" },
     verification: "primary",
   },
 ];

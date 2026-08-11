@@ -198,11 +198,23 @@ export interface CourtCalendar {
    * This is not a refinement anyone would guess — it is written into both free-zone rulebooks, and in the
    * same terms. RDC 2.13/2.14: a period of 5 days or less excludes non-business days, a period of 6 days or
    * more counts "both normal working days in the DIFC and non-working days". ADGM Court Procedure Rules 2016
-   * r. 6(2) is the same rule in the same terms — a specified period of 5 days or less does not count a
-   * Saturday, Sunday or public holiday — and r. 2(f) defines a business day as any day other than those
-   * three, which is exactly the `weekend` array plus the holiday table below. Friday is therefore counted at
-   * ADGM even though it is a half day there. Without this rule a 3-day DIFC period computed in plain calendar
-   * days can land on a weekend and come out one or two days short of the real limit.
+   * r. 6(2) is the same rule in the same terms, and it names the days itself rather than through a defined
+   * term: "Where the specified period is 5 days or less and includes a Saturday, Sunday or a public holiday,
+   * that day does not count." That is exactly the `weekend` array plus the holiday table below. Friday is
+   * therefore counted at ADGM even though it is a half day there. Without this rule a 3-day DIFC period
+   * computed in plain calendar days can land on a weekend and come out one or two days short of the real
+   * limit.
+   *
+   * ⚠️ THIS PASSAGE USED TO CITE "r. 2(f)" FOR THE BUSINESS-DAY DEFINITION. THERE IS NO SUCH PARAGRAPH.
+   * Rule 2 is "Scope and objective" and runs (1)–(4) with no lettered sub-paragraphs; the definition is at
+   * r. 3(1)(f) ("'business day' means any day other than a Saturday, Sunday or a public holiday"), inside
+   * rule 3's "In these Rules –" list. Corrected in place rather than swapped, because the citation was wrong
+   * in a way that reads as right: a rule number of plausible shape, in the correct instrument, pointing at a
+   * definition that genuinely exists somewhere else in it. The engine's BEHAVIOUR was never affected — and
+   * could not have been, because r. 6(2) does not depend on the defined term at all. `business day` occurs
+   * exactly once in the whole 125-page instrument, in its own definition, and is never used operationally;
+   * `working day` occurs zero times. So r. 3(1)(f) is corroboration for what `weekend` holds, not the
+   * provision the arithmetic runs on.
    */
   shortPeriodWorkingDaysMax: number;
   /**
