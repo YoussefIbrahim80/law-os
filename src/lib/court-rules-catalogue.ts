@@ -192,6 +192,40 @@ export type Subject =
 export type PeriodUnit = "calendar_days" | "working_days" | "hours" | "months" | "years";
 
 /**
+ * WHY a rule that plainly contains a number still has `period: null`.
+ *
+ * 22 of the original 46 entries already carried `period: null`, and the UI correctly hides Calculate and
+ * Add-to-case on them. But those were REQUIREMENTS — "Arabic is the language of the courts" — where the
+ * absence of a period is self-evident from reading the rule. The personal-status statute is full of a
+ * different thing: provisions that state a number a lawyer can see, which this engine nevertheless must not
+ * count. Rendered with no explanation they look identical to the requirement cards, so the reader concludes
+ * we simply did not get round to it and reaches for a calculator elsewhere.
+ *
+ * 🔴 THE MOST IMPORTANT MEMBER IS `court_set_ceiling`, and it is the one a numbers-only build gets wrong.
+ * Arts. 72, 76(1), 77, 79(1), 151(2), 187(2) and 69(3) of Federal Decree-Law No. 41 of 2024 read
+ * "لا تزيد على" / "على ألا يزيد الأجل على" — not exceeding. They cap a period the COURT sets; they do not
+ * start one. There is no triggering event to count from, so "30 days from X" is not a shorter way of saying
+ * it, it is a different and false claim — and it would be rendered with a countdown badge and an Add-to-case
+ * button beside it. Roughly half the computable-looking periods in that statute are these.
+ *
+ * The distinction is invisible in a summary and obvious in the text, which is exactly why it has to be a
+ * field rather than a note: a field is something the next person adding a rule has to answer.
+ */
+export type NotComputableReason =
+  /** "Not exceeding N" — a cap on a period the COURT fixes, with no event to count from. */
+  | "court_set_ceiling"
+  /** Measured in lunar (Hijri) months, which are not this engine's fixed 30-day Gregorian months. */
+  | "lunar"
+  /** More than one unit at once ("four months and ten days"), which a single {value, unit} cannot hold. */
+  | "composite"
+  /** Counts BACKWARDS from a later event — a look-back bar, or a deadline anchored before a hearing. */
+  | "counts_backward"
+  /** A minimum interval that must ELAPSE before something may be done: the opposite of a deadline. */
+  | "minimum_interval"
+  /** A cumulative allowance across a rolling year rather than a single period. */
+  | "annual_quota";
+
+/**
  * The division, track or specialised centre WITHIN a court system whose procedure a rule states.
  *
  * ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -374,6 +408,14 @@ export interface BuiltInRule {
   extraSources?: { url: string; label: string }[];
   /** Null when the rule is a requirement rather than a time limit — which is most of them. */
   period: { value: number; unit: PeriodUnit } | null;
+  /**
+   * Set ONLY when the rule states a number this engine must not count, and `period` is therefore null.
+   * Distinguishes "this provision imposes no time limit" from "this provision imposes one we cannot
+   * represent" — see `NotComputableReason`. `court-rules.check.mts` asserts the pairing, because a
+   * `notComputable` beside a non-null `period` would render a countdown under a caveat saying there is
+   * none, and a lunar period silently counted as 30-day months is the single worst outcome available here.
+   */
+  notComputable?: NotComputableReason;
   verification: "primary" | "secondary" | "unverified";
 }
 
@@ -1920,6 +1962,366 @@ const RAK: readonly BuiltInRule[] = [
   },
 ];
 
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════
+// PERSONAL STATUS — Federal Decree-Law No. 41 of 2024
+//
+// The subject axis's first real occupant, and the reason 00040 shipped ahead of it.
+//
+// There is NO separate Sharia court system to add a tab for. Personal-status matters are heard by
+// specialised courts and chambers INSIDE the courts already covered — Dubai's Personal Status Court is one
+// of its specialised primary courts, ADJD has personal-status chambers, the federal courts have
+// personal-status circuits. What personal status has is not a forum of its own but a STATUTE of its own:
+// FDL 41/2024, in force 15 April 2025, replacing Federal Law No. 28 of 2005. Its promulgating Article Two
+// applies the Civil Procedure Law only "to matters not specifically stated" in it, so where 41/2024 speaks
+// it DISPLACES the CPL. These are genuinely different rules, not aliases of ones already shipped.
+//
+// ⚠️ EVERY ENTRY BELOW IS `secondary`, AND NOT BECAUSE THE READING IS SHAKY. uaelegislation.gov.ae returns
+// 403 domain-wide to every client tried, so the statute was read through web.archive.org captures OF THE
+// OFFICIAL URLs — the official text, reached through a mirror. That is exactly what `secondary` is for: the
+// words are the instrument's own, and the chain of custody is not. Anyone with direct access should
+// re-source these and promote them.
+//
+// ✅ Art. 2 settles the unit question for the whole statute: "The Gregorian calendar shall be adopted for
+// the durations mentioned in this Law unless otherwise stated." There are exactly TWO carve-outs, Arts. 84
+// and 86, and both are below as non-computable cards. So every day-period here is a Gregorian calendar day
+// and none needs the lunar caveat.
+//
+// ✅ The sweep is complete rather than a sample: Arts. 188–255 contain zero occurrences of day, month, year,
+// week or hour, so Art. 187 is the last computable period in a 255-article statute.
+//
+// 🔴 NOT SHIPPED, each for a stated reason:
+//   · Any family-guidance or mandatory pre-litigation clock. Art. 8 is discretionary ("may") and carries no
+//     duration anywhere in the statute; Federal Judicial Council Resolution 67/2025 exists but its operative
+//     text is published nowhere reachable, and u.ae calls the stage mandatory while Art. 8 does not. This is
+//     the highest fabrication risk on the whole axis and the corpus ships no number for it.
+//   · Non-Muslim civil personal status (FDL 41/2022). Article Four of 41/2024's issuing decree expressly
+//     replaces ONLY Federal Law No. 28 of 2005 — the string "2022" does not appear in it — and 41/2022 was
+//     still listed Active on the official portal as recently as a February 2026 capture. So the two appear to
+//     coexist rather than one having repealed the other, which is the opposite of what was assumed. But its
+//     status TODAY could not be confirmed, and a personal-status track for non-Muslims is a different corpus
+//     rather than a few more rows.
+//   · Criminal, labour, tax, juvenile and military procedure. None was sourceable from an official text.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/** The archived capture of the official Arabic text — authoritative for UAE federal law. */
+const FDL_41_2024_AR =
+  "https://web.archive.org/web/20260306022922id_/https://uaelegislation.gov.ae/ar/legislations/2770/download";
+
+/**
+ * The official English translation, offered as a second source and NOT as the operative text.
+ *
+ * ⚠️ It contains at least one substantive defect: promulgating Article Five drops "من اليوم التالي" (from
+ * the day following), which is a one-day error in the commencement rule. The Arabic prevails, and the
+ * official effective date of 15 April 2025 proves the Arabic reading. Offered because a reader who cannot
+ * read Arabic is better served by a flawed translation they can check against the original than by nothing.
+ */
+const FDL_41_2024_EN_SOURCE: { url: string; label: string } = {
+  url: "https://web.archive.org/web/20250708053948id_/https://uaelegislation.gov.ae/en/legislations/2770/download",
+  label:
+    "Federal Decree-Law No. 41 of 2024 — official English translation (archived; Art. Five omits 'the day following')",
+};
+
+/**
+ * The onshore forums a federal statute reaches. NOT the free zones: DIFC and ADGM have no personal-status
+ * jurisdiction, and listing them would be the same error in reverse as omitting Ras Al Khaimah.
+ */
+const ONSHORE_FORUMS: readonly Jurisdiction[] = ["dubai", "abudhabi", "sharjah", "rak", "federal"] as const;
+
+/** A federal provision that reads identically in every onshore forum, stated once. */
+type FederalRuleTemplate = Omit<BuiltInRule, "key" | "jurisdiction"> & { localId: string };
+
+/**
+ * Expand one federal provision into a per-forum entry for each onshore court system.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * WHY THIS EXISTS, AND WHY IT IS NOT APPLIED TO THE RULES ABOVE
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * The corpus has no concept of "a federal rule applying in every onshore forum", so the CPL provisions it
+ * already carries are duplicated by hand: Art. 161 appears three times, Art. 48(2) twice, Art. 46(1) twice
+ * — and `abudhabi/a2` carries a comment BEGGING future editors to keep its wording in step with `dubai/d17`,
+ * which is an invariant enforced by hope. Thirteen personal-status provisions across five onshore forums
+ * would have added sixty-five more hand-maintained copies of that problem.
+ *
+ * So: one source definition, expanded at module load. The page, the engine, the check script and the
+ * database all still see exactly one jurisdiction per rule, because the expansion produces ordinary
+ * `BuiltInRule` objects with their own stable per-forum keys (`dubai/ps1`, `abudhabi/ps1`, …). Nothing
+ * downstream needs to know this happened.
+ *
+ * ⚠️ THE EXISTING DUPLICATES ARE DELIBERATELY LEFT ALONE. Collapsing `dubai/d1`, `abudhabi/a1` and
+ * `sharjah/s1` into one template would be strictly better code and would silently break live data: a rule's
+ * key is its IDENTITY, written into `court_rule_calcs.builtin_rule_key` and into the `source_key` of every
+ * `case_deadlines` row ever attached from it. Rewriting those keys would orphan real deadlines sitting on
+ * real matters. The asymmetry — old rules hand-written, new ones generated — is the honest cost of having
+ * shipped first, and it is cheaper than the alternative.
+ */
+function expandOnshore(t: FederalRuleTemplate): BuiltInRule[] {
+  const { localId, ...rest } = t;
+  return ONSHORE_FORUMS.map((jurisdiction) => ({
+    ...rest,
+    key: `${jurisdiction}/${localId}`,
+    jurisdiction,
+  }));
+}
+
+/** Shared by every personal-status entry, so no single one can drift on the fields that identify the axis. */
+const PS_COMMON = {
+  subject: "personal_status",
+  sourceUrl: FDL_41_2024_AR,
+  extraSources: [FDL_41_2024_EN_SOURCE],
+  verification: "secondary",
+} satisfies Partial<FederalRuleTemplate>;
+
+/** The periods that genuinely run from an event and can be counted. */
+const PERSONAL_STATUS_COMPUTABLE: readonly FederalRuleTemplate[] = [
+  {
+    ...PS_COMMON,
+    localId: "ps1",
+    category: "filing",
+    titleEn:
+      "An order made on a petition may be challenged by grievance within one week — running from the day after it was issued where it was made in the party's presence, and from the day after notification where it was not",
+    titleAr:
+      "يجوز التظلم من الأمر الصادر على عريضة خلال أسبوع، يبدأ من اليوم التالي لصدوره إذا صدر بحضور المتظلم، ومن اليوم التالي لإعلانه إذا صدر في غيبته",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 6(3)",
+    period: { value: 7, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps2",
+    category: "filing",
+    // ⚠️ THE DISPLACEMENT IS AN INFERENCE AND IS NOT STATED AS A RULE. Art. 9 gives 30 days for both an
+    // appeal and a cassation appeal and contains no urgent-matters limb; CPL Art. 161 has one, at 10 days.
+    // That Art. 9 DISPLACES it follows from promulgating Article Two ("matters not specifically stated"),
+    // which is a reading rather than text — and the practical consequence of getting it wrong is a lawyer
+    // relying on 30 days when they had 10. So the title reports what Art. 9 says and flags the inference
+    // rather than resolving it. "Civil Procedure Law" appears exactly ONCE in all 255 articles, in that
+    // promulgating article, so there is no cross-reference anywhere that would settle it.
+    titleEn:
+      "In personal-status matters both an appeal and a cassation appeal must be filed within 30 days. Art. 9 states no shorter period for urgent matters, unlike the general Civil Procedure Law — but that it displaces the shorter limb is an inference from the promulgating article rather than express text, so confirm it before relying on the longer period",
+    titleAr:
+      "في مسائل الأحوال الشخصية يكون ميعاد الاستئناف وميعاد الطعن بالنقض ثلاثين يومًا لكليهما. ولم تنص المادة 9 على ميعاد أقصر في المسائل المستعجلة خلافًا لقانون الإجراءات المدنية، غير أن القول بأنها تُنحّي ذلك الميعاد استنتاج من مادة الإصدار لا نص صريح، فيلزم التثبّت منه قبل الاعتماد على الميعاد الأطول",
+    citation:
+      "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 9 (start of period: Art. 10; relationship to the Civil Procedure Law: promulgating Art. Two)",
+    period: { value: 30, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps3",
+    category: "filing",
+    titleEn:
+      "A husband must document a divorce within 15 days at most of the date it occurred; failing to do so makes him liable to compensation equal to the wife's maintenance",
+    titleAr:
+      "على الزوج توثيق الطلاق خلال خمسة عشر يومًا على الأكثر من تاريخ وقوعه، وإلا لزمه تعويض يعادل نفقة الزوجة",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 58(1) (sanction: Art. 58(2))",
+    period: { value: 15, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps4",
+    category: "filing",
+    // The condition is in the title because it decides whether the period runs at all: 64(1) presupposes a
+    // documented divorce, so where the husband never documented one there is no clock to miss.
+    titleEn:
+      "A take-back (raj'a) must be documented within 15 days — a period that presupposes the husband has already documented the divorce",
+    titleAr:
+      "يجب توثيق الرجعة خلال خمسة عشر يومًا، وهو ميعاد يفترض أن يكون الزوج قد وثّق الطلاق من قبل",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 64(1)",
+    period: { value: 15, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps5",
+    category: "filing",
+    // ⚠️ A REAL STATUTORY GAP, NOT A TRANSLATION ARTEFACT: neither the Arabic nor the English states what
+    // event the fifteen days run from. The calculator will happily count from whatever date is typed, so
+    // the title has to say that choosing that date is the lawyer's judgement and not the statute's.
+    titleEn:
+      "A khula' must be documented within 15 days — the article names no event the period runs from, in either the Arabic or the English text, so the starting date is a judgement the statute does not make for you",
+    titleAr:
+      "يجب توثيق الخلع خلال خمسة عشر يومًا، ولم تحدد المادة الواقعة التي يبدأ منها الميعاد لا في النص العربي ولا في الإنجليزي، فتحديد تاريخ البدء اجتهاد لا يقدّمه النص",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 68",
+    period: { value: 15, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps6",
+    category: "filing",
+    titleEn:
+      "A denial of lineage must be brought within 15 days of the date of knowledge of the birth — the period runs from knowledge, not from the birth itself",
+    titleAr:
+      "يجب رفع دعوى نفي النسب خلال خمسة عشر يومًا من تاريخ العلم بالولادة، فالميعاد يبدأ من العلم لا من الولادة ذاتها",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 93(1)",
+    period: { value: 15, unit: "calendar_days" },
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps7",
+    category: "filing",
+    titleEn:
+      "A guardian or tutor must hand over the accounts of the guardianship within 30 days of the date their mission is completed",
+    titleAr:
+      "على الولي أو الوصي تسليم حساب الولاية خلال ثلاثين يومًا من تاريخ انتهاء مهمته",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 158",
+    period: { value: 30, unit: "calendar_days" },
+  },
+];
+
+/** The provisions that state a number this engine must not count. See `NotComputableReason`. */
+const PERSONAL_STATUS_NOT_COMPUTABLE: readonly FederalRuleTemplate[] = [
+  {
+    ...PS_COMMON,
+    localId: "ps8",
+    category: "procedural",
+    titleEn:
+      "In a dispute between spouses the court appoints arbitrators, who must report within a period it sets that may not exceed 60 days from their appointment — the court also fixes the period within which each spouse chooses an arbitrator, and that one has no statutory cap at all",
+    titleAr:
+      "في النزاع بين الزوجين تُعيّن المحكمة حكمين يقدّمان تقريرهما خلال أجل تحدده لا يزيد على ستين يومًا من تاريخ تعيينهما، كما تحدد المحكمة الأجل الذي يختار فيه كل من الزوجين حكمه، وهو أجل لا يضع له القانون حدًّا أقصى",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 72(a)",
+    period: null,
+    notComputable: "court_set_ceiling",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps9",
+    category: "procedural",
+    titleEn:
+      "Where the court orders payment of a due dowry it fixes a period for payment that may not exceed 30 days — the 30 days is a ceiling on the court's discretion, not a period that runs on its own",
+    titleAr:
+      "إذا أمرت المحكمة بأداء المهر المستحق حددت أجلًا للوفاء لا يزيد على ثلاثين يومًا، وهذه المدة حد أقصى لسلطة المحكمة التقديرية لا ميعاد يسري بذاته",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 76(1)",
+    period: null,
+    notComputable: "court_set_ceiling",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps10",
+    category: "procedural",
+    titleEn:
+      "For maintenance the court grants a period not exceeding 30 days, extended to not more than 90 where insolvency is PROVEN — proven, not merely asserted; both figures are ceilings on a period the court sets",
+    titleAr:
+      "في النفقة تمنح المحكمة أجلًا لا يزيد على ثلاثين يومًا، ويمتد إلى ما لا يجاوز تسعين يومًا إذا ثبت الإعسار، والعبرة بثبوته لا بادّعائه، وكلا الرقمين حد أقصى لأجل تحدده المحكمة",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 77(1)–(2)",
+    period: null,
+    notComputable: "court_set_ceiling",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps11",
+    category: "procedural",
+    titleEn:
+      "Before a marriage may be dissolved for absence the court warns the absent spouse and sets a period, not exceeding 180 days, running from service of that warning",
+    titleAr:
+      "قبل التفريق للغيبة تُنذر المحكمة الغائب وتضرب له أجلًا لا يزيد على مائة وثمانين يومًا، يبدأ من تاريخ إعلانه بالإنذار",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 79(1)",
+    period: null,
+    notComputable: "court_set_ceiling",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps12",
+    category: "procedural",
+    titleEn:
+      "A devisee must accept or reject a will within a period the court sets, not exceeding 30 days from notification — with a carve-out for a legal-person devisee for which the statute gives no number",
+    titleAr:
+      "على الموصى له أن يقبل الوصية أو يردّها خلال أجل تحدده المحكمة لا يزيد على ثلاثين يومًا من تاريخ إخطاره، مع استثناء الموصى له الاعتباري الذي لم يضع له النص ميعادًا",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 187(2)",
+    period: null,
+    notComputable: "court_set_ceiling",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps13",
+    category: "procedural",
+    // Two independent reasons this cannot be computed, and either alone would be enough: it is LUNAR, and
+    // it is COMPOSITE. `period` is a single {value, unit} and cannot hold "four months and ten days" at all;
+    // folding the months into the engine's fixed 30-day Gregorian unit would silently change the answer.
+    titleEn:
+      "The waiting period ('idda) of a widow is four months and ten days counted in LUNAR months — a composite period in a calendar this calculator does not use, so it is stated here and deliberately not computed",
+    titleAr:
+      "عدة المتوفى عنها زوجها أربعة أشهر وعشرة أيام تُحسب بالأشهر القمرية، وهي مدة مركّبة بتقويم لا تستعمله هذه الحاسبة، فتُذكر هنا ولا تُحتسب عمدًا",
+    citation:
+      "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 86(1) (the Gregorian default and its only two exceptions: Arts. 2, 84 and 86)",
+    period: null,
+    notComputable: "lunar",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps14",
+    category: "procedural",
+    titleEn:
+      "Travel with a child under a permit is capped at 60 days in total across a rolling year anchored to the first permit — a cumulative annual allowance rather than a single period, and one the court may exceed",
+    titleAr:
+      "لا تزيد مدة السفر بالمحضون بموجب إذن على ستين يومًا في مجموعها خلال سنة تبدأ من أول إذن، وهي حصة سنوية تراكمية لا مدة واحدة، ويجوز للمحكمة تجاوزها",
+    citation: "Federal Decree-Law No. 41 of 2024 on Personal Status, Art. 116(2) and 116(4)",
+    period: null,
+    notComputable: "annual_quota",
+  },
+  {
+    ...PS_COMMON,
+    localId: "ps15",
+    category: "procedural",
+    // Grouped, and the grouping is principled rather than lazy: these are not one obligation but they share
+    // the single property that makes them un-shippable as deadlines — they run in the wrong direction. The
+    // engine counts forward from an event to a due date. A look-back bar asks whether something happened
+    // within a window BEFORE filing, and a minimum interval asks whether enough time has ELAPSED before
+    // something may be done. Rendering either as a countdown would invert its meaning.
+    titleEn:
+      "Several personal-status provisions measure time in a direction this calculator cannot: look-back bars counted backwards from filing (Arts. 99(3) two years, 111(1) one year, 97(2) six months) and minimum intervals that must elapse before an application may be renewed (Arts. 97(3) one year, 160 six months). They are stated so they are not missed, and not computed so they are not inverted",
+    titleAr:
+      "تقيس عدة نصوص في الأحوال الشخصية المدة في اتجاه لا تحتسبه هذه الحاسبة: مُدد تُحسب رجوعًا إلى الوراء من تاريخ رفع الدعوى (المواد 99/3 سنتان، و111/1 سنة، و97/2 ستة أشهر)، ومُدد يجب أن تنقضي قبل تجديد الطلب (المادتان 97/3 سنة، و160 ستة أشهر). تُذكر هنا حتى لا تُغفل، ولا تُحتسب حتى لا ينقلب معناها",
+    citation:
+      "Federal Decree-Law No. 41 of 2024 on Personal Status, Arts. 97(2)–(3), 99(3), 111(1) and 160",
+    period: null,
+    notComputable: "counts_backward",
+  },
+];
+
+const PERSONAL_STATUS: readonly BuiltInRule[] = [
+  ...PERSONAL_STATUS_COMPUTABLE.flatMap(expandOnshore),
+  ...PERSONAL_STATUS_NOT_COMPUTABLE.flatMap(expandOnshore),
+];
+
+/**
+ * Abu Dhabi's civil family court for non-Muslims, which is NOT part of the federal personal-status statute
+ * and therefore not expanded across the onshore forums — it exists in one emirate only.
+ *
+ * 🔴 THE REASON THIS IS A CARD AND NOT A COMPUTED RULE is the sharpest illustration in the corpus of why
+ * `notComputable` had to be a field. Its defence memorandum is due 10 WORKING DAYS — the same integer as
+ * CPL Art. 48(2), which this corpus computes in three tabs — but counted BACKWARDS FROM THE HEARING rather
+ * than forwards from service. The engine has no concept of an anchor direction, so shipping it as a period
+ * would count forward and return a date that can fall AFTER the real limit: the failure mode where a lawyer
+ * is given a confident deadline that has already passed.
+ *
+ * ⚠️ THE INSTRUMENT IS ALSO NOT THE ONE THE BRIEF NAMED. The rule was expected in Abu Dhabi Law No. 14 of
+ * 2021; that law contains no litigation deadline at all. It is in the ADJD Chairman's Regulation, and the
+ * distinction matters because a reader sent to the wrong instrument concludes the rule does not exist.
+ *
+ * ⚠️ "Working days" is defined in NEITHER instrument, so even the unit is an assumption — stated here
+ * rather than resolved, because resolving it would mean choosing a definition the drafter did not give.
+ */
+const ABU_DHABI_FAMILY: readonly BuiltInRule[] = [
+  {
+    key: "abudhabi/a10",
+    jurisdiction: "abudhabi",
+    category: "filing",
+    subject: "personal_status",
+    titleEn:
+      "In the Abu Dhabi Civil Family Court (non-Muslims) the defence memorandum is due no later than 10 working days BEFORE the hearing — counted backwards from the hearing, not forwards from service, so the general civil rule's identical figure must not be used to compute it. The Regulation sets three further periods the same way: 3 working days (Art. 9(3)), 2 working days before a hearing (Art. 14(5)) and 7 working days (Art. 48), and 'working days' is defined in neither instrument",
+    titleAr:
+      "أمام محكمة الأسرة المدنية في أبوظبي (لغير المسلمين) تُقدَّم مذكرة الدفاع قبل الجلسة بعشرة أيام عمل على الأقل، وتُحسب رجوعًا من تاريخ الجلسة لا تقدّمًا من تاريخ الإعلان، فلا يصحّ احتساب الميعاد بالقاعدة المدنية العامة رغم تطابق الرقم. وتضع اللائحة ثلاثة مواعيد أخرى بالطريقة ذاتها: ثلاثة أيام عمل (المادة 9/3)، ويومان قبل الجلسة (المادة 14/5)، وسبعة أيام عمل (المادة 48)، ولم يُعرَّف «يوم العمل» في أيٍّ من التشريعين",
+    citation:
+      "Abu Dhabi Judicial Department Chairman's Decision No. 8 of 2022 (Procedural Regulation), Art. 14(4); see also Arts. 9(3), 14(1), 14(5) and 48. Made under Abu Dhabi Law No. 14 of 2021 on Civil Marriage and its Effects, as amended by Abu Dhabi Law No. 15 of 2021",
+    // ⚠️ CITE 15/2021, NOT 15/2012. ADJD's own English PDF header reads "Amended by Law No. 15 of 2012"
+    // while its body gives 2021 — a typo in the official translation. Copying the header would ship an
+    // instrument that does not exist, which is precisely how the mock acquired its five fictitious ADJD
+    // decisions.
+    sourceUrl:
+      "https://www.adjd.gov.ae/AR/Documents/non-muslims/Abu%20Dhabi%20Law%20No.%2014%20of%202021%20(as%20amended)%20and%20Regulation%208%20of%202022.pdf",
+    period: null,
+    notComputable: "counts_backward",
+    verification: "primary",
+  },
+];
+
 /** The whole corpus, in tab order. */
 export const BUILT_IN_RULES: readonly BuiltInRule[] = [
   ...DUBAI,
@@ -1929,6 +2331,10 @@ export const BUILT_IN_RULES: readonly BuiltInRule[] = [
   ...SHARJAH,
   ...RAK,
   ...FEDERAL,
+  // Last, so within any tab the civil and commercial rules a firm reaches for daily come first and the
+  // personal-status ones follow. The subject filter is what actually separates them; this is only ordering.
+  ...PERSONAL_STATUS,
+  ...ABU_DHABI_FAMILY,
 ];
 
 /** The rules for one jurisdiction, in catalogue order. */

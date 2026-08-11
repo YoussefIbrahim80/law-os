@@ -34,9 +34,12 @@ import {
   daysUntil,
   isJurisdiction,
   parseIsoDay,
+  subjectOf,
   toIsoDay,
   urgencyOf,
   BUILT_IN_RULES,
+  RULE_TRACKS,
+  SUBJECTS,
   CORPUS_STALE_AFTER_DAYS,
   CORPUS_VERIFIED_AS_OF,
   COURT_CALENDARS,
@@ -558,6 +561,87 @@ check(
     ).map((r) => r.key),
     []
   );
+
+  // ── The axes added by the coverage pass ───────────────────────────────────────────────────────
+  //
+  // 🔴 THE ONE THAT MATTERS MOST. `notComputable` says "this rule states a number the engine must not
+  // count"; `period` says "count this". A rule carrying both renders a countdown badge and an
+  // Add-to-case button directly beneath a caveat saying there is no computable period — and for the
+  // lunar entry it would silently count four LUNAR months as four fixed 30-day Gregorian ones, writing
+  // a wrong date onto a live matter. The two fields are mutually exclusive by construction and nothing
+  // in the type system says so, so it is said here.
+  check(
+    "no rule is both computable and marked not-computable",
+    BUILT_IN_RULES.filter((r) => r.notComputable && r.period).map((r) => r.key),
+    []
+  );
+  // The mirror, and it is not the same assertion. A rule with neither is perfectly legitimate — 22 of
+  // the original 46 are plain requirements. What must not happen is a rule whose TEXT states a period
+  // while the entry is silent about why it is not computed, because that is indistinguishable from a
+  // requirement and reads as an oversight. Enforced for the personal-status corpus specifically, where
+  // every entry was classified deliberately as one or the other.
+  check(
+    "every personal-status rule is either computable or says why not",
+    BUILT_IN_RULES.filter((r) => r.subject === "personal_status" && !r.period && !r.notComputable).map(
+      (r) => r.key
+    ),
+    []
+  );
+  check(
+    "every rule's subject is in the closed set",
+    BUILT_IN_RULES.filter((r) => r.subject && !SUBJECTS.includes(r.subject)).map((r) => r.key),
+    []
+  );
+  check(
+    "every rule's track is in the closed set",
+    BUILT_IN_RULES.filter((r) => r.track && !RULE_TRACKS.includes(r.track)).map((r) => r.key),
+    []
+  );
+  // A track names a division of a specific court, so one appearing under a different court system is a
+  // copy-paste that would render an ADGM division badge on a Dubai rule.
+  check(
+    "every track belongs to its own jurisdiction",
+    BUILT_IN_RULES.filter((r) => r.track && !r.track.startsWith(`${r.jurisdiction}_`)).map((r) => r.key),
+    []
+  );
+  // The default that `subjectOf` applies must be the same one the database writes, or a built-in and a
+  // firm rule created on the same day land under different filters.
+  check("subjectOf defaults an absent subject to civil_commercial", subjectOf({}), "civil_commercial");
+  check("subjectOf passes a stated subject through", subjectOf({ subject: "rental" }), "rental");
+  // A NULL column is not the same as an absent field, and the reader must treat them identically —
+  // firm rows written before 00040 carry NULL.
+  check("subjectOf treats a NULL column as absent", subjectOf({ subject: null }), "civil_commercial");
+
+  // ── The federal expansion ─────────────────────────────────────────────────────────────────────
+  //
+  // A federal provision expanded across the onshore forums must reach ALL of them and NONE of the free
+  // zones. Getting this wrong is silent in both directions: a missing forum hides an obligation from
+  // one emirate's lawyers, and a spurious DIFC entry asserts that a free-zone court hears personal
+  // status, which it does not.
+  {
+    const onshore = ["dubai", "abudhabi", "sharjah", "rak", "federal"];
+    const ps = BUILT_IN_RULES.filter((r) => r.subject === "personal_status" && r.key.includes("/ps"));
+    const localIds = [...new Set(ps.map((r) => r.key.split("/")[1]))].sort();
+    check(
+      "every personal-status provision reaches every onshore forum",
+      localIds.filter(
+        (id) => !onshore.every((j) => ps.some((r) => r.key === `${j}/${id}`))
+      ),
+      []
+    );
+    check(
+      "no personal-status rule lands in a free zone",
+      ps.filter((r) => r.jurisdiction === "difc" || r.jurisdiction === "adgm").map((r) => r.key),
+      []
+    );
+    // The expansion is the reason a federal provision reads identically everywhere. If it ever stops
+    // doing that, the invariant `abudhabi/a2`'s comment asks future editors to maintain by hand is back.
+    check(
+      "an expanded provision has identical text in every forum",
+      localIds.filter((id) => new Set(ps.filter((r) => r.key.endsWith(`/${id}`)).map((r) => r.titleEn)).size !== 1),
+      []
+    );
+  }
 }
 
 console.log(

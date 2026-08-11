@@ -28,13 +28,28 @@ import { CORPUS_VERIFIED_AS_OF } from "./court-rules-catalogue";
 import type { Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
 
 export type { Translator } from "./db-error";
-export type { BuiltInRule, Jurisdiction, PeriodUnit, RuleCategory } from "./court-rules-catalogue";
+export type {
+  BuiltInRule,
+  Jurisdiction,
+  NotComputableReason,
+  PeriodUnit,
+  RuleCategory,
+  RuleTrack,
+  Subject,
+} from "./court-rules-catalogue";
 // `builtInRuleKey` and `rulesForJurisdiction` used to be re-exported here and were never called from
 // anywhere — the catalogue writes literal keys ("dubai/d1") and the page filters by jurisdiction inline.
 // They are gone rather than kept "in case": an unused export reads as a supported way to do something, and
 // the invariant `builtInRuleKey` would have guaranteed structurally is asserted in court-rules.check.mts
 // instead ("every rule key is prefixed with its own jurisdiction").
-export { BUILT_IN_RULES, JURISDICTIONS, RULE_CATEGORIES } from "./court-rules-catalogue";
+export {
+  BUILT_IN_RULES,
+  JURISDICTIONS,
+  RULE_CATEGORIES,
+  RULE_TRACKS,
+  SUBJECTS,
+  subjectOf,
+} from "./court-rules-catalogue";
 
 /**
  * The day the corpus was last checked against primary sources, re-exported rather than left in the
