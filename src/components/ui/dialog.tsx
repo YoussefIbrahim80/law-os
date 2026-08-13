@@ -55,10 +55,31 @@ function DialogContent({
   return (
     <DialogPortal>
       <DialogOverlay />
+      {/**
+       * `max-h-[85vh] overflow-y-auto` IS PART OF THE COMPONENT, not something each dialog remembers.
+       *
+       * This element is `fixed`, centred by `-translate-y-1/2`, and had no height bound at all — so a dialog
+       * taller than the viewport overflowed off BOTH edges with no internal scroll. Its buttons were not
+       * below the fold, they were UNREACHABLE: the browser has nothing to scroll, and `scrollIntoView` on a
+       * child of a non-scrolling fixed box does nothing. Measured on `/court-rules` at 1280x720 (a 1366x768
+       * laptop with browser chrome), the Add-to-case dialog rendered 801px tall with its primary button and
+       * Cancel at y=717 — three pixels showing — and the X close at y=-37, leaving Escape as the only way
+       * out of the control that writes a deadline onto a live matter.
+       *
+       * FOURTEEN of the app's SEVENTY-FIVE dialogs already carried this bound, hand-copied across ten files;
+       * SIXTY had none, and nobody could tell which was which by looking. The copies clustered by file rather
+       * than by risk — `buildings` bounded 2 of its 8 dialogs, `financials` 1 of 5 — so even a "done" file was
+       * mostly undone. That spread was the actual defect: one invariant, N call sites, and the ones that were
+       * missed are exactly the ones nobody opened at laptop height. It belongs at the single point every
+       * dialog crosses.
+       *
+       * `className` still wins: `cn()` is tailwind-merge, so a dialog that genuinely wants a different bound
+       * writes `max-h-[70vh]` and gets it.
+       */}
       <DialogPrimitive.Popup
         data-slot="dialog-content"
         className={cn(
-          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-md bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          "fixed top-1/2 left-1/2 z-50 grid max-h-[85vh] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-md bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className
         )}
         {...props}

@@ -585,7 +585,7 @@ export default function HearingsPage() {
         open={!!viewHearing}
         onOpenChange={(open) => !open && setViewHearing(null)}
       >
-        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>Hearing Details</DialogTitle>
           </DialogHeader>
@@ -703,7 +703,7 @@ export default function HearingsPage() {
         open={!!editHearing}
         onOpenChange={(open) => !open && setEditHearing(null)}
       >
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>Edit Hearing</DialogTitle>
           </DialogHeader>

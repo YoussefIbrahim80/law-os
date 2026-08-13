@@ -253,7 +253,7 @@ export default function ClientsPage() {
 
       {/* View Client Dialog */}
       <Dialog open={!!viewClient} onOpenChange={(open) => !open && setViewClient(null)}>
-        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>Client Details</DialogTitle></DialogHeader>
           {viewClient && (
             <div className="space-y-5">

@@ -574,7 +574,7 @@ export default function ESignaturesPage() {
           if (!open) setSelectedReq(null);
         }}
       >
-        <DialogContent className="sm:max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Signature Request Details</DialogTitle>
           </DialogHeader>

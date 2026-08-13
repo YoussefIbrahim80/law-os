@@ -282,7 +282,7 @@ export default function BuildingsPage() {
 
       {/* View Building Dialog */}
       <Dialog open={!!viewBuilding} onOpenChange={(open) => { if (!open) { setViewBuilding(null); setNoteText(""); } }}>
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Building Details</DialogTitle></DialogHeader>
           {viewBuilding && (
             <div className="space-y-5">
@@ -341,7 +341,7 @@ export default function BuildingsPage() {
 
       {/* View Unit Dialog */}
       <Dialog open={!!viewUnit} onOpenChange={(open) => { if (!open) { setViewUnit(null); setNoteText(""); } }}>
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Unit Details</DialogTitle></DialogHeader>
           {viewUnit && (
             <div className="space-y-5">
