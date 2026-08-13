@@ -4,6 +4,13 @@
 -- it. It had none for the subject, and all 46 original rules were civil or commercial procedure — zero on
 -- personal status, zero on criminal — in a product whose users practise both.
 --
+-- 🔢 READ THAT IN THE PAST TENSE, because the rows this file was clearing the way for have since ARRIVED.
+-- The corpus is now 150 rules: 71 civil or commercial (which state no subject and take the default), 76
+-- personal status and 3 rental — measured against BUILT_IN_RULES through `subjectOf()`, not counted by hand.
+-- CRIMINAL PROCEDURE IS STILL ABSENT, and the gap is now one step smaller rather than closed: not one rule
+-- carries `other`, which is the only value this closed set offers it, so the cross-feature contradiction
+-- above still holds for a case §7 classifies as criminal.
+--
 -- A single-axis model of a multi-axis domain does not fail loudly. It pins every other axis to one implicit
 -- value, silently. `category` (filing / procedural / service) even LOOKS like a subject tag while actually
 -- being a lifecycle tag, so "this corpus is civil-only" was true, unstatable and untestable at once.
@@ -29,8 +36,11 @@ SET search_path = public, extensions;
 -- the column WITH a default, which in modern Postgres backfills every existing row — would stamp
 -- `civil_commercial` onto rules that firms wrote and nobody has read. It costs nothing to be wrong about
 -- and it looks exactly like a fact somebody checked, which is the failure mode this whole feature was
--- rebuilt to remove. The built-in corpus can carry a default honestly because its 46 entries WERE each
--- verified to be civil or commercial procedure. A firm's own rule about who-knows-what cannot.
+-- rebuilt to remove. The built-in corpus can carry a default honestly, and the reason has CHANGED with the
+-- corpus rather than lapsed with it: when this was written all 46 entries had been verified to be civil or
+-- commercial procedure, so the default was safe by uniformity; today the 79 entries that are NOT state their
+-- subject explicitly (76 personal status, 3 rental), so omission has become a positive claim rather than a
+-- property of a single-subject corpus. A firm's own rule about who-knows-what carries neither.
 --
 -- So: add the column bare, THEN set the default. New rows get `civil_commercial` (the right guess for a
 -- firm that does not pick), existing rows stay NULL, and NULL means "never stated" rather than

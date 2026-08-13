@@ -24,6 +24,12 @@ import {
   type CaseClassification,
   type UrgencyLevel,
 } from "@/lib/ai/case-classification";
+// §3's own answer to "what does the deadline corpus have for this practice area", measured from the
+// catalogue rather than restated here. Imported so the disclosure lives where the lawyer actually is: a
+// criminal classification is read on THIS page, and /court-rules' scopeNote is on a page they have no
+// reason to open. See CASE_TYPE_SUBJECT — a ninth CaseTypeCode fails to compile until it is mapped.
+import { courtRuleCoverageForCaseType } from "@/lib/court-rules";
+import type { CaseTypeCode } from "@/lib/ai/case-classification";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -700,6 +706,37 @@ function CaseClassificationView({ locale }: { locale: string }) {
                           </span>
                         </div>
                         <p className="text-xs text-gray-400">{t("confidence")}</p>
+                        {/* THE CROSS-FEATURE DISCLOSURE. This page can confidently tell a lawyer "this is a
+                            criminal matter" while the deadline calculator has nothing at all for criminal
+                            procedure — and neither feature is wrong on its own, which is why no per-feature
+                            review of either could surface it. A closed picker makes "we do not cover this"
+                            indistinguishable from "this does not apply to you"; that is the defect, and it
+                            is SILENCE rather than narrowness.
+
+                            Driven by a COUNT over the catalogue, not by a list of empty areas kept here: the
+                            day criminal rules are added this block stops rendering by itself. */}
+                        {(() => {
+                          const cov = courtRuleCoverageForCaseType(
+                            activeResult.primaryCategory as CaseTypeCode
+                          );
+                          if (cov.state === "full") return null;
+                          return (
+                            <p className="mt-3 text-xs text-amber-800 dark:text-amber-300">
+                              {t(
+                                cov.state === "none"
+                                  ? "coverageNone"
+                                  : "coveragePartial",
+                                { category: categoryLabel(activeResult.primaryCategory) }
+                              )}{" "}
+                              <a
+                                href={`/${locale}/court-rules`}
+                                className="underline underline-offset-2 font-medium"
+                              >
+                                {t("coverageLink")}
+                              </a>
+                            </p>
+                          );
+                        })()}
                       </div>
                       {activeResult.subCategory && (
                         <>

@@ -421,6 +421,40 @@ on `case_deadlines` would break the Deadlines tab outright. Apply order and per-
 - **No court-vacation calendar.** UAE onshore courts have a judicial recess; whether and how it tolls
   procedural periods is a question for a lawyer, not an inference. The methodology panel states what the
   engine does account for, so the omission is visible rather than implied.
+- **A pre-`00044` deadline row is REPAIRABLE but not repaired, and no backfill will be written.** Before
+  `00044` a `case_deadlines` row carried one language — whichever locale pressed "Add to case". The attach
+  handler now repairs such a row when somebody re-attaches that rule at that event date, and only where the
+  Arabic it composes byte-equals what is stored. A row nobody touches again keeps its original language
+  indefinitely, and a copy edit to any caveat string since it was written takes it out of repair range.
+  *Under-repair, never a rewrite on a guess:* a blind backfill would have to decide what an existing string
+  means, and the one thing worse than a row in the wrong language is a row confidently rewritten into the
+  wrong words. `deadlineTitleIsFallback` makes the residue visible on `/ar` instead (see below).
+- **`criminal` is a declared subject that no built-in carries** (`00045`). §7 sorts a case into eight
+  practice areas including `criminal` while this corpus has no criminal rules — so the product could say
+  "this is a criminal matter" and hand over a calculator with nothing in it. The value exists so the filter
+  can be *asked* the question and a firm can file its own criminal rule under a name that means something.
+  Selecting it and reading "No rules in this court system are filed under Criminal" is the disclosure
+  working. **Labour, tax, administrative, juvenile and military stay under `other`**: all are named as
+  excluded in `scopeNote`, and five permanently-empty filter options would cost the control its legibility.
+  Revisit if a firm asks for one.
+
+**The cross-feature disclosure (`courtRuleCoverageForCaseType`).** `scopeNote` sits on `/court-rules`, which
+is not where a lawyer reads a criminal classification. §7's result now carries the same statement for its own
+practice area, driven by a **count over the catalogue** rather than a list of empty areas kept in the UI — so
+the day criminal rules are added, the warning stops rendering on its own. `CASE_TYPE_SUBJECT` is exhaustive
+over `CaseTypeCode` by `satisfies`, so a ninth practice area fails the build rather than defaulting to
+"covered". `real_estate` reports **partial**, not full: `rental` is Dubai landlord-and-tenant procedure,
+which is a slice of real-estate practice rather than the whole of it.
+
+**A one-language rule now says so.** `00031`'s CHECK requires text in one language only, and that is right —
+baking the fallback into storage is what let a superseded English string be rewritten from the Arabic box.
+But the *render*-time fallback was silent, so an `/ar` reader met an English procedural statement with
+nothing to say whether the firm never wrote Arabic or something had failed. `ruleTitleIsFallback` captions
+it on the rule card and `deadlineTitleIsFallback` on the case Deadlines tab. **The caption is possible in one
+direction only**: on `/ar` the row either has `title_ar` or it does not, whereas on `/en` a pre-`00044` row
+holds whatever language its attacher used with no column recording which — and detecting *that* would mean
+guessing a stored string's language, which is what `BidiText`'s script-majority heuristic is for and exactly
+what must not drive a factual caption.
 
 **Known limitations, stated on screen:**
 

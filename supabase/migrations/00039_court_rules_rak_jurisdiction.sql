@@ -6,14 +6,33 @@
 -- A RAK lawyer had no tab, and the closest-looking one — `federal` — routes a cassation appeal to the
 -- Federal Supreme Court, which does not hear it.
 --
--- ⚠️ WHY NO REVIEW COULD HAVE CAUGHT THIS, which is the transferable part. Two code reviews, a whole-branch
--- security review, an eight-dimension readiness pass, a ten-agent audit of all 46 rules against primary
--- sources, 79 engine assertions and a 24/24 bilingual click-through all passed over the six-value set. Not
--- one of them could have failed, because every one of them is written AGAINST the set: the check script
--- iterates `JURISDICTIONS`, the parity gate confirms both locales carry a label for each member, the
--- TypeScript `Record<Jurisdiction, CourtCalendar>` refuses to compile only for a value somebody has already
--- added, and the CHECK constraint below enforced exactly the six it was given. An audit that walks the list
--- cannot find what is not on the list. Verify the members; then, separately, challenge the membership.
+-- ⚠️ WHY NO REVIEW COULD HAVE CAUGHT THIS, which is the transferable part. THE GATES §3 HELD AS OF
+-- 8 AUGUST 2026, the day PR #8 was opened and before any of this pass existed: two code reviews, a
+-- whole-branch security review, an eight-dimension readiness pass, a ten-agent audit of all 46 rules against
+-- primary sources, 79 engine assertions and a 24/24 bilingual click-through. All of them passed over the
+-- six-value set. Not one of them could have failed, because every one of them is written AGAINST the set:
+-- the check script iterates `JURISDICTIONS`, the parity gate confirms both locales carry a label for each
+-- member, the TypeScript `Record<Jurisdiction, CourtCalendar>` refuses to compile only for a value somebody
+-- has already added, and the CHECK constraint below enforced exactly the six it was given. An audit that
+-- walks the list cannot find what is not on the list. Verify the members; then, separately, challenge the
+-- membership.
+--
+-- 🔴 THOSE THREE FIGURES ARE DATED, NOT CURRENT, AND THE DATE IS THE WHOLE OF WHY THEY ARE STILL HERE. This
+-- pass moved every one of them: the corpus is 150 rules across seven court systems, the check script carries
+-- 127 assertions run in four timezones, and the click-through has been re-run twice on top of the 24 (35
+-- assertions for the coverage build, 18 for the durable-title work). A reader who took "all 46 rules" as a
+-- statement of what is verified TODAY would be reading a claim about a corpus that has since more than
+-- tripled — and undercounting the gates by a third in the other direction. The sentence is kept because what
+-- it records is TRUE and load-bearing: those exact gates, at that exact size, all passed over a wrong set.
+-- Deleting it would delete the evidence for the paragraph's argument. Dating it is what makes it a record
+-- rather than a stale present-tense assertion — the same convention the corpus applies to itself, where the
+-- text-vintage pass carries `CORPUS_VERIFIED_AS_OF` in src/lib/court-rules-catalogue.ts rather than a bare
+-- assurance that the citations are current. ⚠️ AND THE FIGURES ABOVE ARE FROZEN AT THAT DATE ON PURPOSE —
+-- they are NOT to be "kept up to date", because the moment they track the present they stop describing the
+-- thing that happened. The current numbers belong where they can be RE-DERIVED rather than restated:
+-- src/lib/court-rules.check.mts prints the rule count on the run that passes, and the assertion total is
+-- whatever that run emits. A number nothing recomputes is a number nothing can catch drifting, which is the
+-- defect this note is fixing in its own file.
 --
 -- ⚠️ THIS MIGRATION MUST SHIP WITH THE CODE THAT ADDS THE BUCKET, NOT AFTER IT. Between the two the UI
 -- offers a seventh tab and the database refuses every firm rule filed under it with 23514, which surfaces to
@@ -31,17 +50,36 @@ SET search_path = public, extensions;
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
 -- A. The court-system set, which now lives HERE and nowhere else.
 --
--- 🔴 ONE OBJECT, ONE OWNER. `court_rules_jurisdiction_check` was created in 00031's DO-loop over a VALUES
--- list. Its row has been REMOVED from that list and replaced with a comment pointing at this file, rather
--- than left in place and overridden here — because this chain has already been bitten five times by the
--- other choice. A constraint (or function) created in two files means whichever runs LAST wins, and the
--- RUNBOOK invites re-running a single file: with the six-value version still sitting in 00031, re-applying
--- it on a database already at 00039 would silently reinstate the omission, and every existence check —
--- including this file's own probe, had it only asked whether the constraint exists — would stay green while
--- the RAK tab started failing again.
+-- 🔁 THIS CONSTRAINT IS CO-DEFINED WITH 00031, ON PURPOSE. An earlier version of this file REMOVED the row
+-- from 00031's DO-loop and left a pointer here instead, reasoning that a constraint created in two files
+-- means whichever runs LAST wins and that re-applying 00031 on a database already at 00039 would silently
+-- reinstate the six-value omission.
 --
--- "Each file is idempotent" and "re-applying any file is safe" are different claims. Only the first was
--- ever true. Moving the definition is what makes the second true for this object.
+-- ⚠️ THAT REASONING WAS FALSE, AND THE REMOVAL CAUSED A WORSE BUG THAN THE ONE IT FEARED. 00031's loop is a
+-- name-guarded create-if-missing — `IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = …) THEN
+-- EXECUTE format('ALTER TABLE … ADD CONSTRAINT …')`. On a database already at 00039 the constraint exists
+-- under that name, so the row is SKIPPED. It cannot overwrite anything, so "whoever runs last wins" was
+-- never reachable through it. What the removal DID do was leave every database applied 00031..00038 — a
+-- pause the RUNBOOK explicitly sanctions — with NO closed set on `jurisdiction` at all: any string storable
+-- in the column the page groups by, and `court_rules_migrations_ok()` green over it because it had never
+-- asserted this constraint. A migration cannot close a window that opens before it; an operator at 00038
+-- never reaches 00039.
+--
+-- So the row is BACK in 00031, with the SEVEN-value set, and 00036's probe now asserts the constraint
+-- EXISTS. THIS FILE STILL OWNS ONE THING, and it is the reason the file is not redundant:
+--   • THE UPGRADE. Every database that exists today was bootstrapped from the original six-value 00031, and
+--     the guarded ADD in 00031 will not widen an existing constraint. Only the unguarded DROP-then-ADD
+--     below does that. On a fresh chain it simply converges to the identical form.
+-- Keep the two lists in step: an eighth court system has to be added in 00031's VALUES row AND here.
+--
+-- ⚠️ IT NO LONGER OWNS THE EXPLANATION. The sourced membership statement used to be stamped onto the
+-- constraint by a `COMMENT ON CONSTRAINT` at the bottom of this section; it has MOVED TO 00042, for the same
+-- reason `court_rules_coverage_ok()` moved to 00041 — see the note where the statement used to be.
+--
+-- "Each file is idempotent" and "re-applying any file is safe" are still different claims — that part was
+-- right, and it is why `court_rules_coverage_ok()` moved out of this file in B below. The lesson holds for
+-- `CREATE OR REPLACE FUNCTION`, which genuinely overwrites, and for the unguarded DROP-then-ADD immediately
+-- below. It did not hold for a name-guarded ADD, and the difference is worth more than the rule.
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
 ALTER TABLE public.court_rules DROP CONSTRAINT IF EXISTS court_rules_jurisdiction_check;
 
@@ -52,13 +90,33 @@ ALTER TABLE public.court_rules
     AND jurisdiction IN ('dubai', 'abudhabi', 'difc', 'adgm', 'sharjah', 'rak', 'federal')
   ) NOT VALID;
 
-COMMENT ON CONSTRAINT court_rules_jurisdiction_check ON public.court_rules IS
-  'The seven UAE court systems. Membership is defined by an external authority, not by this product: '
-  'Art. Two(2) of the decree issuing Federal Decree-Law No. 42 of 2022 turns on whether an emirate has '
-  'transferred its local judiciary to the federal judiciary. Abu Dhabi, Dubai and Ras Al Khaimah have not; '
-  'Sharjah acquired its own from 1 June 2025 (Sharjah Law No. 7 of 2025). Ajman, Umm Al Quwain and Fujairah '
-  'have no local judiciary, so the federal courts ARE their courts and they need no value of their own. '
-  'DIFC and ADGM are the only two free-zone court systems. Defined in 00039, not 00031.';
+-- ⚠️ THE `COMMENT ON CONSTRAINT` THAT USED TO SIT HERE HAS MOVED TO 00042. Do not restore it.
+--
+-- The string it stamped ended "Defined in 00039, not 00031." — true of the design that removed the row from
+-- 00031's loop, and FALSE from the moment section A above put the row back. Both files now say the opposite
+-- of it in their prose ("Keep the two lists in step"), so the file contradicted the comment it emitted.
+--
+-- 🔴 THAT COMMENT IS NOT PROSE. It is STORED IN THE DATABASE — `\d+ public.court_rules` and
+-- `obj_description(oid, 'pg_constraint')` print it — so it is the one artefact of this decision that outlives
+-- a checkout, and it is what a DBA widening the set for an eighth court system actually reads. Correcting the
+-- text HERE would have fixed nothing on any real database: every database that exists has already run this
+-- file, and 00041's header forbids re-running it (00041 is the sole owner of the two probe functions, and the
+-- unguarded DROP-then-ADD above is the only thing that widens an already-six-value constraint). A correction
+-- deliverable only by re-running a file nobody may re-run is not a correction.
+--
+-- So the statement moved to the LAST file in the chain, which is the one file that CAN be applied to a
+-- database already past 00039 — the same "one object, one owner: the last file that needs it" move B makes
+-- below for `court_rules_coverage_ok()`, and for the same reason: `COMMENT ON` is UNCONDITIONAL, so a second
+-- owner really would mean whichever ran last wins. Live databases get the corrected comment from 00042; a
+-- fresh bootstrap runs 00031 → this file → 00042 and ends in the identical state.
+--
+-- The corrected text is in 00042 section C, and 00042's trailing SELECT returns
+-- `jurisdiction_comment_corrected` so an operator can see that it landed.
+--
+-- THE COST, STATED RATHER THAN GLOSSED: between this file and 00042 the constraint now carries NO comment at
+-- all, where it used to carry a wrong one. That is the better of the two — an absent explanation sends a DBA
+-- to the migrations, a false one sends them to the wrong file — but it is a real gap, and it is one more
+-- reason 00042 is not optional on any chain that runs this file.
 
 -- ─────────────────────────────────────────────────────────────────────────────────────────────────────
 -- B. The probe.
@@ -90,3 +148,9 @@ COMMENT ON CONSTRAINT court_rules_jurisdiction_check ON public.court_rules IS
 -- owning one function means whichever runs LAST wins, and the RUNBOOK invites re-running a single file.
 -- Leaving a fixed copy here and another in 00041 would mean re-applying 00039 silently reinstalls the
 -- version that cannot pass. One object, one owner: the LAST file that needs it.
+--
+-- ⚠️ NOTE THE CONTRAST WITH A ABOVE, because the two look like the same situation and are not.
+-- `CREATE OR REPLACE FUNCTION` is UNCONDITIONAL — it overwrites whatever is there, so a second owner really
+-- does undo the first, and moving the definition is the only fix. 00031's constraint row is guarded by
+-- `IF NOT EXISTS (… conname …)`, so a second owner is inert. The canon is "one object, one owner for
+-- anything that overwrites"; applying it to a construct that skips instead cost §3 a schema hole.
