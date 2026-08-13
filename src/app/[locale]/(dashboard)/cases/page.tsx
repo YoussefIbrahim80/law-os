@@ -202,7 +202,7 @@ export default function CasesPage() {
 
       {/* View Case Dialog */}
       <Dialog open={!!viewCase} onOpenChange={(open) => !open && setViewCase(null)}>
-        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               Case Details — {viewCase?.file_number}

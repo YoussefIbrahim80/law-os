@@ -268,7 +268,7 @@ export default function FinancialsPage() {
 
       {/* View Invoice Dialog */}
       <Dialog open={!!viewInvoice} onOpenChange={(open) => { if (!open) { setViewInvoice(null); setNoteText(""); } }}>
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Invoice Details</DialogTitle></DialogHeader>
           {viewInvoice && (
             <div className="space-y-5">

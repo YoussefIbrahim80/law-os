@@ -179,7 +179,7 @@ export default function OpponentsPage() {
 
       {/* View Dialog */}
       <Dialog open={!!viewItem} onOpenChange={(open) => { if (!open) { setViewItem(null); setNoteText(""); } }}>
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Opponent Details</DialogTitle></DialogHeader>
           {viewItem && (
             <div className="space-y-5">
@@ -224,7 +224,7 @@ export default function OpponentsPage() {
 
       {/* Edit Dialog */}
       <Dialog open={!!editItem} onOpenChange={(open) => !open && setEditItem(null)}>
-        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Edit Opponent</DialogTitle></DialogHeader>
           {editItem && (
             <div className="space-y-4">
