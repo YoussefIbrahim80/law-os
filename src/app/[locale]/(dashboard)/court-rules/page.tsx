@@ -4196,7 +4196,14 @@ function AttachToCaseDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-lg">
+      {/* ⚠️ NOT A SUPPRESSION CHANGE — a pre-existing defect this feature's browser run happened to surface.
+          Measured at 1280x720: this dialog renders 801px tall, and because `DialogContent` is `fixed` and
+          `-translate-y-1/2` with `max-height: none` / `overflow-y: visible`, it overflows off BOTH edges with
+          no internal scroll. "Add to case" and Cancel landed at y=717 with three pixels showing and the X
+          close at y=-37, so every way out of the dialog except Escape was unclickable — on the control that
+          writes the `case_deadlines` row this whole feature exists to produce. Same one-line house pattern
+          as clients, buildings, tasks, financials and opposing-counsel. */}
+      <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("addToCaseTitle")}</DialogTitle>
         </DialogHeader>
@@ -4906,7 +4913,11 @@ function RuleEditorDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-xl">
+      {/* Measured at 681px against a 720px viewport — it fits, but only just, and a 1366x768 laptop with
+          browser chrome has about 660px. Given the failure mode next door (see AttachToCaseDialog: no
+          max-height means no scroll, which means unreachable rather than merely below the fold), the bound
+          goes on before the editor gains its next field. */}
+      <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{mode === "create" ? t("addRule") : t("editRule")}</DialogTitle>
         </DialogHeader>
