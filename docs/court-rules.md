@@ -687,6 +687,36 @@ tab rendered a partner's `primary`-verified federal article and a trainee's type
   rule" badge, which made it read as the authoritative of the two. A suppression **requires a reason**,
   because the reason *is* the bug report — one mechanism rather than a suppression plus a "report a problem"
   nobody wires up.
+- **A suppression retires a CARD; `expandOnshore` renders one provision as FIVE cards. So the firm declares
+  which it means.** The suppress dialog carries an opt-in checkbox, off by default. Unticked writes the
+  per-card row (`dubai/ps2`) exactly as before. Ticked writes ONE row keyed on the `provisionId` itself
+  (`provision/ps2`), which retires every card stating that provision and which one `DELETE` lifts. No
+  migration was needed: the provision key already satisfies `00037`'s `builtin_rule_key` shape CHECK and
+  cannot collide with a catalogue key, because `provision` is not a member of `JURISDICTIONS`.
+  - **Why one row and not five.** A five-row fan-out is ONE statement: a sibling a colleague had already
+    retired aborts it on the unique constraint and the admin loses even the card they opened — and the
+    likeliest route to the checkbox is the notice reading "this copy is still active", i.e. exactly that
+    state. It would also stamp five immutable copies of one reason on a table whose `UPDATE` is revoked, so
+    a sentence written about Dubai would stand permanently as the firm's ground for retiring the provision
+    in four other forums. One row means one reason, and symmetric undo for free.
+  - **Both keys can be live at once, and that is a real state.** A firm retires `dubai/ps2` for a
+    Dubai-specific reason and later concludes the provision is wrong everywhere. The narrower row is the one
+    RENDERED — its reason is the one a colleague reading that card needs — but Restore lifts every row
+    holding the card down, in one statement, because lifting only the narrower one would leave the card
+    muted by the wider one having just announced it was restored. What survives a provision restore is the
+    independent retirement of OTHER cards, never this one's.
+  - **What a restore actually brings back is counted, not assumed.** The confirm states the number of cards
+    the `DELETE` will free — `provisionForumCount + 1` minus the siblings holding their own row — and names
+    the copies that stay retired under their own reasons. The `DELETE` carries `.select()`, because PostgREST
+    reports identical success for five rows and for none.
+  - **A retired rule stays VISIBLE and searchable.** Hiding it would send the next colleague looking for a
+    rule they know exists and finding nothing, which is how a firm re-adds the very rule it retired. It
+    renders muted, with the reason beside it, and without Calculate or "Add to case".
+  - **Deadlines already attached are not touched**, and the dialog says so. A committed deadline is an
+    obligation of record, not a live projection of the rule. But a built-in retired while the attach dialog
+    was open is refused at the write: that dialog's revalidation was gated on `rowId`, which only a FIRM rule
+    carries, so every built-in fell straight through it.
+
 - **Who set this date.** `created_by` was populated on `case_deadlines` from the day it existed and never
   selected. It now renders, on rules and on history rows too, and a toggle or delete against a row a
   colleague already removed reports that rather than announcing a change that was never written. `00038` adds
