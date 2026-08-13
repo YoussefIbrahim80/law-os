@@ -1,11 +1,17 @@
 -- E-CASE — 00037: a firm can retire a built-in court rule it knows to be wrong.
 --
--- The verified UAE corpus is BUILT-IN: 46 rules defined bilingually in src/lib/court-rules-catalogue.ts,
--- deliberately in code rather than seeded per tenant (00031's "WHY THERE IS NO SEED HERE" — a seed covers
--- the firms that exist the day it runs and silently misses every firm created afterwards). That decision is
--- still the right one, and it has one consequence nobody costed at the time: the corpus is READ-ONLY to the
--- people who use it. A firm that finds an error in a shipped rule can add a corrected rule of its own
--- alongside it and cannot remove the wrong one.
+-- The verified UAE corpus is BUILT-IN: 150 rules across seven court systems, defined bilingually in
+-- src/lib/court-rules-catalogue.ts, deliberately in code rather than seeded per tenant (00031's "WHY THERE
+-- IS NO SEED HERE" — a seed covers the firms that exist the day it runs and silently misses every firm
+-- created afterwards). That decision is still the right one, and it has one consequence nobody costed at the
+-- time: the corpus is READ-ONLY to the people who use it. A firm that finds an error in a shipped rule can
+-- add a corrected rule of its own alongside it and cannot remove the wrong one.
+--
+-- 🔢 THE COUNT WAS 46 WHEN THIS FILE WAS WRITTEN AND IS 150 NOW (§3.1's coverage pass, which also added the
+-- seventh court system). Restated here rather than left stale because E below REASONS FROM IT when choosing
+-- the per-tenant cap, and a stale premise in a sizing argument is the version of "out of date" that gets
+-- reused. Nothing about the applied schema changes with the number — this is a comment, and 00037 does not
+-- need re-running.
 --
 -- What that produces on the page today is worse than a missing feature. The built-in renders ABOVE the firm's
 -- correction (the merged list puts the official corpus first) and carries no "Firm rule" badge, while the
@@ -97,11 +103,12 @@ CREATE TABLE IF NOT EXISTS public.court_rule_suppressions (
   CONSTRAINT court_rule_suppressions_unique UNIQUE (tenant_id, builtin_rule_key),
 
   -- The key must LOOK like a catalogue key. Every key in src/lib/court-rules-catalogue.ts is
-  -- `<jurisdiction>/<short id>` (all 46 of them, from 'dubai/d1' to 'sharjah/s5'), and the SLASH is what
-  -- carries the protection: a UUID has none, so this also refuses a firm rule's id being filed here — which
-  -- would be a silent no-op, since a firm rule is deleted rather than suppressed and nothing would ever read
-  -- the row again. That is the same "a UUID has no slash" property `DisplayRule.key` already relies on to
-  -- keep built-in and firm identities from colliding.
+  -- `<jurisdiction>/<short id>` — all 150 of them, 'abudhabi/a1' first and 'sharjah/s6' last in sort order,
+  -- the longest being 'abudhabi/ps15' at 13 characters, comfortably inside the 64 below — and the SLASH is
+  -- what carries the protection: a UUID has none, so this also refuses a firm rule's id being filed here —
+  -- which would be a silent no-op, since a firm rule is deleted rather than suppressed and nothing would
+  -- ever read the row again. That is the same "a UUID has no slash" property `DisplayRule.key` already
+  -- relies on to keep built-in and firm identities from colliding.
   --
   -- The character class is wider than today's corpus needs (hyphens and digits on both sides) on purpose:
   -- the constraint exists to exclude a UUID and junk, not to pin the catalogue's naming scheme, and a
@@ -279,8 +286,16 @@ CREATE TRIGGER guard_suppression_change
 --    siblings had one each).
 --
 --    500 matches MAX_FIRM_RULES, which is convenient but not the argument. The argument is that the corpus
---    this table overlays holds 46 rules today; a firm that has retired all of them has stopped using the
---    feature, and 500 leaves an order of magnitude of headroom for the catalogue to grow into.
+--    this table overlays holds 150 rules today; a firm that has retired all of them has stopped using the
+--    feature, and 500 leaves headroom for the catalogue to grow into.
+--
+--    ⚠️ THE CONCLUSION SURVIVED A CHANGE ITS REASONING DID NOT. That sentence read "46 rules today" and
+--    "an order of magnitude of headroom" until §3.1 took the corpus to 150, at which point the headroom is
+--    3.3x. 500 is still comfortably above the whole corpus, so the CAP does not move — but the margin a
+--    future author would reuse when asked "can we raise the corpus again?" is a third of what the old
+--    sentence implied, and the right way to answer that question is to re-check this line against
+--    BUILT_IN_RULES.length rather than against the adjective. The cap must clear the WHOLE corpus, since
+--    retiring every built-in rule is a state one firm can legitimately reach.
 --
 --    STATEMENT-level with a transition table, not BEFORE-EACH-ROW: a per-row trigger counting existing rows
 --    cannot see rows inserted earlier in its own statement, so a bulk insert slips straight past it (the

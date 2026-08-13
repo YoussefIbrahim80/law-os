@@ -14,8 +14,9 @@
 // identical/comparable, and stamps each vector with its own case's tenant_id.
 //
 // AUTH: a shared secret (EMBED_CORPUS_SECRET), NOT user auth — this endpoint holds the SERVICE-ROLE
-// key (bypasses RLS), so it must be unreachable by users. Send `Authorization: Bearer <secret>` or
-// `?secret=<secret>`.
+// key (bypasses RLS), so it must be unreachable by users. Send `Authorization: Bearer <secret>`.
+// The header is the ONLY accepted form: a `?secret=` query fallback was removed because a secret in a
+// URL leaks into hosting/proxy access logs and browser history (CWE-598).
 //
 // ENV required: EMBED_CORPUS_SECRET, OPENAI_API_KEY, NEXT_PUBLIC_SUPABASE_URL, and SUPABASE_SECRET_KEY
 // (the `sb_secret_...` key — NOT the publishable/anon key).
@@ -38,10 +39,13 @@ async function handle(request: NextRequest): Promise<Response> {
     return Response.json({ error: "Worker not configured.", code: "not_configured" }, { status: 500 });
   }
   const url = new URL(request.url);
+  // Bearer header ONLY. A `?secret=` query fallback used to be accepted here, but a secret in a URL
+  // leaks into hosting/proxy access logs and browser history (CWE-598), and nothing used it —
+  // supabase/scheduled/crons.sql authenticates both jobs with `Authorization: Bearer`.
   const authHeader = request.headers.get("authorization") ?? "";
   const provided = authHeader.toLowerCase().startsWith("bearer ")
     ? authHeader.slice(7).trim()
-    : (url.searchParams.get("secret") ?? "");
+    : "";
   if (!provided || provided !== secret) {
     return Response.json({ error: "Unauthorized.", code: "unauthorized" }, { status: 401 });
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -20,9 +20,20 @@ import {
 } from "@/lib/supabase/queries";
 import {
   CASE_DEADLINES_FETCH_LIMIT,
+  DEADLINE_SOURCE_FEATURE,
+  canonicalDeadlineIdentity,
   daysUntil,
+  deadlineIdentityOfSourceKey,
+  deadlineSourceKey,
   friendlyRuleError,
   isSafeSourceUrl,
+  // The two localizers live in `@/lib/court-rules` beside `localizedRuleTitle` rather than here, because
+  // this tab is not the only reader of a durable bilingual pair — /court-rules' `CalcRow` has rendered
+  // `rule_title`/`rule_title_ar` with the same fallback since 00031, and a second hand-rolled ternary is how
+  // the two surfaces come to disagree about what an Arabic reader sees. One rule, one implementation.
+  localizedDeadlineDescription,
+  localizedDeadlineTitle,
+  deadlineTitleIsFallback,
   urgencyClasses,
   urgencyOf,
 } from "@/lib/court-rules";
@@ -98,6 +109,121 @@ function asDbFault(e: unknown): DbFault {
   return { code: null };
 }
 
+/**
+ * WHICH ROWS ON THIS MATTER MIGHT BE TWO COPIES OF ONE OBLIGATION — the ids to warn on.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * WHY THE TAB HAS TO ASK AT ALL
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * `case_deadlines.source_key` has had THREE shapes across this branch (see `deadlineIdentity`), and the
+ * 00031 D unique index dedupes on the stored string — so it cannot refuse a second copy of one obligation
+ * written under an older shape. The attach dialog looks for those on the way in and adopts the ones whose key
+ * records a forum, but two cases survive it on purpose: a bare `provision/<localId>@<date>` row can never be
+ * attributed to a court calendar and so must never be adopted, and two adoptable rows on one matter cannot be
+ * merged without a human choosing which stored legal deadline dies. Both are then permanent, and the dialog's
+ * sentence is read once by the person attaching. THIS is the surface a colleague meets weeks later, and the
+ * only one with a Delete button — which is the whole argument for the warning being here as well as there: a
+ * duplicate a reader cannot attribute is not meaningfully more visible than a silent overwrite.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * TWO PARTITIONS, ONE SENTENCE — AND THE SPLIT IS STILL LOAD-BEARING
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * CERTAIN: two rows whose identities canonicalise to the SAME non-null value on the same event date. The
+ * provision, the event date and the court calendar are all pinned, so these are one obligation stored twice.
+ * `dubai/ps2@D` beside `federal/ps2@D`, or either beside today's `provision/ps2#onshore5@D`.
+ *
+ * POSSIBLE: a row in the bare `provision/<localId>@<date>` shape — which canonicalises to NULL because the
+ * forum is exactly the fact it omits — sharing a provision and an event date with any other row.
+ *
+ * BOTH RENDER `deadlineMaybeSuperseded`, and that is a decision rather than an economy. What a reader can DO
+ * is identical in the two cases (compare the two dates, delete the one that no longer applies), and even in
+ * the certain partition WHICH of the pair is superseded is unknowable from the rows alone — "certain" means
+ * they are one obligation, not that one of them is stale. So the hedged sentence is true of both, and a
+ * second, stronger sentence would be a distinction the reader could not act on differently.
+ *
+ * THE SPLIT STILL DECIDES WHICH ROWS ARE FLAGGED, which is why it is computed rather than collapsed.
+ * Grouping on the provision ALONE would flag `dubai/ps2@D` beside `sharjah/ps2@D` — and those two are not
+ * duplicates at all: Sharjah's four-day week genuinely computes a different date from the same provision and
+ * the same event, on 52 or 53 of the 365 event dates in a year. Telling a lawyer to delete one of THOSE is
+ * telling them to delete a filing window that applies. So a possible-duplicate group must be anchored by a
+ * row whose forum is actually unknown; the certain partition is what lets the rest be paired without it.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * WHAT THIS DELIBERATELY DOES NOT CLAIM
+ * ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ * Rows another feature wrote, rows with no `source_key` (written before 00031, or read at the `legacy` rung
+ * of `getCaseDeadlines`), and keys this module cannot parse are all SKIPPED rather than guessed at. Nothing is
+ * ever inferred from key TEXT: `canonicalDeadlineIdentity` resolves against maps generated forward out of the
+ * catalogue, for the reason `expandOnshore` gives.
+ *
+ * ⚠️ AND IT IS INCOMPLETE IN ONE DIRECTION BY CONSTRUCTION. It sees only the rows in hand, so on a matter past
+ * `CASE_DEADLINES_FETCH_LIMIT` a pair split across the cap is not flagged. That is the safe direction — it
+ * under-warns rather than accusing a row of duplicating something the reader cannot see — and the truncation
+ * notice already sits above this list saying the list is not all of them.
+ *
+ * The "@" between an identity and an event date is built by `deadlineSourceKey`, never typed here: it is the
+ * one function that owns that join, and the module-private `SOURCE_KEY_SEPARATOR` beside it exists so that no
+ * second reader restates the separator as a literal.
+ */
+function supersededDeadlineIds(rows: readonly CaseDeadlineListRow[]): Set<string> {
+  const resolved: {
+    id: string;
+    canonical: string | null;
+    provision: string | null;
+    eventDate: string;
+  }[] = [];
+  for (const row of rows) {
+    // Confined to rows THIS feature wrote. A deadline typed in by hand, or one written by §9's
+    // email-to-case, carries a key this vocabulary has no business interpreting.
+    if (row.source_feature !== DEADLINE_SOURCE_FEATURE) continue;
+    const parsed = deadlineIdentityOfSourceKey(row.source_key);
+    if (!parsed) continue;
+    const { canonical, provision } = canonicalDeadlineIdentity(parsed.identity);
+    resolved.push({ id: row.id, canonical, provision, eventDate: parsed.eventDate });
+  }
+
+  /** Ids sharing a group key. One helper for both passes so the two cannot come to bucket differently. */
+  const bucket = (keyOf: (r: (typeof resolved)[number]) => string | null) => {
+    const groups = new Map<string, string[]>();
+    for (const r of resolved) {
+      const key = keyOf(r);
+      if (key === null) continue;
+      const existing = groups.get(key);
+      if (existing) existing.push(r.id);
+      else groups.set(key, [r.id]);
+    }
+    return groups;
+  };
+
+  const flagged = new Set<string>();
+
+  // CERTAIN — same canonical identity, same event date.
+  for (const ids of bucket((r) => (r.canonical === null ? null : deadlineSourceKey(r.canonical, r.eventDate))).values()) {
+    if (ids.length > 1) for (const id of ids) flagged.add(id);
+  }
+
+  // POSSIBLE — a row whose forum was never recorded, sitting on a matter that also carries a KNOWN-forum row
+  // for the same provision and event date. The bare row may be either forum's answer, so it may duplicate
+  // one of them — that is what gets said.
+  //
+  // ⚠️ ONLY THE BARE ROW IS FLAGGED, AND THAT IS THE WHOLE CORRECTION. This used to flag every row in the
+  // group. A legitimate Dubai + Sharjah pair — different court calendars, so genuinely different answers to
+  // different obligations, which this function's own contract says must NEVER be paired — was therefore
+  // accused of being a duplicate the moment ANY bare row happened to share their provision and event date.
+  // Two correct deadlines were told one of them was superseded, and the reader's only recourse was to delete
+  // a stored legal deadline that was fine. Nothing is uncertain about the known-forum rows: their identity
+  // is fully recorded. The uncertainty belongs entirely to the bare row, so the badge does too.
+  const byProvision = bucket((r) => (r.provision === null ? null : deadlineSourceKey(r.provision, r.eventDate)));
+  for (const r of resolved) {
+    if (r.canonical !== null || r.provision === null) continue;
+    const ids = byProvision.get(deadlineSourceKey(r.provision, r.eventDate)) ?? [];
+    // `ids.length > 1` means at least one OTHER row shares this provision and date. Flag this row alone.
+    if (ids.length > 1) flagged.add(r.id);
+  }
+
+  return flagged;
+}
+
 interface Hearing { id: string; hearing_date: string; hall: string | null; decision: string | null; }
 interface Doc { id: string; name: string; file_type: string; created_at: string; }
 interface Task { id: string; subject: string; status: string; due_date: string | null; }
@@ -151,9 +277,11 @@ export default function CaseDetailPage() {
   const [docs, setDocs] = useState<Doc[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  /** `CaseDeadlineListRow`, not `CaseDeadlineRow`: the read now also returns the 00036 provenance columns and
-   *  the resolved author. Every one of those fields is present on every row and null where the read had to
-   *  degrade, so nothing below has to distinguish "column not selected" from "column empty". */
+  /** `CaseDeadlineListRow`, not `CaseDeadlineRow`: the read now also returns the 00036 provenance columns,
+   *  the 00044 `title_ar`/`description_ar` pair and the resolved author. Every one of those fields is present
+   *  on every row and null where the read had to degrade, so nothing below has to distinguish "column not
+   *  selected" from "column empty" — which is what lets `localizedDeadlineTitle` be a plain fallback rather
+   *  than a three-way test against a flag. */
   const [deadlines, setDeadlines] = useState<CaseDeadlineListRow[]>([]);
   /** Separate from `error`: a deadlines read that fails must not blank a case that loaded fine, and an
    *  empty list must not stand in for a failed one — "no deadlines" and "we could not tell you" are
@@ -512,6 +640,12 @@ export default function CaseDetailPage() {
     [supabase, tCourtRules, announce]
   );
 
+  /** Recomputed only when the row set changes, and it changes on every path that can alter it — the page
+   *  load, the tab's own Retry, a delete, and a done/pending toggle all go through `setDeadlines`. Deleting
+   *  one half of a pair must clear the warning off the other half, and that falls out of deriving this from
+   *  the list rather than storing it beside it. */
+  const supersededIds = useMemo(() => supersededDeadlineIds(deadlines), [deadlines]);
+
   const openEdit = () => {
     if (caseData) {
       setEditForm({ ...caseData });
@@ -815,45 +949,118 @@ export default function CaseDetailPage() {
                   // there. Status wins where it is set; urgency describes what is still outstanding.
                   const done = d.status === "done";
                   const urgency = urgencyOf(remaining);
+                  // Resolved ONCE per row, above the four places that read them. The title is read by the
+                  // visible line AND by two aria-labels, and the previous version of this list had all three
+                  // reading `d.title` directly — so any fix applied to the visible string only would have
+                  // left a screen-reader user hearing the other language. Naming them here makes that
+                  // impossible to get half-right.
+                  //
+                  // Both are pure reads of the STORED row. Nothing here resolves the rule again, so the
+                  // rendered text cannot diverge from the durable copy: what a lawyer sees is what the
+                  // record says. (That is the same reason the due date beside it is not recomputed —
+                  // `docs/court-rules.md` records why render-time resolution was rejected.)
+                  const deadlineTitle = localizedDeadlineTitle(d, locale);
+                  const deadlineDescription = localizedDeadlineDescription(d, locale);
                   return (
                     <div key={d.id} className="flex items-start justify-between gap-3 border-b pb-2 text-sm">
                       <div className="min-w-0">
-                        {/* BIDI on these TWO strings, because these two are source content. The stored title
-                            is in whichever language the person who attached it was working in, and the
-                            citation is always Latin-script English — so on /ar the citation is guaranteed to
-                            be the wrong way round, and on /en any Arabic-attached deadline is. Rendering them
-                            bare let the page's own direction win over the text's, which puts trailing
-                            punctuation and bracketed article numbers at the wrong end and keeps a screen
-                            reader on the page-locale voice (WCAG 3.1.2). /court-rules routes these same two
-                            strings through BidiText. */}
-                        <BidiText className="font-medium text-foreground" text={d.title} />
+                        {/* BIDI on these TWO strings, because these two are source content. The citation is
+                            always Latin-script English, so on /ar it is guaranteed to be the wrong way round
+                            without it. Rendering them bare let the page's own direction win over the text's,
+                            which puts trailing punctuation and bracketed article numbers at the wrong end and
+                            keeps a screen reader on the page-locale voice (WCAG 3.1.2). /court-rules routes
+                            these same two strings through BidiText.
+
+                            STILL BidiText on the title although 00044 now stores both languages, because
+                            `localizedDeadlineTitle` can only ever return what some earlier write PUT on the
+                            row, and two kinds of row still hand back the other language: one attached before
+                            00044 (whose single `title` holds the attacher's language), and a firm rule whose
+                            `title_ar` the firm left empty. An /ar reader meets English on both, and the
+                            direction has to follow the string rather than the page.
+
+                            The first of those is now REPAIRABLE — the attach handler rewrites a `title` that
+                            byte-equals the rule's own Arabic once 00044's columns exist to move it into — but
+                            repairable is not repaired: the fix runs when somebody re-attaches that rule at
+                            that event date, so a row nobody touches again keeps the language it was written
+                            in indefinitely. This renderer must go on assuming the worst about every row it is
+                            handed, which is what it already does. */}
+                        <BidiText className="font-medium text-foreground" text={deadlineTitle} />
+                        {/* Said out loud here too, and this is the surface that matters more: the rules page
+                            is a reference the lawyer is browsing, whereas this is the durable record on a
+                            live matter. One direction only — see `deadlineTitleIsFallback`, which refuses to
+                            guess the language of a pre-00044 `title` on /en rather than caption a guess. */}
+                        {deadlineTitleIsFallback(d, locale) && (
+                          <p className="text-xs text-gray-500 italic">{tCourtRules("titleFallback")}</p>
+                        )}
                         {d.source && <BidiText className="text-xs text-gray-500" text={d.source} />}
-                        {d.description && (
+                        {deadlineDescription && (
                           /* And NOT on the description, which is the other kind of string. `contentDir`
                              warns about this case in its own docstring: it decides by script majority, so it
                              is for content whose language is not pinned to the interface, never for
                              "page-language commentary that quotes a long foreign passage". That is precisely
-                             what this is. /court-rules builds it from `deadlineDescription` plus the caveat
-                             sentences — written in the UI language of whoever attached the deadline — and
-                             interpolates `rule.titleEn` into the middle of it, an English rule title one to
-                             three lines long.
+                             what this is. /court-rules builds it from the `deadlineDescription` MESSAGE KEY
+                             (not the local const above — same word, different thing) plus the caveat
+                             sentences, and interpolates the rule title into the middle of it, a title one to
+                             three lines long. Before 00044 those sentences were written in the UI language
+                             of whoever attached the deadline and there was only one of them; now both
+                             language versions are composed and stored, and this renders the reader's.
 
-                             The interpolated title outweighs the sentence carrying it: for the first ten
-                             built-in rules an Arabic description came out ltr/en on /ar in ten cases out of
-                             ten (~26 Arabic letters against 97-162 Latin). A screen reader then reads an
+                             The interpolated title can outweigh the sentence carrying it. MEASURED BEFORE
+                             00044, when the Arabic sentence always carried the ENGLISH title: for the first
+                             ten built-in rules an Arabic description came out ltr/en on /ar in ten cases out
+                             of ten (~26 Arabic letters against 97-162 Latin). A screen reader then reads an
                              Arabic sentence with the English voice, and its clauses sit at the wrong ends of
                              the line. Worse, the verdict is not even stable: append the longest caveat and
                              the Arabic count passes the Latin one, so the SAME sentence flips direction
-                             depending on whether the calculation happened to raise a caveat. Commentary
-                             inherits the page it was written for, so let it.
+                             depending on whether the calculation happened to raise a caveat.
 
-                             What is left is the deferral already recorded in docs/court-rules.md for the
-                             title: `case_deadlines` stores one language and not two, so a description added
-                             on /en still reads as English text on /ar. That is a LANGUAGE mismatch, which
-                             only a column-adding migration fixes and which the doc has weighed, and it is
-                             the rarer case — the common one is a firm working in Arabic reading its own
-                             Arabic, which is the case that is wrong today. */
-                          <p className="text-xs text-amber-800 dark:text-amber-300">{d.description}</p>
+                             Those exact ratios no longer describe a NEW row — the Arabic composition
+                             interpolates the Arabic title — but the argument is unchanged and now has a
+                             second case it also has to cover: a firm rule with no `title_ar` puts an English
+                             title back inside the Arabic sentence, and a pre-00044 row falls back to the
+                             other language wholesale. Script majority would still decide those by counting
+                             letters. Commentary inherits the page it was written for, so let it.
+
+                             THE DEFERRAL THIS PARAGRAPH USED TO END ON IS NOW CLOSED. It said that
+                             `case_deadlines` stores one language and not two, so a description added on /en
+                             still reads as English text on /ar, and that only a column-adding migration
+                             would fix it. That migration is 00044: the attach paths on /court-rules compose
+                             the sentence TWICE, once per language, and write both columns, so an Arabic
+                             reader now gets the Arabic paragraph on a row attached from /en.
+                             `localizedDeadlineDescription` picks between them.
+
+                             It changes nothing about the direction decision above, and that is the point:
+                             the string this renders is still page-locale commentary — chosen for the reader
+                             rather than inherited from the attacher — so it still must not be re-guessed by
+                             script majority. What is left is the row shapes 00044 cannot reach backwards: a
+                             database where 00044 has not been applied at all, where the read degrades a rung
+                             and this renders exactly what it renders today, and a pre-00044 row nobody
+                             re-attaches. A row that IS re-attached at its own event date is now repaired by
+                             the attach handler — it fills a missing `description_ar` and rewrites a
+                             `description` holding the Arabic paragraph — but only where the Arabic
+                             composition it built byte-equals what is stored, so a copy edit to any caveat
+                             string since that row was written leaves it exactly as it is. Under-repair, never
+                             a rewrite on a guess. */
+                          <p className="text-xs text-amber-800 dark:text-amber-300">{deadlineDescription}</p>
+                        )}
+                        {/* THIS ROW MAY BE ONE OF TWO COPIES OF ONE OBLIGATION.
+                            `supersededDeadlineIds` above carries the whole of the reasoning — which pairs
+                            count, why one sentence serves both partitions, and what it refuses to claim.
+
+                            ON THE ROW rather than once at the top of the panel, because the reader's next act
+                            is a comparison between two specific dates and a Delete on one of them, and a
+                            panel-level notice cannot say WHICH rows. Both members of a pair are marked for
+                            the same reason: neither of them is the wrong one until a human has compared them,
+                            so marking only one would nominate a victim this data cannot nominate.
+
+                            Page-locale commentary, so NOT BidiText — this is the product speaking in its own
+                            voice about two of its own rows, with nothing interpolated that could be the other
+                            language. The same reasoning the description below already carries. */}
+                        {supersededIds.has(d.id) && (
+                          <p className="text-xs text-amber-800 dark:text-amber-300 flex items-start gap-1">
+                            <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+                            {tCourtRules("deadlineMaybeSuperseded")}
+                          </p>
                         )}
                         {/* WHERE THIS DATE CAME FROM. Until now the tab showed the citation string and
                             nothing else, so a date computed from a built-in rule checked against the
@@ -884,7 +1091,7 @@ export default function CaseDetailPage() {
                           size="sm"
                           className="h-7"
                           onClick={() => void toggleDeadlineDone(d)}
-                          aria-label={`${done ? tCourtRules("markPending") : tCourtRules("markDone")}: ${d.title}`}
+                          aria-label={`${done ? tCourtRules("markPending") : tCourtRules("markDone")}: ${deadlineTitle}`}
                           title={done ? tCourtRules("markPending") : tCourtRules("markDone")}
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -894,7 +1101,7 @@ export default function CaseDetailPage() {
                           size="sm"
                           className="h-7 text-red-700 dark:text-red-300"
                           onClick={() => requestDeadlineDelete(d)}
-                          aria-label={`${tCommon("delete")}: ${d.title}`}
+                          aria-label={`${tCommon("delete")}: ${deadlineTitle}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </Button>

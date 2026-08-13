@@ -79,25 +79,26 @@
 --    makes stale; correcting that sentence belongs to whoever owns 00037. Nothing about the two files'
 --    apply order depends on it, because neither creates an object the other creates.)
 --
---      ⛔ DO NOT RE-RUN 00033 AFTER THIS FILE. 00033 E still carries its own
---         `CREATE OR REPLACE FUNCTION public.court_rules_migrations_ok()`, and the RUNBOOK still invites a
---         one-off re-run of 00033. Running it after 00036 replaces the body below with 00033's, which knows
---         nothing about the provenance columns — leaving `/api/health` reporting
---         `court_rules_behaviour_00031: true` on a database where A and B never landed. Green while
---         incomplete, which is the precise failure 00033 E was written to end, one file further along.
---         If both must be applied, the order is 00033 THEN 00036.
---
---      ✅ THE MECHANICAL FIX belongs in 00033, not here: delete its E block, exactly as 00031 and 00032 had
---         theirs deleted, leaving the probe defined in one file. That file is not this file's to edit, so it
---         is called out in the result and in the RUNBOOK instead. Until it is done, the ⛔ above is the whole
---         of the protection, and a comment is a weaker enforcement point than a deletion — which is itself
---         the §5 lesson, admitted rather than papered over.
+--      ✅ RESOLVED MECHANICALLY, not by comment. This block used to carry a ⛔ "DO NOT RE-RUN 00033 AFTER
+--         THIS FILE", because 00033 E still held its own `CREATE OR REPLACE FUNCTION
+--         public.court_rules_migrations_ok()` and a one-off re-run would have replaced the body below with
+--         one that knows nothing about the provenance columns — `/api/health` green on a database where A
+--         and B never landed. 00033 E has since been DELETED down to a comment, exactly as 00031's and
+--         00032's copies were, so the probe is created in this file and nowhere else and the ordering
+--         hazard no longer exists. Recorded rather than removed: a comment is a weaker enforcement point
+--         than a deletion (the §5 lesson), and this is what it looks like when the deletion finally lands.
 --
 -- Additive + idempotent, and safe to re-apply on a database where it has already run: ADD COLUMN IF NOT
 -- EXISTS, a guarded ADD CONSTRAINT, a VALIDATE that is a no-op on an already-validated constraint, and
 -- CREATE OR REPLACE. Nothing here rewrites an existing row.
 --
 -- Apply in the Supabase SQL Editor AFTER 00035.
+--
+-- 🔁 RE-APPLY REQUIRED ON THE LIVE DATABASE (added with 00041's fix pass). D gained one clause: that a closed
+--    set EXISTS on `court_rules.jurisdiction` at all. See the note beside it in D for why that is an
+--    existence test rather than a content test. Re-run this whole file, then confirm with
+--    `SELECT public.court_rules_migrations_ok();` — expected `t`, because the live database has carried the
+--    constraint since 00039. The full ordered runbook for that pass is in 00041's header.
 
 SET search_path = public, extensions;
 
@@ -257,6 +258,20 @@ BEGIN
      AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_deadlines_case_required')
      AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_source_url_scheme')
      AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'court_rules_period_paired')
+     -- 00031 B: there is a closed set on `jurisdiction` AT ALL. Added late, because there was a stretch of
+     -- this chain where there was not one and nothing said so: the row had been lifted out of 00031's loop
+     -- into 00039, which left every database applied 00031..00038 — a pause the RUNBOOK sanctions — storing
+     -- any string at all in the column the rules page GROUPS BY, while this probe reported green.
+     --
+     -- ⚠️ DELIBERATELY AN EXISTENCE TEST, which 00039 B rightly derides for its own purposes. The two probes
+     -- ask different questions and both are needed. `court_rules_coverage_ok()` asks "are the members the
+     -- RIGHT SEVEN" — a content question, and the wrong one to ask here, because this function must stay
+     -- green at 00036 on a database that has not reached 00039. This clause asks the FLOOR question: "is the
+     -- column constrained to a fixed list at all". "There is no closed set" is precisely the hole, and it is
+     -- precisely what a floor probe is for. `conrelid` is pinned per the note above.
+     AND EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conname = 'court_rules_jurisdiction_check'
+                    AND conrelid = 'public.court_rules'::regclass)
      -- 00031 B.1: the rename happened (a database still on 00002 has period_days).
      AND EXISTS (SELECT 1 FROM information_schema.columns
                   WHERE table_schema = 'public' AND table_name = 'court_rules'
@@ -282,7 +297,11 @@ BEGIN
               AND p.proname  = 'enforce_court_rule_calc_cap'
               AND p.pronargs = 0
               AND p.prosecdef
-              AND p.prosrc LIKE '%DELETE FROM public.court_rule_calcs%'
+              -- `position()`, not `LIKE`: `court_rule_calcs` contains three underscores, and `_` is LIKE's
+              -- single-character wildcard, so the pattern this used to be also accepted a body deleting
+              -- from `courtXruleXcalcs`. Harmless here in practice and a false green in principle — the
+              -- same defect 00041 was re-opened for. One notation, no metacharacters, nothing to remember.
+              AND position('DELETE FROM public.court_rule_calcs' in p.prosrc) > 0
               AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')
          )
      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'court_rule_calcs_cap' AND NOT tgisinternal)

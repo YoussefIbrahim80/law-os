@@ -76,9 +76,24 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // next-intl recommended matcher: run on every path EXCEPT api routes, Next.js
-  // internals (_next, _vercel) and static files (anything containing a dot). This
-  // ensures locale-less page routes (e.g. /login) reach the proxy so next-intl can
+  // Run on every path EXCEPT api routes, Next.js internals (_next, _vercel) and static
+  // files. Locale-less page routes (e.g. /login) must reach the proxy so next-intl can
   // redirect them to the localized route instead of 404ing.
-  matcher: "/((?!api|trpc|_next|_vercel|.*\\..*).*)",
+  //
+  // The static-file exclusion is anchored to a KNOWN EXTENSION at the end of the path
+  // (`\.svg$`), matching the style of Next's own documented example
+  // (`'/((?!api|_next/static|_next/image|.*\\.png$).*)'`, see
+  // node_modules/next/dist/docs/01-app/03-api-reference/03-file-conventions/proxy.md).
+  //
+  // It deliberately does NOT use the widely-copied `.*\..*` form, which excludes any path
+  // containing a dot ANYWHERE and so skipped two things it should not have:
+  //   1. Any page URL with a dot in a dynamic segment (e.g. /en/cases/a.b) — no locale
+  //      cookie, no session refresh, no auth redirect.
+  //   2. Every RSC/payload request (/en/dashboard.rsc, /en/court-rules.json). Next appends
+  //      an optional `(\.json|\.rsc|...)` group to the compiled matcher precisely so the
+  //      proxy runs for a matched page's payload requests; `.*\..*` defeated that, leaving
+  //      prefetch/soft-navigation payloads unguarded.
+  // Verified against Next's own getMiddlewareMatchers compiler over the real route list.
+  matcher:
+    "/((?!api|trpc|_next|_vercel|.*\\.(?:svg|ttf|woff2?|png|jpe?g|gif|ico|webp|avif|css|js|mjs|map|txt|xml|webmanifest)$).*)",
 };

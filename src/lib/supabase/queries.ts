@@ -529,14 +529,18 @@ export async function getOnboardingTemplateSteps(
 // §3 court rules
 // ---------------------------------------------------------------------------------------------
 
-// One unbroken literal, for the reason ONBOARDING_COLS is: supabase-js parses the select list at the TYPE
-// level, and a concatenated string degrades the row type to GenericStringError.
-/** Exported (like ONBOARDING_COLS) because the rule editor selects the SAME columns back after a write and
- *  splices the row straight into state with no refetch. Keeping a second copy of this list in the page meant
- *  a column added to `CourtRuleRow` with only this file updated would render the just-saved card with an
- *  undefined field until a full reload — and the supabase client is untyped here, so nothing would catch it.
+// One unbroken literal EACH, for the reason ONBOARDING_COLS is: supabase-js parses the select list at the
+// TYPE level, and a concatenated string degrades the row type to GenericStringError — so the two lists below
+// repeat their shared columns rather than being built from a fragment.
+/** These lists are exported (through `courtRuleCols`), like ONBOARDING_COLS, because the rule editor selects
+ *  the SAME columns back after a write and splices the row straight into state with no refetch. Keeping a
+ *  second copy of this list in the page meant a column added to `CourtRuleRow` with only this file updated
+ *  would render the just-saved card with an undefined field until a full reload — and the supabase client is
+ *  untyped here, so nothing would catch it.
  *
- *  `updated_at` and `created_by` are both 00002-era columns (00002:190-211) that this list simply never
+ *  `updated_at` and `created_by` are both 00002-era columns (`court_rules` is created at 00002:197-211, with
+ *  `created_by` at :208 and `updated_at` at :210 — narrowed from a 190-211 range that started inside the
+ *  PRECEDING table's definition, so a reader following it landed on `case_deadlines`) that this list never
  *  asked for, and each is added here for a reason the page cannot solve on its own:
  *
  *  `updated_at` is what makes an optimistic-concurrency precondition POSSIBLE. Two lawyers editing the same
@@ -556,18 +560,120 @@ export async function getOnboardingTemplateSteps(
  *
  *  Neither column widens the failure surface of this select: the tolerant read below already degrades the
  *  WHOLE list on 42703 because `jurisdiction`/`category`/`period_unit` are 00031 columns, so a database old
- *  enough to be missing anything here was already taking the fallback. */
-export const COURT_RULE_COLS =
-  "id, title, title_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_by, created_at, updated_at";
+ *  enough to be missing anything here was already taking the fallback.
+ *
+ *  ⚠️ `subject` (00040) DOES widen it, and this is the one case where the sentence above stops being true —
+ *  which is why this is no longer ONE list. A database sitting at 00039 has every other column here and
+ *  would newly take the whole-list fallback for the sake of one nullable field — losing `jurisdiction`,
+ *  which the page GROUPS BY, to gain a filter. 00039 and 00040 are listed in the runbook as a pair and are
+ *  meant to be applied together (00039 alone also leaves the UI offering a Ras Al Khaimah tab the database
+ *  will reject), but migrations here are pasted into the SQL editor one file at a time, so "meant to" is not
+ *  a guarantee: the second paste can fail, be deferred, or land in an aborted transaction. The earlier note
+ *  answered that with "if they are ever split, split this constant too" and left the work for later; it is
+ *  taken now, because the window is one interrupted session wide. `subjectless` below is this list minus the
+ *  one column, and `getFirmCourtRules` degrades onto it — so a missing `subject` costs the MATTER-TYPE
+ *  FILTER and nothing else, the way `getCaseDeadlines` costs only the provenance chips.
+ *
+ *  ⚠️ THE LADDER USED TO COVER THE READ AND NOTHING ELSE, AND THAT WAS NOT A GAP IN THE COVERAGE — IT WAS A
+ *  MISREADING OF WHAT A SELECT LIST DOES ON A WRITE. The paragraph that stood here said the write paths and
+ *  the editor's concurrency re-read "keep selecting the full list through `COURT_RULE_COLS` and stay strict",
+ *  on the reasoning `getOnboardings` gives: a half-migrated database must not silently accept a half-row, and
+ *  a 42703 on save is a fault a lawyer needs to see. Both halves of that are wrong here.
+ *
+ *  PostgREST uses the select list as the statement's RETURNING clause. So `.insert(payload).select(full)`
+ *  against a database without `subject` does not write a row and then fail to read part of it back — the
+ *  WHOLE STATEMENT aborts with 42703/PGRST204 and NOTHING IS WRITTEN. On a 00039-without-00040 database the
+ *  firm could therefore not create or edit a single rule, which is the exact dead end the split of this
+ *  constant was made to cure, reintroduced one layer along by the thing that was meant to cure it. The
+ *  `getOnboardings` reasoning is about a read whose row comes back short; it does not transfer to a write
+ *  whose select list decides whether the write happens at all.
+ *
+ *  And the fault is not one a lawyer can act on. "Could not save" on every rule, forever, on a database whose
+ *  rule LIST renders perfectly, reads as the feature being broken rather than as one migration being late.
+ *
+ *  So the tier is resolved ONCE, by the list read, and every other statement about `court_rules` asks for the
+ *  SAME rung — `courtRuleCols` below is the one accessor, and the page threads the resolved tier to it. The
+ *  strictness that is genuinely worth keeping is in the PAYLOAD, not the select list: the editor still omits
+ *  `subject` only against positive evidence that the column is absent (`subjectAxis === "absent"`), and an
+ *  unanswered read leaves the write strict and its 42703 visible. */
+const COURT_RULE_SELECTS = {
+  full: "id, title, title_ar, citation, source_url, jurisdiction, category, subject, period_value, period_unit, is_official, created_by, created_at, updated_at",
+  /** The same list without `subject` — every column the cards, the editor, the search and the calculator
+   *  actually read, all of them 00031-era or older. This is what a database at 00039-without-00040 gets. */
+  subjectless:
+    "id, title, title_ar, citation, source_url, jurisdiction, category, period_value, period_unit, is_official, created_by, created_at, updated_at",
+} as const;
 
-/** A `court_rules` row as THIS file selects it: `CourtRuleRow` plus the two columns COURT_RULE_COLS adds.
+/** The top rung: what the tolerant read asks for FIRST, and what every other statement gets once that read
+ *  has established the column is there. Exported because it names a specific rung in prose elsewhere; it is
+ *  NOT the thing a call site should reach for, because a call site that hard-codes a rung is a call site that
+ *  cannot agree with the read. Go through `courtRuleCols`. */
+export const COURT_RULE_COLS = COURT_RULE_SELECTS.full;
+
+/**
+ * ⚠️ THE NARROWER RUNG, NOT THE UNION OF THE TWO, AND THAT IS FORCED BY THE SELECT-LIST PARSER.
+ *
+ * `CaseDeadlineSelect` above is a union of six literals and compiles, because the one client that uses it is
+ * untyped — `SupabaseClient` with no schema generic, so `.select()` never parses anything. The court-rules
+ * page holds a TYPED client, and there `.select()` resolves the list against the generated schema at the type
+ * level. Handed a union it tries to parse the union itself and fails with
+ * `ParserError<"Unexpected input: , updated_at">`, which is a compile error and not a runtime one.
+ *
+ * So the STATIC type is the subjectless list — the columns both rungs are guaranteed to return — while the
+ * VALUE is whichever rung the caller asked for. That is the honest direction rather than a convenient one:
+ * the type promises only what every rung delivers, and the runtime variability is carried where it already
+ * was, by `CourtRuleListRow.subject` being OPTIONAL. A caller may not read `.subject` off the parsed row (it
+ * would be claiming a column that may not have been asked for) and every caller already casts to
+ * `CourtRuleListRow`, whose three-state docblock is the whole answer to that question.
+ */
+export type CourtRuleSelect = typeof COURT_RULE_SELECTS.subjectless;
+
+/**
+ * THE ONE PLACE THAT DECIDES WHICH RUNG A `court_rules` STATEMENT ASKS FOR — the list read, the editor's
+ * open-time re-read, the insert, the guarded update and the PGRST116 re-read all come through here.
+ *
+ * `subjectReadable` is a fact about the SCHEMA and comes from the list read's `subjectAvailable`, carried by
+ * the page as `subjectAxis`. It is deliberately NOT re-derived per call site: five statements each deciding
+ * for themselves is five chances to disagree, and the way they disagreed was that the read degraded while the
+ * writes did not, so a database missing 00040 rendered every rule and could save none of them.
+ *
+ * ⚠️ Pass `true` when nothing is known. Silently dropping a column is only defensible against POSITIVE
+ * evidence that it is absent — a select that came back only after the column was removed from it. An
+ * unanswered read (42501, a database behind 00031, the table out of reach) is not that evidence, and asking
+ * for the full list there keeps a genuine 42703 visible instead of papering it over.
+ */
+export function courtRuleCols(subjectReadable: boolean): CourtRuleSelect {
+  // The cast is the whole of what `CourtRuleSelect` documents: the runtime value is the full list when the
+  // column is readable, and the declared type is the rung both share. Widening to `string` instead would
+  // degrade the parsed row to `GenericStringError` and turn every field access into an error.
+  return (subjectReadable ? COURT_RULE_SELECTS.full : COURT_RULE_SELECTS.subjectless) as CourtRuleSelect;
+}
+
+/** A `court_rules` row as THIS file selects it: `CourtRuleRow` plus the two columns COURT_RULE_COLS adds,
+ *  with `subject` re-declared OPTIONAL.
  *
  *  Stated as an INTERSECTION rather than an `extends` interface on purpose. `CourtRuleRow` lives in
  *  src/lib/court-rules.ts and is likely to grow the same two fields there; an interface that re-declared
  *  them would then have to match that declaration exactly or fail to compile, while an intersection simply
- *  narrows to whichever type is more specific. The intersection is also assignable to `CourtRuleRow`
- *  everywhere the existing page uses it, so this is additive in both directions. */
-export type CourtRuleListRow = CourtRuleRow & {
+ *  narrows to whichever type is more specific.
+ *
+ *  The `Omit` is not tidying. `getFirmCourtRules` can return rows read through `subjectless`, which carry no
+ *  `subject` KEY AT ALL, and the three states are three different claims:
+ *    • a value       — the firm classified this rule;
+ *    • `null`        — the firm never said (00040 adds the column bare and deliberately does NOT backfill,
+ *                      because a stamped `civil_commercial` "looks exactly like a fact somebody checked");
+ *    • absent        — nobody could ask, because the column is not there yet.
+ *  Filling the third in with either of the first two is the lie 00040 refused to write as a backfill, one
+ *  layer up. So the type says `subject?`, and `subjectAvailable` on the result — not the field — is what
+ *  tells a caller which question was answered. This is the one place this file does NOT normalize a degraded
+ *  read to a uniform shape the way `normalizeCaseDeadline` does: there, `null` had no prior meaning on those
+ *  columns and the flag could carry the whole distinction; here `null` already means something. */
+export type CourtRuleListRow = Omit<CourtRuleRow, "subject"> & {
+  /** 00040. Absent when the row came from a database that does not have the column — see above; never
+   *  defaulted here. `subjectOf` is still the one place absence becomes a display value, and a surface that
+   *  has been told `subjectAvailable: false` must hide the matter-type affordance rather than show every
+   *  rule under whatever that default is. */
+  subject?: string | null;
   /** Trigger-maintained (00002 §5). The concurrency token described above — never written by the app. */
   updated_at: string | null;
   /** `profiles.id` of whoever inserted the rule, or null (the column is nullable and defaults to auth.uid()). */
@@ -622,46 +728,102 @@ function toleratedReadFault(
  *
  * The official corpus is a BUILT-IN defined in src/lib/court-rules-catalogue.ts, not a seed, so this read
  * returning nothing is the normal state for a firm that has added none — it is emptiness, not failure, and
- * the page still has the 46 built-in rules to show.
+ * the page still has the whole built-in catalogue to show: 150 rules across seven court systems as this is
+ * written. That figure is CHECKABLE rather than remembered — `npx tsx src/lib/court-rules.check.mts` ends in
+ * `ALL PASS (<n> rules in the catalogue)`, counted from BUILT_IN_RULES itself — and it is written down that
+ * way because the sentence used to say 46, the pre-§3.1 count, and stayed there through the widening that
+ * more than tripled it. Nothing in this file depends on the number; a reader deciding whether "the page
+ * still has something to show" is a real consolation does.
  *
- * TOLERANT READ (the project's hand-applied-migration rule): jurisdiction / category / period_unit are added
- * by 00031, and `period_days` is renamed to `period_value` there, so before it is applied every column in
- * this select is missing and the read fails with 42703. Degrading to "no firm rules" keeps the built-in
- * catalogue, the calculator and the case-attach flow fully working on an un-migrated database, and reports
- * WHICH fault it hit — `migrationRequired` or `notPermitted`, never both — so the page can say why the
- * firm's own rules are absent rather than implying it has none, and can name the remedy that will actually
- * work. Writes stay strict.
+ * TOLERANT READ (the project's hand-applied-migration rule), on TWO axes, because the two migrations behind
+ * this select fail at different sizes:
+ *
+ * jurisdiction / category / period_unit are added by 00031, and `period_days` is renamed to `period_value`
+ * there, so before it is applied every column in this select is missing. Degrading to "no firm rules" keeps
+ * the built-in catalogue, the calculator and the case-attach flow fully working on an un-migrated database,
+ * and reports WHICH fault it hit — `migrationRequired` or `notPermitted`, never both — so the page can say
+ * why the firm's own rules are absent rather than implying it has none, and can name the remedy that will
+ * actually work.
+ *
+ * `subject` is added by 00040 alone, and collapsing the whole list for it would be a strictly worse failure
+ * than the gap it closes: a database at 00039-without-00040 has every column these cards, the search box,
+ * the editor and the calculator read, so the firm would lose its entire rule set from all seven tabs to gain
+ * a filter. So the subject axis degrades on its own, exactly as `getCaseDeadlines` degrades its 00036
+ * provenance columns and its author embed: one axis per attempt, the rest untouched.
+ *
+ * Two attempts is the most this can take. A 42703 on the SECOND one is not another axis to drop — every
+ * column left is 00031-era or older — so it falls through to the classifier and is reported as
+ * `migrationRequired`, which is what a database missing 00031 has always got from this read. Nothing else is
+ * swallowed: a code the classifier does not recognise still throws, so a network fault or a transient
+ * PostgREST failure surfaces as a failure rather than as an empty catalogue.
+ *
+ * Writes stay strict.
  */
 export async function getFirmCourtRules(
   supabase: SupabaseClient,
   limit: number
-): Promise<{ rows: CourtRuleListRow[]; migrationRequired: boolean; notPermitted: boolean; truncated: boolean }> {
-  const { data, error } = await supabase
-    .from("court_rules")
-    .select(COURT_RULE_COLS)
-    .eq("is_official", false)
-    .order("created_at", { ascending: false })
-    // Read ONE past the limit. `rows.length >= limit` cannot tell a full page from a truncated one, and here
-    // it was strictly wrong: FIRM_RULES_FETCH_LIMIT equalled MAX_FIRM_RULES, so the only way to trip it was
-    // to sit exactly at the cap — where nothing is hidden — while a genuine 501st row the flag exists to
-    // report is refused by the cap trigger and can never occur. The banner could only ever be a false alarm.
-    .limit(limit + 1);
-  if (error) {
-    // Missing column (42703 / PGRST204) = 00031 not applied; missing table (PGRST205 / 42P01) = it is out of
-    // reach entirely. Both are recoverable here because the feature's primary content is in code. A missing
-    // GRANT or an RLS denial (42501) is recoverable in the same way but is a DIFFERENT answer to "why", which
-    // is why the classifier returns it separately. Anything else is a real failure and must surface.
+): Promise<{
+  rows: CourtRuleListRow[];
+  migrationRequired: boolean;
+  notPermitted: boolean;
+  truncated: boolean;
+  /** False means the 00040 `subject` column could not be READ — a migration is outstanding — NOT that these
+   *  rules are unclassified. The rows then carry no `subject` field at all (see `CourtRuleListRow`), and a
+   *  surface must hide the matter-type filter entirely rather than file every rule under its default, which
+   *  would be a claim about the firm's rules rather than about the schema. */
+  subjectAvailable: boolean;
+}> {
+  let subject = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { data, error } = await supabase
+      .from("court_rules")
+      // Through the SAME accessor the page's writes use. This was an inline ternary over the two `as const`
+      // members, which was correct and was also the whole problem: it made this read the only statement in
+      // the codebase that knew the ladder existed. `courtRuleCols` returns the same literal union, so nothing
+      // is lost at the type level and there is now one definition of "which rung" rather than one here and
+      // four hard-coded rungs in the page.
+      .select(courtRuleCols(subject))
+      .eq("is_official", false)
+      .order("created_at", { ascending: false })
+      // Read ONE past the limit. `rows.length >= limit` cannot tell a full page from a truncated one, and
+      // here it was strictly wrong: FIRM_RULES_FETCH_LIMIT equalled MAX_FIRM_RULES, so the only way to trip
+      // it was to sit exactly at the cap — where nothing is hidden — while a genuine 501st row the flag
+      // exists to report is refused by the cap trigger and can never occur. The banner could only ever be a
+      // false alarm.
+      .limit(limit + 1);
+    if (!error) {
+      const fetched = (data ?? []) as unknown as CourtRuleListRow[];
+      return {
+        rows: fetched.slice(0, limit),
+        migrationRequired: false,
+        notPermitted: false,
+        truncated: fetched.length > limit,
+        subjectAvailable: subject,
+      };
+    }
+    // Axis one: `subject` is missing (42703, or PGRST204 while the schema cache is still stale right after
+    // 00040 lands). Drop that column and ask again — the retry is what keeps the list on screen. Guarded on
+    // `subject` so this can happen at most once and cannot loop.
+    if (subject && isMissingColumnError(error)) {
+      subject = false;
+      continue;
+    }
+    // Missing column (42703 / PGRST204) with nothing left to drop = 00031 not applied; missing table
+    // (PGRST205 / 42P01) = it is out of reach entirely. Both are recoverable here because the feature's
+    // primary content is in code. A missing GRANT or an RLS denial (42501) is recoverable in the same way but
+    // is a DIFFERENT answer to "why", which is why the classifier returns it separately. Anything else is a
+    // real failure and must surface.
     const fault = toleratedReadFault(error, ["42703", "PGRST204", "PGRST205", "42P01"]);
-    if (fault) return { rows: [], ...fault, truncated: false };
+    // `subjectAvailable: false` on this path is "not asked", consistent with the rest of the shape: the read
+    // returned no rows, and claiming the filter is usable over an empty list would be a claim about a
+    // database this call never got an answer from.
+    if (fault) return { rows: [], ...fault, truncated: false, subjectAvailable: false };
     throw error;
   }
-  const fetched = (data ?? []) as CourtRuleListRow[];
-  return {
-    rows: fetched.slice(0, limit),
-    migrationRequired: false,
-    notPermitted: false,
-    truncated: fetched.length > limit,
-  };
+  // Unreachable: the second attempt has no axis left to drop, so its error path can only classify or throw.
+  // Stated rather than omitted for the reason `getCaseDeadlines` states it — otherwise TypeScript believes
+  // this function can return undefined.
+  throw new Error("getFirmCourtRules exhausted its fallbacks without a result");
 }
 
 /** A `court_rule_calcs` row as this file selects it. Intersection rather than `extends`, for the reason
@@ -730,7 +892,11 @@ export interface AuthorProfile {
  * The author's name in the reader's language, or NULL when there is no name to show.
  *
  * `localizedName` cannot do this — it reads `name_en`/`name_ar`, and profiles carry `full_name_*` — which is
- * why three pages have already hand-rolled the same ternary (onboarding/page.tsx:239 says so out loud).
+ * why FIVE pages have already hand-rolled the same ternary, ten times between them: cases/[id] (which also
+ * imports this helper, so it is half-migrated), cases/new, expenses, onboarding and time-tracking.
+ * onboarding/page.tsx:239 says so out loud in a comment. This note said "three" until it was counted; the
+ * count is `grep -rn 'full_name_ar || ' src/app`, which is why the shape is quoted rather than the number
+ * described — a claim about other files is worth only as much as the command that re-checks it.
  *
  * It returns `null` rather than a placeholder for the reason F4 exists: an unresolved author must reach the
  * UI as an absence, so the surface renders an em dash and the reader understands "not recorded". A helper
@@ -757,37 +923,101 @@ export function localizedProfileName(
  * Every field here is ALWAYS PRESENT on the returned rows, set to null when the read had to degrade — see
  * `getCaseDeadlines`. A caller must therefore never treat `null` as proof of anything on its own; the
  * `provenanceAvailable` / `authorAvailable` flags on the result are what say whether the question was even
- * asked.
+ * asked. The 00044 bilingual pair is the one exception to that pairing, and deliberately so: it has no
+ * flag because a degraded read and a genuinely empty `title_ar` want the SAME rendering (fall back to
+ * `title`), so there is nothing a caller could decide differently. The reasoning is on `getCaseDeadlines`.
  */
 export type CaseDeadlineListRow = CaseDeadlineRow & {
   /** `profiles.id` of whoever attached the deadline (00002:190), or null. */
   created_by: string | null;
+  /** The 00044 Arabic pair. Restated here, although `CaseDeadlineRow` declares both, for the one thing only
+   *  this read can promise: they are PRESENT ON EVERY ROW IT RETURNS, `null` when the read had to degrade
+   *  past the bilingual tier — see `normalizeCaseDeadline`. Redeclaring cannot widen the type (an
+   *  intersection narrows), so the two declarations cannot drift into disagreeing.
+   *
+   *  `null` therefore carries three facts, none of which is "this rule has no Arabic": the row predates
+   *  00044, or a firm rule's `title_ar` was never filled in, or this read degraded. All three want the same
+   *  rendering — fall back to `title` — which is why, unlike provenance, no flag tells them apart. */
+  title_ar: string | null;
+  /** The Arabic description composed at attach time (00044), or null. Same three meanings as `title_ar`. */
+  description_ar: string | null;
   /** Where the rule behind this deadline came from — the built-in verified corpus or the firm's own list. */
   source_origin: string | null;
   /** The official citation URL captured at attach time. */
   source_url: string | null;
   /** What the corpus recorded about verification of that source at attach time. */
   source_verification: string | null;
+  /** 00031. Which feature wrote this row — `DEADLINE_SOURCE_FEATURE` for anything the court-rules attach
+   *  dialog created, null for a deadline typed in by hand or written by another feature. Read so the
+   *  Deadlines tab can confine its duplicate check to rows whose key it knows how to interpret. */
+  source_feature: string | null;
+  /** 00031. The deduplication identity the attach dialog wrote: `<identity>@<eventDate>`, where the identity
+   *  has had three formats across this branch's history (see `deadlineIdentity`). Null on rows written before
+   *  00031, on rows from other features, and on any row read at the `legacy` rung. Never parsed by hand —
+   *  `deadlineIdentityOfSourceKey` is its one inverse. */
+  source_key: string | null;
   /** The resolved author, or null when there is no id, no matching profile, or no embed. */
   author: AuthorProfile | null;
 };
 
 /**
- * The four column lists this read can ask for, one unbroken literal each.
+ * How much of the column set this read is still asking for. ORDERED, newest migration first, because the
+ * ladder only ever steps DOWN one rung at a time.
+ *
+ *  - `bilingual`  — everything, including the 00044 `title_ar`/`description_ar` pair.
+ *  - `provenance` — the 00036 `source_*` trio but no Arabic columns.
+ *  - `legacy`     — the column list that has existed since 00002 and cannot degrade further.
+ *
+ * ONE CONSEQUENCE WORTH STATING, because it is a behaviour change and not only a column change. The two
+ * upper rungs also carry `source_feature`/`source_key` (00031), which is what lets the Deadlines tab group
+ * two rows by the OBLIGATION they came from and warn that one of them may be superseded. On a database at
+ * the `legacy` rung that flag simply does not render — and that is correct rather than a degrade worth
+ * reporting: the rung means 00031 is not applied, so the court-rules feature that writes those keys is not
+ * installed, and there are no such rows to be confused by.
+ *
+ * A TIER rather than a second independent boolean, and that is forced by the migration order rather than
+ * chosen for tidiness: 00044 comes after 00036, so a database missing the provenance columns is missing the
+ * bilingual ones too. Two independent flags would let the ladder ask for `title_ar` WITHOUT `source_origin`
+ * — a combination no real database can be in, and one that would take an extra round trip to fail through.
+ */
+type CaseDeadlineTier = "bilingual" | "provenance" | "legacy";
+
+/** One rung down, or null at the bottom. Null is the signal that a 42703 here is a REAL fault: every column
+ *  left in the `legacy` list is 00002-era, so the schema is broken rather than merely behind. */
+function lowerTier(tier: CaseDeadlineTier): CaseDeadlineTier | null {
+  if (tier === "bilingual") return "provenance";
+  if (tier === "provenance") return "legacy";
+  return null;
+}
+
+/**
+ * The six column lists this read can ask for, one unbroken literal each.
  *
  * Concatenating them from shared fragments would be tidier to look at and is exactly what the note above
  * ONBOARDING_COLS forbids: supabase-js parses a select list at the TYPE level, and a built-up string
- * degrades the row type to GenericStringError, which turns every field access into an error.
+ * degrades the row type to GenericStringError, which turns every field access into an error. Six literals
+ * of repeated text is the price of that, and it is why the tier is capped at three rungs rather than made
+ * one flag per migration.
  *
- * Two INDEPENDENT things can be unavailable — the 00036 provenance columns and the author embed — so there
- * are four combinations, not three. `created_by` appears in all four because it is a 00002 column: even the
- * most degraded read still knows WHO, and only loses the ability to name them.
+ * Two INDEPENDENT axes can be unavailable — how far the COLUMN SET has been migrated (three rungs) and
+ * whether the author embed resolves (two states) — so there are six combinations, not four and not five.
+ * `created_by` appears in all six because it is a 00002 column: even the most degraded read still knows
+ * WHO, and only loses the ability to name them.
  */
 const CASE_DEADLINE_SELECTS = {
-  full: "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification, author:created_by(id, full_name_en, full_name_ar)",
-  provenanceOnly:
-    "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification",
-  authorOnly:
+  bilingualAuthor:
+    "id, case_id, title, title_ar, description, description_ar, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification, source_feature, source_key, author:created_by(id, full_name_en, full_name_ar)",
+  bilingual:
+    "id, case_id, title, title_ar, description, description_ar, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification, source_feature, source_key",
+  provenanceAuthor:
+    "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification, source_feature, source_key, author:created_by(id, full_name_en, full_name_ar)",
+  provenance:
+    "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at, source_origin, source_url, source_verification, source_feature, source_key",
+  // ⚠️ `source_feature`/`source_key` are on the FOUR upper rungs and DELIBERATELY NOT on the two `legacy`
+  // ones. Both columns are added by 00031, and the legacy rung exists for a database that predates it — the
+  // whole point of that rung is that it names nothing newer than 00002. Asking for them there would turn a
+  // survivable degrade into a throw, which is the direction this ladder never takes.
+  legacyAuthor:
     "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at, author:created_by(id, full_name_en, full_name_ar)",
   legacy: "id, case_id, title, description, due_date, deadline_type, source, status, created_by, created_at",
 } as const;
@@ -797,11 +1027,10 @@ const CASE_DEADLINE_SELECTS = {
  *  line later. It costs nothing while the client is untyped and is already correct if it is ever typed. */
 type CaseDeadlineSelect = (typeof CASE_DEADLINE_SELECTS)[keyof typeof CASE_DEADLINE_SELECTS];
 
-function caseDeadlineSelect(provenance: boolean, author: boolean): CaseDeadlineSelect {
-  if (provenance && author) return CASE_DEADLINE_SELECTS.full;
-  if (provenance) return CASE_DEADLINE_SELECTS.provenanceOnly;
-  if (author) return CASE_DEADLINE_SELECTS.authorOnly;
-  return CASE_DEADLINE_SELECTS.legacy;
+function caseDeadlineSelect(tier: CaseDeadlineTier, author: boolean): CaseDeadlineSelect {
+  if (tier === "bilingual") return author ? CASE_DEADLINE_SELECTS.bilingualAuthor : CASE_DEADLINE_SELECTS.bilingual;
+  if (tier === "provenance") return author ? CASE_DEADLINE_SELECTS.provenanceAuthor : CASE_DEADLINE_SELECTS.provenance;
+  return author ? CASE_DEADLINE_SELECTS.legacyAuthor : CASE_DEADLINE_SELECTS.legacy;
 }
 
 /**
@@ -840,9 +1069,13 @@ function normalizeCaseDeadline(row: Record<string, unknown>): CaseDeadlineListRo
     // or every consumer has to distinguish `undefined` (column not selected) from `null` (column empty) and
     // will eventually get it wrong in one branch. The flags on the result carry that distinction instead.
     created_by: (row.created_by as string | null) ?? null,
+    title_ar: (row.title_ar as string | null) ?? null,
+    description_ar: (row.description_ar as string | null) ?? null,
     source_origin: (row.source_origin as string | null) ?? null,
     source_url: (row.source_url as string | null) ?? null,
     source_verification: (row.source_verification as string | null) ?? null,
+    source_feature: (row.source_feature as string | null) ?? null,
+    source_key: (row.source_key as string | null) ?? null,
     author,
   } as unknown as CaseDeadlineListRow;
 }
@@ -852,17 +1085,27 @@ function normalizeCaseDeadline(row: Record<string, unknown>): CaseDeadlineListRo
  * "Add to case" a real action rather than a write into a table nothing renders.
  *
  * TOLERANT READ, and here it is load-bearing rather than habitual. `docs/court-rules.md` (Deliberately not
- * fixed) rejected a column-adding migration on this table with a specific objection: "an un-applied
+ * fixed) once rejected a column-adding migration on this table with a specific objection: "an un-applied
  * column-adding migration breaks the tab outright rather than degrading it" — a strictly worse failure than
  * the gap it would close, because a lawyer would lose the filing dates as well as the missing field. That
- * objection is answered HERE, not in the migration. The read asks for the 00036 provenance columns, and on
- * 42703/PGRST204 falls back to the column list that has existed since 00002, so a database where 00036 has
- * not been applied shows every deadline exactly as it does today and loses only the provenance chips.
+ * objection is answered HERE, not in the migration, and answering it is what let the deferral be CLOSED
+ * TWICE: first by 00036's provenance columns, then by 00044's `title_ar`/`description_ar`, which the doc had
+ * left standing as "a straightforward piece of work waiting for someone to judge it worth a migration". The
+ * read asks for the newest columns first and, on 42703/PGRST204, steps down one migration at a time to the
+ * column list that has existed since 00002 — so a database at 00036, or at 00002, shows every deadline
+ * exactly as it does today and loses only the fields that database does not have.
  *
- * The author embed degrades on its own axis, because the two faults are independent and can both be present:
- * a database missing 00036 whose `profiles` grant has also been tightened must still render the tab. Three
- * attempts is the most this can take — one for each degradation, and the third has nothing left to give up,
- * so its error surfaces.
+ * The author embed degrades on its OWN axis, because the two faults are independent and can both be present:
+ * a database missing 00036 whose `profiles` grant has also been tightened must still render the tab. Four
+ * attempts is the most this can take — (3 − 1) = 2 steps down the column tier, (2 − 1) = 1 step for the
+ * embed, and 1 final attempt with nothing left to give up, whose error surfaces.
+ *
+ * WHAT THE CALLER IS NOT TOLD, on purpose. There is no `bilingualAvailable` beside `provenanceAvailable`.
+ * Provenance needs one because a degraded read would otherwise render every row as UNSOURCED — a false claim
+ * about the rules rather than a true one about the schema. The Arabic pair carries no such claim: a row read
+ * without `title_ar` and a row whose `title_ar` is genuinely NULL both render the stored `title`, which is
+ * the correct output in both cases and is exactly today's output. A flag nothing can act on is the shape
+ * this branch has already shipped and had to remove; the fact belongs in this docstring, not in the result.
  *
  * What it does NOT do is swallow anything else. A transient failure, an RLS refusal on `case_deadlines`
  * itself, a schema-cache miss unrelated to these columns — all still throw, and the caller (which reports a
@@ -883,12 +1126,12 @@ export async function getCaseDeadlines(
   /** False means no author name could be asked for at all. `created_by` ids are still populated. */
   authorAvailable: boolean;
 }> {
-  let provenance = true;
+  let tier: CaseDeadlineTier = "bilingual";
   let author = true;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     const { data, error } = await supabase
       .from("case_deadlines")
-      .select(caseDeadlineSelect(provenance, author))
+      .select(caseDeadlineSelect(tier, author))
       .eq("case_id", caseId)
       .order("due_date", { ascending: true })
       // One past the limit. Ordered by due date ascending, so the rows a truncation drops are the
@@ -900,16 +1143,23 @@ export async function getCaseDeadlines(
       return {
         rows: fetched.slice(0, limit).map(normalizeCaseDeadline),
         truncated: fetched.length > limit,
-        provenanceAvailable: provenance,
+        // The 00036 columns are present at every tier ABOVE legacy, so the flag is a question about the tier
+        // rather than a second variable that could drift out of step with it.
+        provenanceAvailable: tier !== "legacy",
         authorAvailable: author,
       };
     }
-    // Degrade ONE axis per attempt, and only the axis that is still up: a second 42703 after provenance has
-    // already been dropped is a real fault (every remaining column is 00002-era), and must not be answered by
-    // dropping something unrelated and retrying forever.
-    if (provenance && isMissingColumnError(error)) {
-      provenance = false;
-      continue;
+    // Degrade ONE axis per attempt, and only while that axis has somewhere to go: a 42703 at the `legacy`
+    // tier is a real fault (every remaining column is 00002-era), and must not be answered by dropping
+    // something unrelated and retrying forever. `lowerTier` returning null is what makes that terminate —
+    // the condition is "there is a rung below", not "we have not stepped yet", which is the version that
+    // would loop while a broken schema kept returning the same code.
+    if (isMissingColumnError(error)) {
+      const next = lowerTier(tier);
+      if (next) {
+        tier = next;
+        continue;
+      }
     }
     if (author && isUnusableEmbedError(error)) {
       author = false;
@@ -917,8 +1167,9 @@ export async function getCaseDeadlines(
     }
     throw error;
   }
-  // Unreachable: by the third attempt both flags are false, so the loop's error path can only throw. Stated
-  // rather than omitted because the alternative is a function that TypeScript believes can return undefined.
+  // Unreachable: by the fourth attempt the tier is `legacy` and `author` is false, so the loop's error path
+  // can only throw. Stated rather than omitted because the alternative is a function that TypeScript
+  // believes can return undefined.
   throw new Error("getCaseDeadlines exhausted its fallbacks without a result");
 }
 
@@ -978,6 +1229,13 @@ export const RULE_DEADLINE_REFS_FETCH_LIMIT = 200;
  * That re-filter is also why this does not ask PostgREST for an `exact` count: a server-side count would
  * count the pattern's over-match, could not be corrected client-side, and a second round-trip can disagree
  * with the rows it is supposed to describe. The explicit cap plus `truncated` is the honest version.
+ *
+ * ⚠️ THE KEY FORMAT TRANSITION DOES NOT REACH THIS READ, and that is worth recording because the prefix scan
+ * looks like it should be exposed to it. Both call sites are the firm-rule impact panel — the editor's save
+ * and the delete guard — so the identity handed in is always a FIRM rule's, which is its row UUID. A firm
+ * rule carries no `provisionId`, so `deadlineIdentity` returns its key unchanged and always has: its stored
+ * keys were never re-shaped by the move to provision keys or by the forum-group qualifier. A built-in
+ * identity never arrives here, so this query cannot miss rows to a format change.
  *
  * RLS scopes the read to the firm, so no tenant filter is passed — as everywhere else in this file.
  */

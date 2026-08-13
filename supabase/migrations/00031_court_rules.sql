@@ -21,6 +21,15 @@
 -- earlier file that also creates them is not a harmless duplicate — it is a regression waiting for the next
 -- single-file re-apply. See E, F and H for each case.
 --
+-- ⚠️ ONE DELIBERATE EXCEPTION, and it is an exception to the REASON rather than to the rule.
+-- `court_rules_jurisdiction_check` is defined BOTH here (B, seven values) and in 00039, which is the
+-- upgrade path for the six-value form every existing database bootstrapped. That is safe only because B's
+-- loop is a name-guarded create-if-missing and therefore cannot overwrite anything, unlike `CREATE OR
+-- REPLACE FUNCTION`. It was briefly removed from here on the strength of the rule alone, which left every
+-- database applied 00031..00038 with NO closed set on the column the rules page groups by. The full
+-- argument is in B, beside the row. NO LIVE ACTION IS NEEDED FOR IT: a database at 00039 already has the
+-- constraint, the guard skips the row, and this file should NOT be re-run.
+--
 -- WHY THERE IS NO SEED HERE — the same reason 00025 gives, and it is the reason this table has stayed empty:
 -- `court_rules.tenant_id` is NOT NULL, so seeding the official UAE rules would cover the firms that exist the
 -- day this runs and silently miss every firm created afterwards, which would open the feature to an empty
@@ -100,7 +109,7 @@ ALTER TABLE public.court_rules
   ADD COLUMN IF NOT EXISTS category     TEXT,
   -- Which court system the rule belongs to.
   --
-  -- NOT the existing `emirate` column, deliberately: three of the six values (difc, adgm, federal) are not
+  -- NOT the existing `emirate` column, deliberately: three of the seven values (difc, adgm, federal) are not
   -- emirates, and storing them in a column named `emirate` would make every future reader of this schema
   -- wrong about what it holds. `emirate` stays available for a genuine emirate value and is unused by §3.
   ADD COLUMN IF NOT EXISTS jurisdiction TEXT;
@@ -126,8 +135,36 @@ BEGIN
     SELECT * FROM (VALUES
       ('court_rules', 'court_rules_category_check',
        'category IS NOT NULL AND category IN (''filing'', ''procedural'', ''service'')'),
+      -- ⚠️ CO-DEFINED WITH 00039, DELIBERATELY, AND THIS IS THE ONE PLACE IN THE CHAIN WHERE THAT IS RIGHT.
+      -- Read this before "fixing" it back to a pointer at 00039 — it was a pointer, and that was the bug.
+      --
+      -- (a) WHY IT HAS TO BE HERE. A database applied 00031..00038 and no further had NO closed set on
+      --     `jurisdiction` at all: any string was storable in the column the page GROUPS BY, and the 00036
+      --     probe stayed green because it never asserted this constraint. That window opens at 00031 and
+      --     the RUNBOOK explicitly sanctions stopping inside it (00034/00035 are applied out of order and
+      --     ahead of the rest). A later migration cannot close a window that opens before it — an operator
+      --     sitting at 00038 never reaches 00039. Only a bootstrap-path file can fix a bootstrap-path hole.
+      --
+      -- (b) WHY CO-DEFINITION IS SAFE HERE AND NOWHERE ELSE. The hazard 00039 named — whoever runs LAST
+      --     wins, so re-applying 00031 reinstates the six-value omission — cannot fire through THIS loop,
+      --     because the loop below is a name-guarded create-if-missing (`IF NOT EXISTS (… conname = …) THEN
+      --     ADD CONSTRAINT`). On a database already at 00039 the constraint exists under this name, so the
+      --     row is SKIPPED and nothing is overwritten. That guard is LOAD-BEARING, not incidental: convert
+      --     this loop to the `DROP CONSTRAINT IF EXISTS` + `ADD` shape 00039 itself uses and the regression
+      --     becomes real and silent. The hazard is genuine for `CREATE OR REPLACE FUNCTION`, which is why
+      --     `court_rules_migrations_ok()` and the two coverage probes are single-owner — it was simply the
+      --     wrong remedy for a construct that never had the problem.
+      --
+      -- (c) SEVEN VALUES, NOT THE HISTORICAL SIX, so the schema agrees with the shipped code at EVERY
+      --     stopping point: `JURISDICTIONS` in src/lib/court-rules.ts offers the `rak` tab unconditionally,
+      --     and a six-value CHECK here would refuse every rule filed under it with 23514 — 00039's own
+      --     "must ship WITH the code that adds the bucket, not after it", applied to the bootstrap path.
+      --     THE TWO LISTS MUST BE KEPT IN STEP: an eighth court system has to be added HERE and in 00039.
+      --     00039 remains the file that EXPLAINS the membership (Art. Two(2) of the decree issuing Federal
+      --     Decree-Law No. 42 of 2022) and owns the UPGRADE — it is the only thing that widens a database
+      --     that already ran the original six-value form, which is every database in existence today.
       ('court_rules', 'court_rules_jurisdiction_check',
-       'jurisdiction IS NOT NULL AND jurisdiction IN (''dubai'', ''abudhabi'', ''difc'', ''adgm'', ''sharjah'', ''federal'')'),
+       'jurisdiction IS NOT NULL AND jurisdiction IN (''dubai'', ''abudhabi'', ''difc'', ''adgm'', ''sharjah'', ''rak'', ''federal'')'),
       ('court_rules', 'court_rules_period_unit_check',
        'period_unit IS NULL OR period_unit IN (''calendar_days'', ''working_days'', ''hours'', ''months'', ''years'')'),
       -- A period is a (magnitude, unit) pair or it is nothing. Half of one is unrenderable: a bare "30" with

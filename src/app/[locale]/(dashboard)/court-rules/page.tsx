@@ -1,7 +1,9 @@
 "use client";
 
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { useLocale, useTranslations } from "next-intl";
+// `createTranslator` is next-intl's non-React entry point. It is what lets `handleSave` build the OTHER
+// locale's sentence without a second React tree, so one `case_deadlines` row can carry both languages.
+import { createTranslator, useLocale, useTranslations } from "next-intl";
 import Link from "next/link";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -25,8 +27,8 @@ import {
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
-  COURT_RULE_COLS,
   RULE_DEADLINE_REFS_FETCH_LIMIT,
+  courtRuleCols,
   getCasesByIds,
   getCourtRuleCalcs,
   getDeadlinesFromRule,
@@ -52,15 +54,23 @@ import {
   JURISDICTIONS,
   MAX_FIRM_RULES,
   RULE_CATEGORIES,
+  SUBJECTS,
   caveatsForStoredCalc,
+  composeDeadlineDescription,
+  localizedDeadlineTitle,
   computeDeadline,
   corpusIsStale,
   daysUntil,
+  deadlineIdentity,
   deadlineSourceKey,
+  supersededDeadlineIdentities,
   friendlyRuleError,
   isSafeSourceUrl,
   localizedRuleTitle,
+  ruleTitleIsFallback,
   normalizeSourceUrl,
+  provisionSiblingKeys,
+  subjectOf,
   urgencyClasses,
   urgencyOf,
   type DeadlineResult,
@@ -69,6 +79,7 @@ import {
   type Jurisdiction,
   type PeriodUnit,
   type RuleCategory,
+  type Subject,
 } from "@/lib/court-rules";
 import { formatIsoDay, formatTimestamp, todayIsoDay } from "@/lib/format-date";
 import { useAnnouncer } from "@/lib/ui/announcer";
@@ -78,6 +89,7 @@ import { ConfirmDialog, type ConfirmRequest } from "@/components/shared/confirm-
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -141,6 +153,17 @@ const FEATURE = "court_rules" as const;
  *    URL column and will keep having one.
  *  · `suppression` is the firm's overlay retiring a built-in it has found to be wrong (00037). Present means
  *    retired; the row carries the reason, which is the whole point of the mechanism.
+ *  · `provisionForumCount`, `provisionSuppressedSiblingCount` and `ownSuppressedSiblingCount` are what a card
+ *    needs to know about the OTHER cards stating the same provision, and they exist because a suppression can
+ *    be keyed per CARD while `expandOnshore` renders one provision as five. The last two differ only when a
+ *    provision row exists, and that difference is load-bearing — see their own docstrings below.
+ *  · `provisionId` is the identity of the underlying PROVISION where that differs from the identity of the
+ *    card — see `deadlineIdentity`, which is what turns it into the key a stored deadline carries.
+ *    Deliberately NOT on `DisplayRule`: only this page attaches deadlines, and that is the only question the
+ *    field answers.
+ *  · `subjectStated` is whether the rule SAYS what kind of matter it governs, as opposed to falling back to
+ *    the default `subjectOf` applies. `subject` above cannot carry that, because it is already defaulted —
+ *    and it must not stop being defaulted, since every renderer reads it directly.
  */
 type PageRule = DisplayRule & {
   updatedAt: string | null;
@@ -148,7 +171,70 @@ type PageRule = DisplayRule & {
   createdBy: string | null;
   extraSources: readonly { url: string; label: string }[];
   suppression: SuppressionRow | null;
+  provisionId: string | null;
+  subjectStated: boolean;
+  /** How many OTHER built-in cards state this same provision. 0 for every firm rule, and for the 75
+   *  built-ins `expandOnshore` never touched — those state their own obligation and nothing else. */
+  provisionForumCount: number;
+  /** How many of those other cards are retired by this firm. A COUNT and not a boolean, because the card has
+   *  to distinguish "some copies are still active" from "none are" — and a boolean is structurally incapable
+   *  of it, which is how a widened suppression would have left all five cards asserting that four live copies
+   *  remained. 0 — not unknown — when the suppressions read did not resolve, the same "not asked, so not
+   *  claimed" default `suppression` itself takes. */
+  provisionSuppressedSiblingCount: number;
+  /** How many sibling cards hold a suppression row ON THEIR OWN KEY — counted unconditionally, which is what
+   *  makes it different from `provisionSuppressedSiblingCount` above and why both exist.
+   *
+   *  That one answers "is this provision still attachable anywhere", so a provision row settles it for every
+   *  sibling at once. This one answers "what would survive if the provision row went away", which no amount
+   *  of provision-level truth can supply: a sibling retired on its own key stays retired after a provision
+   *  restore, under its own colleague's reason. Restoring counted the first and told the admin five copies
+   *  were coming back when one of them was staying put. */
+  ownSuppressedSiblingCount: number;
+  /** WHICH CLAIM retired this card, or null if nothing did. `"rule"` is a row on this card's own key;
+   *  `"provision"` is a row on the `provisionId`, which retires every card stating it. Restore has to know:
+   *  lifting a provision row brings back five cards, and that is a different question to ask than lifting
+   *  one. */
+  suppressionScope: "rule" | "provision" | null;
+  /** EVERY ROW THAT IS KEEPING THIS CARD RETIRED, which can be TWO — a firm may retire `dubai/ps2` for a
+   *  Dubai-specific reason and later retire the whole provision. Restore has to lift all of them or it lifts
+   *  none of them visibly: deleting only the narrower row leaves the card muted by the wider one, having just
+   *  announced "Rule restored." */
+  suppressionKeys: readonly string[];
 };
+
+/**
+ * What the last firm-rules read established about the 00040 `subject` COLUMN — see `subjectAxis`, which holds
+ * it, for what each value licenses. Module-level rather than inline so the editor dialog's prop can be typed
+ * with the same three words the page reasons in, instead of a boolean that has to be re-explained at both
+ * ends.
+ */
+type SubjectAxisState = "readable" | "absent" | "unknown";
+
+/**
+ * WHAT A FIRM MEANT WHEN IT RETIRED SOMETHING — the card in front of them, or the provision behind it.
+ *
+ * Not a boolean `alsoSiblings`, because this is stored: it decides which key `court_rule_suppressions` gets
+ * (`dubai/ps2` or `provision/ps2`), and every later read has to name the same two cases to say what a row
+ * covers. A boolean would have had to be re-interpreted at each of them.
+ */
+type SuppressionScope = "rule" | "provision";
+
+/**
+ * THE THREE ANSWERS A SUPPRESSIONS READ CAN GIVE, which are not two.
+ *
+ * `absent` is a durable fact about the database — 00037 is not applied, or this firm may not read the table —
+ * and correctly means "not asked", so nothing is muted. `failed` is a transient, and the difference matters:
+ * treating one as the other let a single dropped request un-retire every suppressed rule on screen.
+ */
+type SuppressionRead =
+  | { kind: "read"; map: Map<string, SuppressionRow> }
+  | { kind: "absent" }
+  | { kind: "failed"; error: { code?: string | null; message?: string | null } };
+
+/** The faults 00037 is expected to produce on a database that is behind, or a firm without the grant.
+ *  Module scope so it is one array for the process rather than a new identity every render. */
+const TOLERATED_SUPPRESSION_FAULTS = ["PGRST205", "PGRST202", "42P01", "42501"];
 
 /** One `court_rule_suppressions` row (00037), as this page selects it. */
 interface SuppressionRow {
@@ -187,6 +273,23 @@ function projectFirmRule(row: CourtRuleListRow): PageRule {
     rowId: row.id,
     jurisdiction: row.jurisdiction as Jurisdiction,
     category: row.category as RuleCategory,
+    // A firm's own rule has no track. `RuleTrack` names divisions of the two free-zone courts and the Dubai
+    // rental centre — a closed set of OFFICIAL divisions — so there is nothing here for a firm to pick, and
+    // no column for it. Same reasoning as `extraSources` below: real cost, nobody has asked.
+    track: null,
+    // ⚠️ `subjectOf` is what makes a NULL column and an absent field mean the same thing. Every row written
+    // before 00040 carries NULL, deliberately un-backfilled, so this is the common case rather than an edge
+    // one — and reading it as "civil_commercial" HERE while the built-in path read it somewhere else is how
+    // the same rule would land under two different filters on two different screens.
+    subject: subjectOf({ subject: (row.subject ?? null) as Subject | null }),
+    // Whether the ROW says so, kept apart from the value above, which has already had the default applied.
+    // Three states arrive here and only one of them is a statement: a value (the firm classified this rule),
+    // NULL (00040 added the column bare and deliberately did NOT backfill, because a stamped
+    // `civil_commercial` "looks exactly like a fact somebody checked"), and ABSENT — the key is not on the
+    // row at all — which is `getFirmCourtRules` degrading past 00040 on a database that has not applied it.
+    // The editor needs the distinction: writing `subject` on an unrelated edit is what turns "the firm never
+    // said" into a classification nobody made, with no way back through a Select that has no null option.
+    subjectStated: row.subject != null,
     titleEn: row.title,
     titleAr: row.title_ar ?? "",
     citation: row.citation ?? "",
@@ -195,6 +298,9 @@ function projectFirmRule(row: CourtRuleListRow): PageRule {
       row.period_value != null && row.period_unit
         ? { value: row.period_value, unit: row.period_unit as PeriodUnit }
         : null,
+    // A firm rule states a period or it does not; there is no column in which a firm could explain that its
+    // rule states an uncountable one, and inventing a reason on their behalf would be worse than silence.
+    notComputable: null,
     isOfficial: false,
     verification: "firm" as const,
     updatedAt: row.updated_at ?? null,
@@ -205,6 +311,19 @@ function projectFirmRule(row: CourtRuleListRow): PageRule {
     // Only a built-in can be suppressed: a firm's own rule is deleted outright, which is why 00037's key-shape
     // CHECK refuses a UUID.
     suppression: null,
+    // A firm rule is ONE row in ONE court system, so its key already IS its provision identity — there is no
+    // expansion behind it and nothing for `deadlineIdentity` to resolve — so its deadlines stay keyed on the
+    // row id alone, with no forum-group qualifier, exactly as every row already written was.
+    provisionId: null,
+    // Follows from `provisionId: null` immediately above: no provision, no siblings stating it, and nothing
+    // a suppression of this rule could fail to reach — a firm rule is deleted outright in any case.
+    provisionForumCount: 0,
+    provisionSuppressedSiblingCount: 0,
+    ownSuppressedSiblingCount: 0,
+    // Not "rule": a firm rule is never suppressed at all, and `suppression: null` above is the fact this
+    // agrees with. Scope is a property OF a suppression, so with no suppression there is no scope.
+    suppressionScope: null,
+    suppressionKeys: [],
   };
 }
 
@@ -253,6 +372,62 @@ export default function CourtRulesPage() {
   /** null = not read yet. Distinguished from [] so the stat card can render "—" rather than a fabricated 0. */
   const [firmRules, setFirmRules] = useState<CourtRuleListRow[] | null>(null);
   const [firmTruncated, setFirmTruncated] = useState(false);
+  /**
+   * What the last read established about the 00040 `subject` COLUMN. Every value here is a fact about the
+   * SCHEMA, never about the firm's rules.
+   *
+   * THREE STATES, BECAUSE `getFirmCourtRules` ANSWERS THREE DIFFERENT QUESTIONS WITH ONE BOOLEAN. It degrades
+   * onto a select without `subject` rather than losing the whole rule set to one nullable column, and it also
+   * reports `subjectAvailable: false` on the paths where it never got an answer at all — its own comment calls
+   * that value "not asked". Those are not the same claim and they do not license the same behaviour:
+   *
+   *  · `readable` — the full select came back. The column is there.
+   *  · `absent`   — the select came back only after DROPPING `subject` (42703/PGRST204 on the first attempt,
+   *                 success on the second). Positive evidence that the column is not there.
+   *  · `unknown`  — the read faulted outright (42501, or a database behind 00031, or the table out of reach),
+   *                 so it returned no rows and asked nothing. Also the state before the first read lands.
+   *
+   * WHY THE DISTINCTION IS LOAD-BEARING. With the column genuinely absent, every firm row arrives with no
+   * subject key, `subjectOf` defaults it to `civil_commercial`, and a matter-type control left on screen would
+   * file the firm's entire catalogue under a classification nobody made — the same lie 00040 refused to write
+   * as a backfill, one layer up. So on `absent` the whole axis disengages together: the filter is hidden, the
+   * filter is treated as "all", the editor drops its subject control, and the payload stops carrying the
+   * column. On `unknown` none of that reasoning applies — there are no firm rows on screen to mislabel — and
+   * disengaging would remove a filter that works perfectly well over the built-in corpus, every entry of which
+   * carries its subject in code.
+   *
+   * ⚠️ THIS WAS `useState(true)` PLUS `subjectAvailable || rows.length === 0`, and the second half was the
+   * defect. Its intent was right — an empty result is not evidence the column is missing — but a firm that has
+   * added no rules yet ALSO reads back zero rows from a successful subjectless select, so the flag was forced
+   * TRUE in exactly the state it exists to detect. A firm on a 00039-without-00040 database then got the
+   * editor's subject Select, `mode === "create"` seeded `subjectStated` true, the payload carried `subject`,
+   * and the insert failed with 42703 — so they could never create a first rule, could never leave zero rows,
+   * and the condition could never flip back. The row count answered a question about the SCHEMA with a fact
+   * about the DATA; `migrationRequired`/`notPermitted` are what actually separate "came back without it" from
+   * "never asked".
+   */
+  const [subjectAxis, setSubjectAxis] = useState<SubjectAxisState>("unknown");
+  /**
+   * MAY A STATEMENT ABOUT `court_rules` NAME THE 00040 COLUMN? One question, one answer, threaded to every
+   * statement that has to agree with it — the list read (through `getFirmCourtRules`), `revalidateRule`, and
+   * the editor's open-time re-read, insert, guarded update and PGRST116 re-read.
+   *
+   * ⚠️ DECLARED HERE, BESIDE THE STATE, AND NOT BESIDE ITS FIRST USE. `revalidateRule` closes over it and
+   * lists it as a dependency, and a `const` referenced from a dependency array it is declared after is a
+   * temporal-dead-zone throw during render rather than a lint warning — the same trap `clearCalculator`
+   * records further down.
+   *
+   * ⚠️ AND IT IS NOT THE SAME PREDICATE AS "SHOULD THE MATTER-TYPE FILTER BE ON SCREEN". Those were one
+   * boolean and the conflation cost the built-in corpus its filter: `absent` is a fact about the `court_rules`
+   * TABLE, and the 150 built-in rules are application code that carry their subject in the deployed bundle
+   * and need no migration at all. So this governs SCHEMA-facing decisions only — which columns a statement
+   * names, and whether the editor may write `subject`. The filter's visibility is decided separately, at
+   * `visible` below.
+   *
+   * `unknown` resolves to TRUE, deliberately: only positive evidence that the column is gone earns dropping
+   * it, which is the rule `courtRuleCols` states in full.
+   */
+  const subjectColumnReadable = subjectAxis !== "absent";
   /**
    * How many court_rules rows this tenant holds IN TOTAL — official ones included. A second number about the
    * same table, because the page makes two different claims about it and they are not the same quantity.
@@ -356,14 +531,33 @@ export default function CourtRulesPage() {
 
   // ---- view state ---------------------------------------------------------------------------
   const [jurisdiction, setJurisdiction] = useState<Jurisdiction>("dubai");
+  /**
+   * The subject filter, and it is a FILTER rather than a second row of tabs on purpose.
+   *
+   * Tabs are spent on the court system, which is the first question a lawyer answers and the one the whole
+   * corpus is organised around. A second tab strip would read as a second navigation of equal weight and
+   * would multiply out — seven court systems times four subjects is twenty-eight states to reason about,
+   * most of them empty.
+   *
+   * "all" is the default and is NOT one of the SUBJECTS values, deliberately: an unfiltered view is the
+   * absence of a choice, not a fifth kind of matter. Keeping it outside the enum is what stops it leaking
+   * into a rule's own `subject` field, where it would mean nothing.
+   */
+  const [subjectFilter, setSubjectFilter] = useState<Subject | "all">("all");
   const [query, setQuery] = useState("");
   /**
    * The query the LIST filters on, deferred from the one the box shows.
    *
-   * The merged set is up to 546 rules (46 built-in plus a 500-rule cap), each keystroke re-runs the partition
-   * and re-renders every card in the active tab, and the input is the one control on this page where a
-   * dropped frame is felt directly. `useDeferredValue` lets the character land immediately and the list catch
-   * up, instead of the two being one synchronous unit of work.
+   * The merged set is up to 650 rules (150 built-in, counted from `BUILT_IN_RULES`, plus the 500-rule firm
+   * cap `MAX_FIRM_RULES` enforces), each keystroke re-runs the partition and re-renders every card in the
+   * active tab, and the input is the one control on this page where a dropped frame is felt directly.
+   * `useDeferredValue` lets the character land immediately and the list catch up, instead of the two being
+   * one synchronous unit of work.
+   *
+   * This read "up to 546 rules (46 built-in)" until the count was checked against the catalogue that §3.1
+   * grew to 150. Nothing behaved differently, which is the point: the number is the SIZING ARGUMENT for the
+   * optimisation, so it is read by the next person deciding whether the deferral still earns its complexity
+   * — and the true figure makes it more warranted, not less.
    */
   const deferredQuery = useDeferredValue(query);
 
@@ -404,7 +598,15 @@ export default function CourtRulesPage() {
     initialEventDate: string | null;
   } | null>(null);
   const [editing, setEditing] = useState<{ mode: "create" | "edit"; rule: PageRule | null } | null>(null);
-  const [suppressFor, setSuppressFor] = useState<PageRule | null>(null);
+  /**
+   * THE KEY, NOT THE RULE. Holding the `PageRule` object froze every count the suppress dialog renders at the
+   * instant the button was pressed, and the dialog's whole job is to state a scope — how many other court
+   * systems list this provision, how many of those the firm has already retired, whether restoring later
+   * brings every copy back. A snapshot of those is a promise about a state the client may since have
+   * disproved: the 23505 branch re-reads the suppression map precisely because it has learned the map is
+   * wrong, and a captured rule renders the pre-refresh numbers straight through it.
+   */
+  const [suppressForKey, setSuppressForKey] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   /**
    * What a correction has already put on real matters.
@@ -435,6 +637,26 @@ export default function CourtRulesPage() {
   /** The calculator column, so selecting a rule produces a visible response below `lg`, where it renders
    *  AFTER the entire rule list. */
   const calculatorRef = useRef<HTMLDivElement>(null);
+  /** The suppression keys currently being deleted. A ref, because the second click of a double-click has to
+   *  see it SYNCHRONOUSLY — a state update would not have landed by then, and the second DELETE matches
+   *  nothing and reports the user's own click back to them as a colleague's. */
+  const restoringRef = useRef<Set<string>>(new Set());
+  /** The same set as state, purely so the card can render a pending Restore. Refs do not re-render, so a
+   *  guard held only in a ref turns a double-click from a wrong message into no feedback at all — which for
+   *  a screen-reader user is indistinguishable from a dead control. */
+  const [restoringKeys, setRestoringKeys] = useState<Set<string>>(new Set());
+  /** When the tab was first hidden or blurred, or null while it is in use. Outside the visibility effect so
+   *  that effect's re-runs — one per dialog open and close — cannot restart a clock that is measuring how
+   *  long this page has been unattended. */
+  const hiddenSinceRef = useRef<number | null>(null);
+  /** How many mutations are outstanding. The background refresh replaces the whole suppression map, so it
+   *  must not run beside a write whose result is not in state yet — a counter and not a boolean because two
+   *  writes can overlap, and the second finishing must not clear the first's guard. */
+  const writesInFlightRef = useRef(0);
+  /** The current rule set, for callbacks that must read it at CLICK time rather than at the time they were
+   *  created — the restore confirm above all. A ref and not a dependency: `onRestore` is handed to a memoised
+   *  card, so making it change identity on every rule-set change would re-render all 650 of them. */
+  const allRulesRef = useRef<PageRule[]>([]);
 
   // -------------------------------------------------------------------------------------------
   // Load — fetch reads, apply writes, and never the two in one function.
@@ -472,15 +694,52 @@ export default function CourtRulesPage() {
    * those draw exists because the firm's OWN ROWS are missing from a list that claims to show them, and the
    * remedies differ; here there is no list making a claim, so a permission fault and an absent table produce
    * the same honest UI. Returning null (rather than an empty map) is what carries "not asked".
+   *
+   * ⚠️ "NOT ASKED" AND "ASKED AND FAILED" ARE NOT THE SAME ANSWER, and collapsing them was a real defect.
+   * Every fault used to return null, and `applyAll` wrote that null straight over a map it already had — so
+   * one dropped reload un-retired every suppressed rule on screen, un-muted the cards and put Calculate and
+   * "Add to case" back on rules the firm had recorded as WRONG. A tolerated fault (the table is not there,
+   * or this firm may not read it) is a durable fact about the database and still means "not asked"; anything
+   * else is a transient this client must not act on. Hence the third outcome.
    */
-  const fetchSuppressions = useCallback(async (): Promise<Map<string, SuppressionRow> | null> => {
+  const readSuppressions = useCallback(async (): Promise<SuppressionRead> => {
     const { data, error } = await supabase
       .from("court_rule_suppressions")
       .select("id, builtin_rule_key, reason, created_by, created_at");
-    if (error) return null;
+    if (error) {
+      return TOLERATED_SUPPRESSION_FAULTS.includes(error.code ?? "") ? { kind: "absent" } : { kind: "failed", error };
+    }
     const rows = (data ?? []) as SuppressionRow[];
-    return new Map(rows.map((r) => [r.builtin_rule_key, r]));
+    return { kind: "read", map: new Map(rows.map((r) => [r.builtin_rule_key, r])) };
   }, [supabase]);
+  /** The narrow form the write paths want: the map, or null when it could not be established either way. */
+  const fetchSuppressions = useCallback(async (): Promise<Map<string, SuppressionRow> | null> => {
+    const r = await readSuppressions();
+    return r.kind === "read" ? r.map : null;
+  }, [readSuppressions]);
+
+  /**
+   * IS THIS RULE RETIRED AS OF RIGHT NOW — asked at the moment of a durable write, not read off state.
+   *
+   * The card's controls disappear when a rule is suppressed, but a dialog that was already open keeps its
+   * own copy of the world, and no colleague's write can close it. So the two places that commit something
+   * lasting from a built-in — attaching a deadline to a matter, and recording a calculation — ask the
+   * database instead of trusting the map they were rendered from.
+   *
+   * FALSE when the read could not be performed, which is the page's standing default: an unanswerable
+   * question does not get to block a filing date.
+   */
+  const checkSuppressedNow = useCallback(
+    async (rule: PageRule): Promise<boolean> => {
+      if (rule.rowId) return false;
+      const fresh = await fetchSuppressions();
+      if (!fresh) return false;
+      // Published as well as answered, so the card behind the dialog stops offering what it just refused.
+      setSuppressions(fresh);
+      return fresh.has(rule.key) || Boolean(rule.provisionId && fresh.has(rule.provisionId));
+    },
+    [fetchSuppressions]
+  );
 
   /**
    * FIVE reads, settled INDEPENDENTLY.
@@ -501,10 +760,10 @@ export default function CourtRulesPage() {
         // The two additions settle beside the others rather than in their own effect, so a reload — the
         // refresh button, the return-to-tab check — brings every one of them forward together. A suppression
         // a colleague added while the tab was hidden is exactly as stale as a period they corrected.
-        fetchSuppressions(),
+        readSuppressions(),
         getProfiles(supabase),
       ]),
-    [supabase, countAllRules, fetchSuppressions]
+    [supabase, countAllRules, readSuppressions]
   );
 
   const applyAll = useCallback(
@@ -515,12 +774,30 @@ export default function CourtRulesPage() {
         setFirmTruncated(rules.value.truncated);
         setRulesMigrationRequired(rules.value.migrationRequired);
         setRulesNotPermitted(rules.value.notPermitted);
+        // WHICH OF THE THREE ANSWERS THIS WAS — see `subjectAxis`. `subjectAvailable: false` is returned by
+        // two different paths and they mean opposite things: the degraded-but-successful select KNOWS the
+        // column is gone, while the fault path never asked. The fault path is the one that also sets
+        // `migrationRequired`/`notPermitted`, so those two flags — not the row count — are what tells them
+        // apart. A row count cannot: a firm that has simply added no rules yet reads back zero rows from a
+        // perfectly successful subjectless select, which is the whole of the bug that was here.
+        setSubjectAxis(
+          rules.value.subjectAvailable
+            ? "readable"
+            : rules.value.migrationRequired || rules.value.notPermitted
+              ? "unknown"
+              : "absent"
+        );
         // Cleared on SUCCESS, not in a prologue: the mount path has no prologue, so without this a failed
         // first load would keep its banner over rows that have since loaded fine.
         setLoadError(null);
       } else {
         const err = rules.reason as { code?: string; message?: string };
         setLoadError(friendlyRuleError(err, t, "errorLoad"));
+        // `subjectAxis` is DELIBERATELY LEFT WHERE IT WAS. A rejected read is not evidence about the schema in
+        // either direction, and the last read that did come back is still the best answer anyone has — the
+        // same reason this branch leaves the rows it already holds on screen. Overwriting it with "unknown"
+        // here would let one dropped connection re-arm an axis a previous read had positively established as
+        // absent.
         // BOTH the mount path and the retry path report. The mount read is the one most likely to fail and
         // least likely to be retried — the omission fixed in d66e7c7 on the §5 page.
         reportClientError(FEATURE, "load", err);
@@ -551,9 +828,20 @@ export default function CourtRulesPage() {
       }
 
       // ---- suppressions ----
-      // `fetchSuppressions` resolves with null rather than rejecting on the faults it tolerates, so a
-      // rejection here is something else entirely and is treated the same way: not asked.
-      setSuppressions(suppressed.status === "fulfilled" ? suppressed.value : null);
+      // THREE ANSWERS, and only two of them may write over a map we already hold. `read` is the new truth.
+      // `absent` is a durable fact — no table, or no grant — and means "not asked", which is what null
+      // carries. Anything else is a TRANSIENT, and the map we already have is better evidence than nothing:
+      // writing null there un-retired every suppressed rule and re-armed Calculate and "Add to case" on
+      // rules the firm had recorded as wrong, on nothing more than a dropped request.
+      setSuppressions((prev) => {
+        if (suppressed.status !== "fulfilled") return prev;
+        if (suppressed.value.kind === "read") return suppressed.value.map;
+        if (suppressed.value.kind === "absent") return null;
+        return prev;
+      });
+      if (suppressed.status === "fulfilled" && suppressed.value.kind === "failed") {
+        reportClientError(FEATURE, "load", suppressed.value.error);
+      }
 
       // ---- who is who ----
       // Swallowed on failure, and NOT reported: an unresolvable author renders as "could not be read", which
@@ -676,14 +964,36 @@ export default function CourtRulesPage() {
     // `document` does not exist during the server render; this whole effect is browser-only by construction,
     // but the guard states it rather than relying on effects never running there.
     if (typeof document === "undefined") return;
-    let hiddenSince: number | null = document.visibilityState === "hidden" ? Date.now() : null;
     const HIDDEN_MS_BEFORE_REFRESH = 30_000;
+    // THE CLOCK OUTLIVES THE SUBSCRIPTION. Held in a ref rather than a local, because this effect re-runs
+    // every time a dialog opens or closes — and `confirm` is a fresh object each time, so it re-runs on the
+    // confirm too. A local was re-seeded on each of those, discarding however long the tab had already been
+    // hidden: open a dialog after twenty-nine minutes away and the staleness clock silently restarted.
+    hiddenSinceRef.current ??= document.visibilityState === "hidden" ? Date.now() : null;
 
     const refreshIfStale = () => {
       // A dialog owns the screen: leave it alone. See above.
-      if (editing || attachFor || suppressFor) return;
-      if (hiddenSince === null || Date.now() - hiddenSince < HIDDEN_MS_BEFORE_REFRESH) return;
-      hiddenSince = null;
+      // `confirm` belongs here for the same reason the other three do, and more sharply: the provision
+      // restore's confirm states a COUNT of cards it is about to bring back, computed from the map. A
+      // background reload replacing that map behind an open confirm makes the sentence the admin agreed to
+      // and the act the button performs two different things.
+      if (editing || attachFor || suppressForKey || confirm) return;
+      // AND NEVER ON TOP OF A WRITE. This check now also runs when the last dialog CLOSES, and a dialog
+      // closing is exactly what a successful write does — `onConfirm` calls `setConfirm(null)` and then the
+      // DELETE, so the resumed check and the write land in the same tick. `reload()` calls `applyAll`, which
+      // replaces the suppression map wholesale, so a reload racing the write it was triggered by can publish
+      // a map read BEFORE that write and undo its effect on screen.
+      if (writesInFlightRef.current > 0) return;
+      const hiddenSince = hiddenSinceRef.current;
+      if (hiddenSince === null || Date.now() - hiddenSince < HIDDEN_MS_BEFORE_REFRESH) {
+        // Declining because the page is FRESH ends the measurement — the tab is demonstrably in use. Leaving
+        // it set meant foreground seconds kept accruing against a clock started at the last blur, so a tab
+        // used continuously for half a minute would reload out from under whatever the user was doing. The
+        // deferred-while-a-dialog-is-open case returns above without reaching this, so it still survives.
+        hiddenSinceRef.current = null;
+        return;
+      }
+      hiddenSinceRef.current = null;
       void reload();
     };
 
@@ -691,20 +1001,29 @@ export default function CourtRulesPage() {
       if (document.visibilityState === "hidden") {
         // Only the FIRST hide starts the clock. A tab hidden, briefly shown by the OS, and hidden again must
         // not have its stopwatch reset by the intermediate event.
-        hiddenSince ??= Date.now();
+        hiddenSinceRef.current ??= Date.now();
         return;
       }
       refreshIfStale();
     };
     // `focus` as well as `visibilitychange`, because a browser window can be behind another window without
     // the document ever being "hidden" — on that path the visibility event never fires and only focus does.
+    // No `??= Date.now()` here any more. Seeding the clock on the way IN and then measuring against it made
+    // a focus event its own justification for a reload; `blur` and `visibilitychange` are what start it.
     const onFocus = () => {
-      hiddenSince ??= Date.now();
       refreshIfStale();
     };
     const onBlur = () => {
-      hiddenSince ??= Date.now();
+      hiddenSinceRef.current ??= Date.now();
     };
+
+    // AND RUN IT ONCE THE GUARD LIFTS. A refresh that came due while a dialog was open was previously only
+    // deferred, never resumed: `refreshIfStale` fires on visibility and focus, and closing a dialog is
+    // neither, so a lawyer who came back from lunch, opened the suppress dialog and closed it went on reading
+    // a day-old catalogue until they next left the window. This effect already re-runs on exactly those four
+    // pieces of state, so the moment the last one clears is the moment to ask again — and the clock now
+    // survives the re-run to be asked about.
+    refreshIfStale();
 
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", onFocus);
@@ -714,7 +1033,7 @@ export default function CourtRulesPage() {
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
     };
-  }, [reload, editing, attachFor, suppressFor]);
+  }, [reload, editing, attachFor, suppressForKey, confirm]);
 
   /**
    * Re-read ONE firm rule and say what has happened to it since the caller last saw it.
@@ -726,13 +1045,20 @@ export default function CourtRulesPage() {
    * A built-in short-circuits to `unchanged` with no round trip. Its content lives in the deployed bundle, so
    * there is nothing a colleague could have done to it while this tab was open, and paying a request per
    * calculation to establish that would be a cost with no possible finding.
+   *
+   * ⚠️ THE SELECT LIST FOLLOWS THE TIER THE LIST READ RESOLVED. This read hard-coded the full list while
+   * `getFirmCourtRules` degraded past `subject`, and it has NO fallback of its own — so on a database at
+   * 00039-without-00040 every firm rule rendered and none of them worked: this is the gate in front of "Add
+   * to case" and in front of the calculate confirmation, and both failed with 42703 for every firm rule on
+   * the page. A degrade that covers the READ and no other path is not a degrade, it is a list of things that
+   * are about to break.
    */
   const revalidateRule = useCallback(
     async (rule: PageRule): Promise<RuleRevalidation> => {
       if (!rule.rowId) return { kind: "unchanged", row: null };
       const { data, error } = await supabase
         .from("court_rules")
-        .select(COURT_RULE_COLS)
+        .select(courtRuleCols(subjectColumnReadable))
         .eq("id", rule.rowId)
         // `maybeSingle`, not `single`: a deleted row is an ANSWER here, not an error, and routing it through
         // PGRST116 would put "the rule is gone" and "the read failed" back into one branch — which is the
@@ -747,7 +1073,7 @@ export default function CourtRulesPage() {
         ? { kind: "changed", row }
         : { kind: "unchanged", row };
     },
-    [supabase]
+    [supabase, subjectColumnReadable]
   );
 
   /** Put a freshly-read row back into the list. One writer for "the server's version wins", used by every
@@ -767,16 +1093,65 @@ export default function CourtRulesPage() {
   // The merged rule set: the verified built-in corpus plus whatever the firm has added.
   // -------------------------------------------------------------------------------------------
   const allRules: PageRule[] = useMemo(() => {
-    const builtIn: PageRule[] = BUILT_IN_RULES.map((r) => ({
+    const builtIn: PageRule[] = BUILT_IN_RULES.map((r) => {
+      /**
+       * THE OTHER CARDS SAYING THE SAME THING — resolved once per rule here rather than per render inside
+       * `RuleCard`, which is memoised precisely because the merged set reaches 650 and every keystroke in the
+       * search box re-renders the active tab.
+       *
+       * A SUPPRESSION RETIRES A CARD, NOT A STATEMENT OF LAW, and those stopped being the same thing when
+       * `expandOnshore` began fanning one federal provision into five per-forum entries with byte-identical
+       * text. Retiring `dubai/ps2` alone leaves four live, unbadged, still-attachable copies of exactly the
+       * sentence the firm just recorded as wrong, every one of them still offering "Add to case".
+       *
+       * SO THE FIRM DECLARES THE SCOPE, and the answer is the key that was written:
+       *
+       *   · `dubai/ps2`     — this card, in this court system. The default, and what an unticked box writes.
+       *   · `provision/ps2` — the provision itself, wherever listed. What the opt-in box writes.
+       *
+       * ONE ROW EITHER WAY, which is what makes the wider one safe. Fanning five per-forum rows out of one
+       * decision would have been a single statement that any already-retired sibling aborts on the unique
+       * constraint — losing the card the admin actually opened — five immutable copies of one reason on a
+       * table whose UPDATE is revoked and whose reason therefore can never be corrected, and an act applied
+       * in one click but liftable only from five separate tabs. A provision key has none of that: it passes
+       * 00037's shape CHECK unchanged, cannot collide with a catalogue key (`provision` is not a
+       * jurisdiction), and one DELETE lifts exactly what one INSERT wrote.
+       *
+       * BOTH KEYS CAN BE LIVE AT ONCE, and that is a real state rather than a race: a firm retires `dubai/ps2`
+       * for a Dubai-specific reason, then later concludes the provision is wrong everywhere. The narrower row
+       * is the more specific claim about THIS card, so it is the one RENDERED — its reason is the one a
+       * colleague reading this card needs. Restore does not pick between them: it lifts every row holding the
+       * card down, in one statement, because lifting only the narrower one would leave the card muted by the
+       * wider one having just announced that it was restored. What survives a provision restore is the
+       * independent retirement of OTHER cards, never this one's.
+       */
+      const siblings = provisionSiblingKeys(r);
+      // `suppressions?.get` and not a truthy read on a defaulted map: null means the question could not be
+      // asked. Both lookups take that default, so a failed read mutes nothing and claims nothing.
+      const ownSuppression = suppressions?.get(r.key) ?? null;
+      const provisionSuppression = r.provisionId ? (suppressions?.get(r.provisionId) ?? null) : null;
+      // Counted BEFORE the provision row is allowed to speak for the siblings, because this is the one fact
+      // it cannot speak for: which of them would still be retired if it were lifted.
+      const ownSuppressedSiblingCount = siblings.filter((key) => suppressions?.has(key) ?? false).length;
+      return {
       key: r.key,
       rowId: null,
       jurisdiction: r.jurisdiction,
       category: r.category,
+      track: r.track ?? null,
+      // Through `subjectOf` rather than `r.subject ?? "civil_commercial"` inline, so the built-in path and
+      // the firm-row path below apply the SAME default from the same function — the §5 canon about one rule
+      // needing one enforcement point, applied to a default.
+      subject: subjectOf(r),
+      // A built-in states its subject or takes the documented default; either way it is never edited from
+      // this page, so the flag exists here only to give every card one shape.
+      subjectStated: r.subject != null,
       titleEn: r.titleEn,
       titleAr: r.titleAr,
       citation: r.citation,
       sourceUrl: r.sourceUrl,
       period: r.period,
+      notComputable: r.notComputable ?? null,
       isOfficial: true,
       verification: r.verification,
       // A built-in cannot be edited or authored, so it has no concurrency token and no author. Stating that
@@ -788,14 +1163,39 @@ export default function CourtRulesPage() {
       // `suppressions` null (the table is not there, or not readable) means NOT SUPPRESSED as far as the UI
       // is concerned. That is the correct default in both directions: a firm with no answer sees the corpus
       // it has always seen, and no rule is muted on the strength of a question nobody could ask.
-      suppression: suppressions?.get(r.key) ?? null,
-    }));
+      suppression: ownSuppression ?? provisionSuppression,
+      suppressionScope: ownSuppression ? "rule" : provisionSuppression ? "provision" : null,
+      // BOTH, when both exist. `suppressionScope` above names the claim that is RENDERED — the narrower one,
+      // since it was written about this court system — but restoring has to reckon with everything holding
+      // the card down, and the two are not the same list.
+      suppressionKeys: [ownSuppression, provisionSuppression]
+        .filter((row): row is SuppressionRow => row !== null)
+        .map((row) => row.builtin_rule_key),
+      // The one field the catalogue sets and the firm table has no column for. Present only on the entries
+      // `expandOnshore` fans out of one federal provision, which is exactly when the card's key and the
+      // obligation's identity stop being the same thing.
+      provisionId: r.provisionId ?? null,
+      provisionForumCount: siblings.length,
+      // A provision row retires every card stating the provision BY DEFINITION, so it needs no per-sibling
+      // lookup — counting the map would undercount every sibling that has no row of its own, and the card
+      // would then tell a lawyer that copies are still active when the firm has retired all of them.
+      provisionSuppressedSiblingCount: provisionSuppression ? siblings.length : ownSuppressedSiblingCount,
+      ownSuppressedSiblingCount,
+      };
+    });
     const firm: PageRule[] = (firmRules ?? []).map(projectFirmRule);
     return [...builtIn, ...firm];
   }, [firmRules, suppressions]);
 
+  // Kept current for the callbacks that read it at click time. In an effect rather than during render so the
+  // ref is only ever written after a commit, and never during one.
+  useEffect(() => {
+    allRulesRef.current = allRules;
+  }, [allRules]);
+
   /** The query normalised ONCE per keystroke rather than once per rule. `trim()`/`toLowerCase()` inside the
-   *  predicate ran ~1,100 times per keystroke at the cap, across two full passes of the merged set.
+   *  predicate ran ~1,300 times per keystroke at the cap — two full passes of a merged set that reaches 650
+   *  (150 built-in plus `MAX_FIRM_RULES`). It read ~1,100 against the pre-§3.1 corpus of 46.
    *
    *  Built from the DEFERRED query: the filtering is the expensive half and the typing is the half that must
    *  stay responsive. */
@@ -821,6 +1221,44 @@ export default function CourtRulesPage() {
   );
 
   /**
+   * CAN A GIVEN RULE'S MATTER TYPE BE TRUSTED TO FILTER ON? Asked per RULE, which is the correction.
+   *
+   * ⚠️ THIS WAS ONE PAGE-WIDE BOOLEAN (`subjectAxisEngaged = subjectAxis !== "absent"`) AND IT HID THE FILTER
+   * FOR THE WHOLE MERGED LIST. The list is 150 BUILT-IN rules plus however many the firm has added, and only
+   * the second half of that comes out of `court_rules` at all: a built-in's subject is a catalogue literal in
+   * the deployed bundle, correct on every database, needing no migration. So a firm sitting at
+   * 00039-without-00040 — or, before the correction above, ANY firm whose first read faulted — lost the
+   * matter-type control over a corpus the missing column has nothing to do with. A schema fact about one
+   * source of rows was applied to rows from the other source, which is the same shape as answering a question
+   * about the SCHEMA with a fact about the DATA that `subjectAxis` already records.
+   *
+   * The honest split is per row:
+   *   · A BUILT-IN always states its subject in code. Always filterable.
+   *   · A FIRM rule is filterable unless the column is positively absent, in which case NOTHING about that
+   *     row's matter type was ever read and `subjectOf`'s display default is the only value there is.
+   *
+   * And an unclassifiable row is SHOWN under every matter type rather than hidden under one. Filtering it out
+   * would hide a firm's own rule behind a classification nobody made — the §5 lesson about a search reporting
+   * no match with no caveat, and the direction this file takes everywhere else ("broadening can only ever ADD
+   * rows, never hide them").
+   */
+  const subjectFilterable = useCallback(
+    (r: PageRule) => r.isOfficial || subjectAxis !== "absent",
+    [subjectAxis]
+  );
+
+  /**
+   * The subject filter AS APPLIED. Now simply what the user chose: the control is always on screen, because
+   * there is always a corpus it works over, so there is no longer a state in which the page must pretend the
+   * filter reads "all" while showing something else.
+   *
+   * Kept as its own name rather than inlined, because the partition, the empty state and the `narrowed` count
+   * all have to agree about ONE value — two places deciding whether the filter is in force is two places that
+   * can disagree, which on this page showed as an empty tab explained by a control that was not on screen.
+   */
+  const activeSubjectFilter: Subject | "all" = subjectFilter;
+
+  /**
    * ONE pass, partitioned: the rules matching the search in the active jurisdiction, and a count of those
    * matching it elsewhere. These were two independent `filter` calls over the same array computing
    * complementary halves of the same partition.
@@ -830,18 +1268,32 @@ export default function CourtRulesPage() {
     let other = 0;
     for (const r of allRules) {
       if (!matchesQuery(r)) continue;
+      // The subject filter applies BEFORE the partition, so a rule the reader has set aside is counted in
+      // neither half. `elsewhere` answers "what you are looking for also exists in another court system",
+      // and a rule of a matter type they just excluded is not what they are looking for — counting it would
+      // send them tab-hunting for something they deliberately filtered out.
+      // `subjectFilterable` first: a rule whose matter type could never be READ is not excluded by a matter
+      // type it was never compared against. See that predicate for why this is asked per row.
+      if (activeSubjectFilter !== "all" && subjectFilterable(r) && r.subject !== activeSubjectFilter) continue;
       if (r.jurisdiction === jurisdiction) inTab.push(r);
       else other++;
     }
-    // With no query every rule "matches", so a count of the other jurisdictions' rules would be a number
-    // about nothing — the notice it feeds only makes sense as "your SEARCH also matched elsewhere".
-    return { visible: inTab, elsewhere: normalizedQuery ? other : 0 };
-  }, [allRules, jurisdiction, matchesQuery, normalizedQuery]);
+    // A count of the other jurisdictions' rules is only worth showing when SOMETHING has narrowed the set:
+    // with no query and no subject filter every rule "matches", so the number would be "how many rules exist
+    // on the other tabs", which is a fact about the corpus and not an answer to why this tab is empty.
+    //
+    // A SUBJECT FILTER narrows it exactly as a search does, and this condition tested the query alone — so a
+    // lawyer who set Matter type to "Personal status" on a tab that files none was shown an empty page with
+    // no hint, while the same provision sat one tab away. The count itself was always right; it was pinned
+    // to 0 on the way out.
+    const narrowed = normalizedQuery !== null || activeSubjectFilter !== "all";
+    return { visible: inTab, elsewhere: narrowed ? other : 0 };
+  }, [allRules, jurisdiction, matchesQuery, normalizedQuery, activeSubjectFilter, subjectFilterable]);
 
-  // `elsewhere` above is how many rules the current search matches in the OTHER jurisdictions. The tabs
-  // scope the search, so without it a lawyer searching "cassation" on the DIFC tab is told "no rules found"
-  // while matches sit one tab away — the §5 lesson about a search reporting no match with no caveat, in a
-  // different costume.
+  // `elsewhere` above is how many rules the current search AND the current matter type select in the OTHER
+  // jurisdictions. The tabs scope both, so without it a lawyer searching "cassation" on the DIFC tab — or
+  // filtering to Personal status on the ADGM tab, which files none — is told there is nothing while matches
+  // sit one tab away: the §5 lesson about a search reporting no match with no caveat, in a different costume.
 
   const selectedRule = useMemo(
     () => allRules.find((r) => r.key === selectedKey) ?? null,
@@ -863,6 +1315,16 @@ export default function CourtRulesPage() {
 
   const handleCalculate = useCallback(async () => {
     if (!selectedRule?.period || !eventDate || calculating) return;
+    // The panel above is already gated on this, so reaching here means the state changed under an open
+    // calculator — a colleague's suppression landing on a reload, or this session retiring the provision
+    // behind the selected sibling. Checked at the write rather than only at the render because the render is
+    // not what makes it durable: `court_rule_calcs` would otherwise carry a firm-visible history row computed
+    // from a rule the firm has retired, and the built-in branch below deliberately skips revalidation.
+    if (selectedRule.suppression) {
+      setActionError(t("errorRuleSuppressed"));
+      clearCalculator();
+      return;
+    }
     setCalculating(true);
     setActionError(null);
     setSaveFailed(null);
@@ -953,6 +1415,15 @@ export default function CourtRulesPage() {
         // Exactly one of these is set. The database enforces that at least one is via 00032's BEFORE INSERT
         // trigger (CR003) — NOT a CHECK, which is what 00031 used and what made a used firm rule
         // undeletable, because the FK's later ON DELETE SET NULL re-evaluated it.
+        // `rule.key`, PER FORUM, and deliberately NOT `deadlineIdentity(rule)`. A deadline dedupes on the
+        // provision because a case is heard in one forum; a history row records what the product TOLD this
+        // lawyer on the tab they were standing on, and Sharjah's four-day week can make that a different
+        // date from the same provision's answer on the Dubai tab. (That last sentence was written HERE while
+        // the deadline key ignored it — which is the defect `deadlineIdentity` now fixes: the same fact,
+        // applied to the row that outlives the screen.) 00037's key-shape CHECK expects
+        // `<segment>/<segment>` too, which `provision/<localId>` would satisfy by accident and mean
+        // something else. Same reasoning holds for `selectedKey`, the suppression keys and the React list
+        // keys, which all stay per-forum.
         builtin_rule_key: rule.rowId ? null : rule.key,
         // Every field below comes from `rule`, which is the version the date was actually computed from —
         // the re-read one when a colleague had saved, the selected one otherwise. Reading them off
@@ -1071,7 +1542,15 @@ export default function CourtRulesPage() {
         cases: new Map<string, CaseListItem>(),
       };
       try {
-        const refs = await getDeadlinesFromRule(supabase, rule.key, RULE_DEADLINE_REFS_FETCH_LIMIT);
+        // `deadlineIdentity`, not `rule.key` — the prefix this builds has to be the one the attach handler
+        // wrote. A provable no-op today (every caller of `readImpact` passes a FIRM rule, which never
+        // carries a `provisionId`, so the two expressions are byte-identical) and that IS the point: two
+        // expressions of what identifies a deadline are two things that can drift apart later.
+        const refs = await getDeadlinesFromRule(
+          supabase,
+          deadlineIdentity(rule),
+          RULE_DEADLINE_REFS_FETCH_LIMIT
+        );
         if (refs.count === null) {
           // BEACON THE UNKNOWN. `getDeadlinesFromRule` degrades quietly by design, which is right for the
           // screen and wrong for the operator: a firm whose grant on `case_deadlines` was revoked would see
@@ -1170,14 +1649,55 @@ export default function CourtRulesPage() {
    * that vanishes with no explanation sends the next colleague looking for it.
    */
   const suppressRule = useCallback(
-    async (rule: PageRule, reason: string): Promise<string | null> => {
+    async (rule: PageRule, reason: string, scope: SuppressionScope): Promise<string | null> => {
+      // The scope IS the key. A provision-wide retirement is one row on `provision/ps2`, not five rows on the
+      // five cards — see `allRules` for why that shape, and note that it keeps this a SINGLE-row insert, so
+      // `.single()` below stays correct. A fan-out would have made it a lie that reports PGRST116 as
+      // "Could not save".
+      const key = scope === "provision" && rule.provisionId ? rule.provisionId : rule.key;
+      writesInFlightRef.current += 1;
+      try {
       const { data, error } = await supabase
         .from("court_rule_suppressions")
-        .insert({ builtin_rule_key: rule.key, reason: reason.trim() })
+        .insert({ builtin_rule_key: key, reason: reason.trim() })
         .select("id, builtin_rule_key, reason, created_by, created_at")
         .single();
       if (error) {
         reportClientError(FEATURE, "create", error);
+        // 23505 BEFORE the shared mapper, which reads it as `errorDuplicate` — "That deadline is already on
+        // this case", a sentence about case deadlines rendered inside a suppression dialog. The row exists
+        // because a colleague wrote it while this dialog was open: `refreshIfStale` is paused for exactly as
+        // long as a dialog is mounted, so this client's map is stale BY CONSTRUCTION here and no amount of
+        // pre-filtering closes it.
+        if (error.code === "23505") {
+          // THE CONFLICT IS ITSELF A READING. 23505 here proves a row exists for this key that this client's
+          // map does not have, so returning a message without acting on that discards the one fact the
+          // failure established. Refreshing makes the card behind the dialog — and the dialog itself, which
+          // now resolves against live state — agree with the database while the admin is still looking.
+          const fresh = await fetchSuppressions();
+          if (!fresh) {
+            // `fetchSuppressions` maps EVERY failure to null, so this is "we could not re-read", not "there
+            // is nothing there". Claiming the list now shows the rule as retired would be the same kind of
+            // lie this whole change exists to remove — the write is correctly refused either way, but the
+            // view behind the dialog is still the stale one and only the user can resolve that.
+            // NOT `error` — that is the 23505, already beaconed as "create" above, and re-sending it here
+            // under "load" would file the duplicate-key violation as the read failure and leave the read
+            // failure itself invisible. `fetchSuppressions` maps every cause to null, so a marker is the
+            // most this call site honestly knows.
+            // `code` must satisfy the collector's /^[A-Za-z0-9_]{1,16}$/ or it is coerced to null on the way
+            // in — and `code` is the field an alerting dashboard groups on, so an over-long one reports the
+            // incident as uncategorised. The detail lives in `message`.
+            reportClientError(FEATURE, "load", {
+              code: "CR_REREAD_23505",
+              message: "court_rule_suppressions re-read returned null after a 23505 on insert",
+            });
+            return t("errorSuppressAlreadyRetiredStaleView");
+          }
+          setSuppressions(fresh);
+          // The row may ALSO have been restored between the failed insert and this read, in which case
+          // "already retired" is itself false by the time it would be rendered.
+          return t(fresh.has(key) ? "errorSuppressAlreadyRetired" : "errorSuppressRaced");
+        }
         return friendlyRuleError(error, t);
       }
       const row = data as SuppressionRow;
@@ -1191,37 +1711,211 @@ export default function CourtRulesPage() {
         return next;
       });
       // A suppressed rule cannot be calculated from, so it must not stay selected in the calculator — the
-      // panel would go on offering a date from a rule the firm has just said is wrong.
-      setSelectedKey((k) => (k === rule.key ? null : k));
-      announce(t("announceRuleSuppressed"));
+      // panel would go on offering a date from a rule the firm has just said is wrong. MEMBERSHIP and not
+      // equality: a provision-wide retirement reaches four cards this one is not, and the selected rule can
+      // be any of them — retire from the Dubai tab while the Federal copy sits in the calculator and an
+      // equality test leaves a live Calculate button on a rule that was just retired.
+      const retired = new Set(
+        scope === "provision" ? [rule.key, ...provisionSiblingKeys(rule)] : [rule.key]
+      );
+      setSelectedKey((k) => (k && retired.has(k) ? null : k));
+      announce(
+        scope === "provision"
+          ? t("announceProvisionSuppressed", { count: retired.size })
+          : t("announceRuleSuppressed")
+      );
       return null;
+      } finally {
+        writesInFlightRef.current -= 1;
+      }
     },
-    [supabase, t, announce]
+    [supabase, t, announce, fetchSuppressions]
   );
 
   /** Put a suppressed rule back. DELETE of the row, not a flag on it: 00037 has no `is_active` precisely so
-   *  that "suppressed" cannot come to live in two places and disagree with itself. */
-  const restoreRule = useCallback(
-    async (rule: PageRule) => {
+   *  that "suppressed" cannot come to live in two places and disagree with itself.
+   *
+   *  DELETES THE ROW THAT IS ACTUALLY RETIRING THIS CARD, read off the row itself rather than rebuilt from
+   *  the rule — `builtin_rule_key` is `dubai/ps2` or `provision/ps2` depending on what the firm declared, and
+   *  the row is the only thing that knows which.
+   *
+   *  `.select()` ON THE DELETE, so the announcement is made from rows that were really removed. Without it
+   *  PostgREST reports the same success for five rows and for none, and a restore of something a colleague
+   *  had already restored announced a five-court-system undo over a statement that matched nothing. */
+  const performRestore = useCallback(
+    async (rule: PageRule, keys: readonly string[], scope: SuppressionScope) => {
+      // ONE RESTORE AT A TIME. The card's Restore is a bare button with no pending state, so a double-click
+      // fires two DELETEs over the same keys; the second matches nothing and lands in the already-gone branch
+      // below, which tells the user a colleague got there first. Telling somebody their own second click was
+      // somebody else is worse than the duplicate request. A ref and not state: it has to be true
+      // synchronously, before the second click's handler can read it.
+      // KEYED TO THE ACT, NOT TO THE PAGE. A single boolean meant restoring rule A silently swallowed a click
+      // on unrelated rule B for the length of a round trip, and — worse — that the confirm's own
+      // `performRestore` could be dropped if anything else was mid-restore. Only an overlapping key set is a
+      // genuine double-submit.
+      if (keys.some((k) => restoringRef.current.has(k))) return;
+      for (const k of keys) restoringRef.current.add(k);
+      setRestoringKeys(new Set(restoringRef.current));
+      writesInFlightRef.current += 1;
+      try {
       setActionError(null);
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("court_rule_suppressions")
         .delete()
-        .eq("builtin_rule_key", rule.key);
+        .in("builtin_rule_key", keys)
+        .select("builtin_rule_key");
       if (error) {
         setActionError(friendlyRuleError(error, t));
         reportClientError(FEATURE, "delete", error);
         return;
       }
-      setSuppressions((prev) => {
-        if (!prev) return prev;
-        const next = new Map(prev);
-        next.delete(rule.key);
-        return next;
-      });
-      announce(t("announceRuleRestored"));
+      const removed = new Set((data ?? []).map((row) => row.builtin_rule_key));
+      if (removed.size === 0) {
+        // Nothing matched: somebody restored it first. Re-read rather than announce an undo that did not
+        // happen, and say so — the card is about to stop being muted for a reason that is not this click.
+        const fresh = await fetchSuppressions();
+        if (fresh) setSuppressions(fresh);
+        setActionError(t("errorRestoreAlreadyGone"));
+        return;
+      }
+      /**
+       * A KEY WE ASKED TO DELETE AND DID NOT GET BACK HAS NO ROW — so the whole REQUESTED set goes, not just
+       * the echoed half.
+       *
+       * Dropping only what came back was the same mistake in a third costume: the zero case was handled and
+       * the all case was handled, and the PARTIAL case in between silently kept a row the statement had just
+       * proved absent. Because `covers()` below ORs in the provision key for every card, one such phantom
+       * made every sibling read as retired — announcing "restored in 0 court systems" while leaving five
+       * rules the firm no longer suppresses muted, badge and all, until the tab was hidden for thirty seconds.
+       */
+      let nextMap = new Map(suppressions ?? []);
+      for (const key of keys) nextMap.delete(key);
+      // A divergence proves this client's map was wrong about these keys, which is no reason to trust it
+      // about the others. Re-read and prefer the database's answer for both the state and the count — and if
+      // that re-read fails, say nothing about a number rather than compute one from a map already disproved,
+      // which is the same posture the 23505 branch above takes on the insert path.
+      let countable = true;
+      if (removed.size !== keys.length) {
+        const fresh = await fetchSuppressions();
+        if (fresh) {
+          nextMap = fresh;
+        } else {
+          countable = false;
+          reportClientError(FEATURE, "load", {
+            code: "CR_REREAD",
+            message: "court_rule_suppressions re-read returned null after a short DELETE",
+          });
+        }
+      }
+      // Null stays null: a map that was never readable is not made readable by a successful delete, and the
+      // card renders "not asked, so not claimed" either way.
+      setSuppressions((prev) => (prev ? nextMap : prev));
+
+      const covers = (cardKey: string) =>
+        nextMap.has(cardKey) || Boolean(rule.provisionId && nextMap.has(rule.provisionId));
+      const restoredCards =
+        scope === "provision"
+          ? [rule.key, ...provisionSiblingKeys(rule)].filter((k) => !covers(k)).length
+          : 1;
+      announce(
+        // A provision restore that computes zero restored cards is a derivation disagreeing with a DELETE
+        // that just returned rows, so it says the plain thing rather than reading out a number it cannot
+        // stand behind.
+        scope === "provision" && countable && restoredCards > 0
+          ? t("announceProvisionRestored", { count: restoredCards })
+          : t("announceRuleRestored")
+      );
+      } finally {
+        for (const k of keys) restoringRef.current.delete(k);
+        setRestoringKeys(new Set(restoringRef.current));
+        writesInFlightRef.current -= 1;
+      }
     },
-    [supabase, t, announce]
+    [supabase, t, announce, fetchSuppressions, suppressions]
+  );
+
+  /**
+   * ASK FIRST WHEN ONE CLICK LIFTS FIVE CARDS.
+   *
+   * A per-card restore stays a bare button, as it has been: it undoes exactly the card it sits on, and a
+   * confirm in front of a reversible single-card act is the kind of prompt that teaches people to click
+   * through the next one. A PROVISION restore is a different act wearing the same button — it returns the
+   * rule to four other court systems, and the person clicking it on the Sharjah tab may never have seen the
+   * other four. It also cannot be undone by clicking again: re-retiring them individually is four more acts,
+   * each needing its own reason.
+   */
+  const restoreRule = useCallback(
+    (rule: PageRule) => {
+      const keys = rule.suppressionKeys;
+      if (keys.length === 0) return;
+      // PROVISION SCOPE IS A PROPERTY OF THE SET, NOT OF THE CARD'S OWN ROW. A card retired twice — its own
+      // entry plus a later provision-wide one — cannot be brought back without lifting the provision, so the
+      // act reaches the other four whether or not the person clicking came for that. Deriving the scope from
+      // what is about to be DELETED, rather than from `suppressionScope` (which names the row being
+      // rendered), is what keeps the question asked equal to the act performed.
+      const scope: SuppressionScope =
+        rule.provisionId && keys.includes(rule.provisionId) ? "provision" : "rule";
+      if (scope !== "provision") {
+        void performRestore(rule, keys, scope);
+        return;
+      }
+      /**
+       * WHAT THIS DELETE WILL ACTUALLY BRING BACK, which is not the size of the provision.
+       *
+       * Deleting the provision row lifts every card it was speaking for — EXCEPT the ones holding a row of
+       * their own, which survive it and stay retired under their own colleague's reason. `provisionForumCount
+       * + 1` counts the cards that STATE the provision, and using it here told an admin that five copies were
+       * coming back while one of them was staying exactly where it was: retired, muted, un-attachable, and
+       * silently contradicting the sentence they had just agreed to.
+       *
+       * This card is always in the restored set — its own row, if it had one, is in `keys` too.
+       */
+      const stayRetired = rule.ownSuppressedSiblingCount;
+      const restoredCards = rule.provisionForumCount + 1 - stayRetired;
+      // Composed rather than one string with two plural arguments, following `deleteRule`'s body above: the
+      // second sentence exists only when there is a remainder to name, and ConfirmDialog's own convention
+      // asks the body for the consequence INCLUDING what is not affected.
+      const body = [
+        t("restoreProvisionBody", { count: restoredCards }),
+        stayRetired > 0 ? t("restoreProvisionKept", { count: stayRetired }) : "",
+        t("restoreProvisionAdvice"),
+      ]
+        .filter(Boolean)
+        .join(" ");
+      setConfirm({
+        // "EVERYWHERE" ONLY WHEN IT IS EVERYWHERE. Once every sibling holds a row of its own, this act brings
+        // back exactly one card, and a title asking about every court system over a body saying "1 court
+        // system" is the dialog contradicting itself in the two lines a reader actually reads.
+        title: restoredCards > 1 ? t("restoreProvisionTitle") : t("restoreProvisionOneTitle"),
+        body,
+        // The verb the button that opened this already used. `unsuppressRule` ("Restore this rule") under a
+        // title asking about every court system is the same class of defect as the copy this change exists
+        // to fix.
+        confirmLabel: restoredCards > 1 ? t("unsuppressProvision") : t("unsuppressRule"),
+        onConfirm: () => {
+          setConfirm(null);
+          /**
+           * RE-DERIVED AT THE CLICK, not replayed from the open.
+           *
+           * Everything above was computed when the dialog opened, and a confirm exists precisely so a person
+           * can stop and think — which is time a colleague in another session can use to retire a sibling on
+           * its own key. The DELETE would then return exactly the keys it asked for, so `performRestore`'s
+           * divergence re-read never fires, and the announcement would state a count nothing had disproved
+           * and that was nonetheless wrong. Reading the rule again is one array lookup.
+           */
+          const live = allRulesRef.current.find((r) => r.key === rule.key) ?? rule;
+          const liveKeys = live.suppressionKeys;
+          if (liveKeys.length === 0) {
+            setActionError(t("errorRestoreAlreadyGone"));
+            return;
+          }
+          const liveScope: SuppressionScope =
+            live.provisionId && liveKeys.includes(live.provisionId) ? "provision" : "rule";
+          void performRestore(live, liveKeys, liveScope);
+        },
+      });
+    },
+    [performRestore, t]
   );
 
   // -------------------------------------------------------------------------------------------
@@ -1251,7 +1945,42 @@ export default function CourtRulesPage() {
     return m;
   }, [visible]);
 
+  /**
+   * WHY THIS TAB IS EMPTY — and it must name EVERY filter that emptied it, not just the search box.
+   *
+   * This chose between "No rules match your search here" and "No rules in this court system yet" on the
+   * query alone. So selecting Matter type "Personal status" on the ADGM tab — where the corpus deliberately
+   * files none, because a free-zone court does not hear personal status — printed "No rules in this court
+   * system yet." about a tab holding seventeen ADGM rules. That is a false statement about the corpus, made
+   * by the page, in the one place a reader goes to find out what is covered.
+   *
+   * The scope disclosure beside the tabs exists precisely so a lawyer can tell "we do not cover this" from
+   * "this does not apply here". An empty state that blames the wrong thing defeats it, which is why the
+   * subject arm names the matter type in the sentence rather than leaving the reader to look for a control
+   * they may have set minutes ago and scrolled past.
+   *
+   * `normalizedQuery`, not `query`: the list is filtered on the DEFERRED value, so reading the live one here
+   * can say "no rules match your search" during the frame before the search has been applied — a sentence
+   * about a filter that has not run.
+   */
+  const emptyStateMessage = normalizedQuery
+    ? activeSubjectFilter === "all"
+      ? t("noMatches")
+      : t("noMatchesSubject", { subject: t(`subjects.${activeSubjectFilter}`) })
+    : activeSubjectFilter === "all"
+      ? t("noRules")
+      : t("noRulesSubject", { subject: t(`subjects.${activeSubjectFilter}`) });
+
   const jurisdictionLabel = useCallback((j: Jurisdiction) => t(`jurisdictions.${j}`), [t]);
+  /** Base UI renders the raw value unless the root is handed a label map — the single most repeated bug in
+   *  this codebase. Includes "all", which is not a `Subject`, because the trigger has to render it too. */
+  const subjectFilterItems = useMemo(
+    () => ({
+      all: t("subjectAll"),
+      ...Object.fromEntries(SUBJECTS.map((s) => [s, t(`subjects.${s}`)])),
+    }),
+    [t]
+  );
 
   /**
    * The card's handlers, hoisted and stable.
@@ -1259,13 +1988,19 @@ export default function CourtRulesPage() {
    * `RuleCard` is memoised, and a memoised component handed a fresh arrow function per prop per render is a
    * memoised component that re-renders every time anyway — the optimisation would be pure ceremony. So the
    * card takes the RULE as an argument instead of closing over it: five identities for the whole list rather
-   * than five per card, across up to 546 of them.
+   * than five per card, across up to 650 of them.
    */
   const openAttach = useCallback((rule: PageRule) => {
     setAttachFor({ rule, initialCase: null, initialEventDate: null });
   }, []);
   const openEdit = useCallback((rule: PageRule) => setEditing({ mode: "edit", rule }), []);
-  const openSuppress = useCallback((rule: PageRule) => setSuppressFor(rule), []);
+  const openSuppress = useCallback((rule: PageRule) => setSuppressForKey(rule.key), []);
+  /** Resolved against the LIVE rule set on every render, so the dialog and the card behind it read one
+   *  computation. Resolves to null if the rule stops existing, which the dialog treats as a close. */
+  const suppressFor = useMemo(
+    () => (suppressForKey ? (allRules.find((r) => r.key === suppressForKey) ?? null) : null),
+    [allRules, suppressForKey]
+  );
 
   /**
    * Bring the banner stack into view when it gains something to report.
@@ -1453,12 +2188,12 @@ export default function CourtRulesPage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
           {/* ONE heading, outside the panels, holding the ONE ref.
-              It used to live inside `TabsContent` — so all six panels rendered an <h2> carrying the SAME
-              `listHeadingRef`. On a tab switch the outgoing panel stays mounted a frame longer than the
+              It used to live inside `TabsContent` — so EVERY panel (six then, seven now, one per member of
+              `JURISDICTIONS`) rendered an <h2> carrying the SAME `listHeadingRef`. On a tab switch the outgoing panel stays mounted a frame longer than the
               incoming one takes to attach, and React's ref detach for the unmounting node then runs AFTER
               that attach and blanks it. The ref was never restored, so `listHeadingRef.current?.focus()`
               after deleting a rule became a silent no-op and dropped the user to <body> — exactly what the
-              comment on that call says it prevents. A ref that six elements share has no owner; hoisting it
+              comment on that call says it prevents. A ref that every panel shares has no owner; hoisting it
               out gives it one. */}
           {/* VISIBLE WHEN IT HOLDS FOCUS. It is the landing point after a rule is deleted, and as a plain
               `sr-only` element it was a focus stop a sighted keyboard user could not see: focus vanished from
@@ -1474,13 +2209,88 @@ export default function CourtRulesPage() {
             {t("rulesFor", { jurisdiction: jurisdictionLabel(jurisdiction) })}
           </h2>
           <Tabs value={jurisdiction} onValueChange={(v) => setJurisdiction((v as Jurisdiction) ?? "dubai")}>
-            <TabsList>
+            {/* `flex-wrap` and `h-auto` because SEVEN tabs no longer fit on one line. Measured, not guessed:
+                at a 1500px viewport the strip rendered 811px wide inside a 789px column, so the last tab —
+                Federal, whose label now also names three emirates — hung over the column edge and under the
+                calculator panel beside it. `TabsList` ships `inline-flex w-fit` with a fixed height, which
+                is right for the four or five tabs every other page has and wrong the moment a set grows.
+                A closed set gaining a member breaks more than the code that enumerates it. */}
+            {/* `justify-start` because once the strip wraps, `TabsList`'s own `justify-center` centres the
+                orphaned last tab on its own row, which reads as a heading rather than a sibling of the six
+                above it. Logical, not `justify-left`, so it flips with the page on /ar. */}
+            <TabsList className="flex-wrap h-auto justify-start">
               {JURISDICTIONS.map((j) => (
                 <TabsTrigger key={j} value={j}>
                   {jurisdictionLabel(j)}
                 </TabsTrigger>
               ))}
             </TabsList>
+
+            {/* 🔴 WHAT THIS CORPUS DOES NOT COVER, rendered where the choice is made.
+
+                A closed picker makes "we do not cover this" and "this does not apply to you" LOOK THE SAME.
+                A family lawyer picks Dubai, gets a confidently correct appeal figure, and never learns that
+                the periods actually governing their matter live in a different statute — because nothing on
+                the screen distinguishes a deadline we have from one we never had. The defect was never that
+                the coverage was narrow; covering civil procedure only is a legitimate scope. The defect was
+                SILENCE about it.
+
+                Deliberately here rather than beside `textProvenance` in the header, although both are
+                disclosures about the same corpus. That one is about where the WORDS came from and belongs
+                next to the words. This one is about which QUESTIONS have answers, so it belongs against the
+                control that asks them — the moment a lawyer picks a court system is the moment they form an
+                expectation about what they will find under it.
+
+                Its last clause is the load-bearing one: absence here is not evidence of inapplicability.
+                Without that sentence the list still reads as exhaustive, just shorter. */}
+            <p className="mt-3 text-xs text-muted-foreground max-w-3xl">{t("scopeNote")}</p>
+
+            {/* The subject control. Sits under the scope line rather than above it because the line is what
+                makes the control legible: knowing that personal status is covered and criminal is not is
+                what tells a reader what this filter can and cannot do for them.
+
+                `items` map given explicitly — Base UI's SelectValue renders the raw VALUE otherwise, which
+                here would print "civil_commercial" at the reader.
+
+                ⚠️ ALWAYS ON SCREEN. This was hidden outright whenever the 00040 column could not be read, on
+                the argument that a control filing every firm rule under whatever `subjectOf` defaults to
+                answers a question nobody could ask, in the confident register of a fact. That argument is
+                sound and it applied to the wrong set: the list this filter runs over is 150 BUILT-IN rules
+                plus the firm's own, and a built-in's subject is a catalogue literal in the deployed bundle
+                that no migration touches. Removing the control took the filter away from the corpus that is
+                the point of the page in order to protect rows the firm may not even have added yet.
+                `subjectFilterable` keeps the honest half of it, per row: an unclassifiable firm rule is shown
+                under every matter type rather than filed under one. */}
+            <div className="mt-3 flex items-center gap-2">
+              {/* ⚠️ `w-auto` IS LOAD-BEARING AND MUST NOT BE TIDIED AWAY. The shared `Label` carries `w-full`,
+                  added during the §F RTL pass so a label above a field fills its column and aligns to the
+                  start. Every other use of it in this file is exactly that — a label STACKED above an input
+                  inside `space-y-2`. This is the only one in a flex ROW beside its control, and there `w-full`
+                  makes the label consume all 789px of the column and push the select clean out of the grid
+                  cell: the trigger rendered at x=1077 against a column ending at x=1069, underneath the
+                  calculator panel, visible but unclickable. Playwright reported it as "intercepts pointer
+                  events", which reads like a test problem and was not one. */}
+              <Label htmlFor="cr-subject" className="w-auto text-xs text-muted-foreground shrink-0">
+                {t("subjectFilterLabel")}
+              </Label>
+              <Select
+                items={subjectFilterItems}
+                value={subjectFilter}
+                onValueChange={(v) => setSubjectFilter((v as Subject | "all") ?? "all")}
+              >
+                <SelectTrigger id="cr-subject" className="h-8 w-auto min-w-44 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t("subjectAll")}</SelectItem>
+                  {SUBJECTS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {t(`subjects.${s}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
             {JURISDICTIONS.map((j) => (
               <TabsContent key={j} value={j} className="space-y-6 mt-4">
@@ -1490,8 +2300,9 @@ export default function CourtRulesPage() {
                     mock's structure, not the fix for it. It happens to look right today only because Base UI
                     unmounts hidden panels (TabsPanel keepMounted defaults to false), so the one panel that
                     renders is the one whose `j` equals the state. That is an accident of a library default
-                    holding up a claim the code does not make: turn keepMounted on and five of six panels are
-                    wrong again. The guard makes the dependency explicit instead of implied. */}
+                    holding up a claim the code does not make: turn keepMounted on and every panel but the
+                    active one is wrong again — six of the seven today, and one more with each court system
+                    added. The guard makes the dependency explicit instead of implied. */}
                 {j !== jurisdiction ? null : (
                 <>
                 {/* WHAT THE BADGES MEAN, stated once, directly under the tab strip and above the cards that
@@ -1533,15 +2344,20 @@ export default function CourtRulesPage() {
 
                 {visible.length === 0 ? (
                   <div className="text-center py-12 space-y-2">
-                    <p className="text-sm text-muted-foreground">
-                      {/* `normalizedQuery`, not `query`: the list is filtered on the DEFERRED value, so
-                          reading the live one here can say "no rules match your search" during the frame
-                          before the search has been applied — a sentence about a filter that has not run. */}
-                      {normalizedQuery ? t("noMatches") : t("noRules")}
-                    </p>
+                    {/* See `emptyStateMessage` for why this is not a ternary on the query alone. */}
+                    <p className="text-sm text-muted-foreground">{emptyStateMessage}</p>
                     {elsewhere > 0 && (
                       <p className="text-sm text-muted-foreground">
-                        {t("matchesElsewhere", { count: elsewhere })}
+                        {/* Two sentences, because "3 rules MATCH in another court system" is only true when
+                            there is a search to match. With the tab emptied by the matter-type filter alone
+                            there is nothing being matched, and the count is of rules FILED under that type
+                            elsewhere — the same hint, worded to the thing that produced it. */}
+                        {normalizedQuery || activeSubjectFilter === "all"
+                          ? t("matchesElsewhere", { count: elsewhere })
+                          : t("matchesElsewhereSubject", {
+                              count: elsewhere,
+                              subject: t(`subjects.${activeSubjectFilter}`),
+                            })}
                       </p>
                     )}
                   </div>
@@ -1571,6 +2387,7 @@ export default function CourtRulesPage() {
                               onDelete={requestDelete}
                               onSuppress={openSuppress}
                               onRestore={restoreRule}
+                              restoring={rule.suppressionKeys.some((k) => restoringKeys.has(k))}
                             />
                           ))}
                         </div>
@@ -1594,7 +2411,14 @@ export default function CourtRulesPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              {selectedRule?.period ? (
+              {/* A RETIRED RULE FALLS OUT OF THE CALCULATOR WHOEVER RETIRED IT. The card's Calculate button is
+                  absent when a rule is suppressed, but that was the ONLY gate — and it is the gate of the
+                  session that did the retiring. A colleague's suppression arriving on the next reload, or a
+                  provision-wide retirement reaching a sibling loaded here from another tab, both left a live
+                  Calculate button on a rule the firm had just recorded as wrong, and `handleCalculate`
+                  short-circuits revalidation for built-ins so nothing downstream re-checked it. Reading the
+                  same fact the card reads makes the panel agree with the list it was opened from. */}
+              {selectedRule?.period && !selectedRule.suppression ? (
                 <>
                   <div className="p-3 bg-muted/50 rounded-md space-y-1">
                     <p className="text-xs font-medium text-muted-foreground">{t("selectedRule")}</p>
@@ -1716,6 +2540,7 @@ export default function CourtRulesPage() {
             (result?.key === attachFor.rule.key ? result.eventDate : eventDate || todayIsoDay())
           }
           revalidate={revalidateRule}
+          checkSuppressedNow={checkSuppressedNow}
           onRuleRefreshed={spliceFirmRule}
           onRuleDeleted={dropFirmRule}
           supabase={supabase}
@@ -1740,6 +2565,11 @@ export default function CourtRulesPage() {
           mode={editing.mode}
           rule={editing.rule}
           defaultJurisdiction={jurisdiction}
+          // The tab AND the matter type the reader is standing in, for the same reason: a rule created from
+          // this screen should appear on this screen. "all" is not a subject, so it resolves to the
+          // catalogue's own documented default — which is also what an unfiltered view is showing.
+          defaultSubject={activeSubjectFilter === "all" ? "civil_commercial" : activeSubjectFilter}
+          subjectAxis={subjectAxis}
           supabase={supabase}
           onRuleRefreshed={spliceFirmRule}
           onRuleDeleted={(rowId) => {
@@ -1792,9 +2622,9 @@ export default function CourtRulesPage() {
         <SuppressRuleDialog
           rule={suppressFor}
           locale={locale}
-          onClose={() => setSuppressFor(null)}
+          onClose={() => setSuppressForKey(null)}
           onSuppress={suppressRule}
-          onDone={() => setSuppressFor(null)}
+          onDone={() => setSuppressForKey(null)}
         />
       )}
 
@@ -1879,8 +2709,9 @@ function RuleProvenance({ rule }: { rule: PageRule }) {
 /**
  * One rule in the list.
  *
- * MEMOISED, and the callbacks it takes are rule-arity for that reason: the merged set runs to 546 rules at
- * the cap and every keystroke in the search box re-renders the whole active tab. See `openAttach` and its
+ * MEMOISED, and the callbacks it takes are rule-arity for that reason: the merged set runs to 650 rules at
+ * the cap (150 built-in plus `MAX_FIRM_RULES`) and every keystroke in the search box re-renders the whole
+ * active tab. See `openAttach` and its
  * neighbours in the page body for the other half of the arrangement.
  */
 const RuleCard = memo(function RuleCard({
@@ -1894,6 +2725,7 @@ const RuleCard = memo(function RuleCard({
   onDelete,
   onSuppress,
   onRestore,
+  restoring,
 }: {
   rule: PageRule;
   isSelected: boolean;
@@ -1906,6 +2738,9 @@ const RuleCard = memo(function RuleCard({
   onDelete: (rule: PageRule) => void;
   onSuppress: (rule: PageRule) => void;
   onRestore: (rule: PageRule) => void;
+  /** This card's restore is mid-flight. A control that swallows a second click without saying anything is
+   *  indistinguishable from a broken one, so the guard is rendered rather than only enforced. */
+  restoring: boolean;
 }) {
   const t = useTranslations("courtRules");
   const tCommon = useTranslations("common");
@@ -1917,6 +2752,17 @@ const RuleCard = memo(function RuleCard({
   // /ar citing an English-named instrument.
   const secondary = locale === "ar" ? rule.titleEn : rule.titleAr;
   const suppressed = rule.suppression !== null;
+  /** How many cards stating this provision are still attachable, this one excluded. Drives the one sentence
+   *  on a retired card that a lawyer acts on — 0 means the provision is gone from the firm's list entirely,
+   *  anything else means there are still copies with "Add to case" beside them. */
+  const stillLiveSiblings = rule.provisionForumCount - rule.provisionSuppressedSiblingCount;
+  /** Whether pressing Restore on THIS card would bring the rule back in the other court systems too. The
+   *  button is the only thing a keyboard user hears before the confirm opens, so it names the act it
+   *  performs rather than the card it sits on. */
+  const restoreLiftsProvision = Boolean(
+    rule.provisionId && rule.suppressionKeys.includes(rule.provisionId)
+  );
+  const restoreLabel = restoreLiftsProvision ? t("unsuppressProvision") : t("unsuppressRule");
 
   return (
     <div
@@ -1930,7 +2776,32 @@ const RuleCard = memo(function RuleCard({
           {secondary && secondary !== primary && (
             <BidiText className="text-sm text-muted-foreground" text={secondary} />
           )}
+          {/* The fallback, SAID OUT LOUD. `secondary` being absent is exactly the one-language case, and
+              `primary` is then the other language's text. BidiText has already fixed its direction; nothing
+              had yet explained why an /ar reader is looking at an English procedural statement. Silence
+              there is indistinguishable from a failure, on a sentence a lawyer may act on. */}
+          {ruleTitleIsFallback(rule, locale) && (
+            <p className="text-xs text-muted-foreground italic">{t("titleFallback")}</p>
+          )}
           <RuleProvenance rule={rule} />
+          {/* WHY A RULE THAT PLAINLY STATES A NUMBER HAS NO CALCULATE BUTTON.
+
+              Without this line a court-set ceiling ("the court fixes a period not exceeding 30 days")
+              renders identically to "Arabic is the language of the courts" — and a lawyer who can see the
+              30 in the text concludes the feature simply has not got to it yet, then reaches for a
+              calculator that will happily count 30 days from an event the statute never nominated.
+
+              Page-locale commentary, so not routed through BidiText: it is a sentence written in the
+              interface language with nothing in it that can be the other one. */}
+          {rule.notComputable && (
+            <p className="text-xs text-muted-foreground flex items-start gap-1">
+              <Info className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>
+                <span className="font-medium text-foreground">{t("notComputableLabel")}</span>{" "}
+                {t(`notComputable.${rule.notComputable}`)}
+              </span>
+            </p>
+          )}
           {/* A SUPPRESSED RULE STAYS VISIBLE AND SEARCHABLE. Hiding it would send the next colleague looking
               for a rule they know exists and finding nothing — which is how a firm ends up re-adding the very
               rule it retired. The reason is rendered because the reason IS the record: it is simultaneously
@@ -1948,6 +2819,49 @@ const RuleCard = memo(function RuleCard({
               {t("suppressedBadge", { reason: rule.suppression.reason })}
             </p>
           )}
+          {/* WHAT A SUPPRESSION DID AND DID NOT REACH.
+
+              Two notices, mutually exclusive because a card is on one side of the fact or the other, and both
+              exist because `court_rule_suppressions` is keyed on a CARD while `expandOnshore` renders one
+              federal provision as five byte-identical cards. See `allRules`, which resolves the two fields
+              and states why the suppression is not simply widened.
+
+              ON THE SUPPRESSED CARD: how much of the provision is still live. Someone who has just retired a
+              rule they found to be wrong has every reason to believe the wrong statement is now gone from
+              their firm's list, and on an expanded provision that depends entirely on the scope they chose.
+              So the sentence counts what REMAINS rather than describing the mechanism — the old copy said "a
+              suppression covers one court system, so each copy is retired separately", which stopped being
+              true the moment a provision-wide retirement became possible and would then have been rendered,
+              unchanged, on all five retired cards.
+
+              ON A LIVE SIBLING: how many other court systems the firm has already retired this provision
+              under. This is the card a lawyer is about to attach FROM, so it is the one where the disclosure
+              can still change an outcome — and without it there is nothing on screen to distinguish it from a
+              rule nobody has ever questioned. Counted, not asserted: "another court system" reads as a lone
+              dissent when four of five may in fact be retired, and the last-copy case gets its own sentence
+              because it is the one that most changes what a lawyer should do next.
+
+              Page-locale commentary and so not BidiText, for the reason `suppressedBadge` gives above. The
+              reason text is deliberately NOT interpolated into the sibling notice: it is firm-authored prose
+              of unbounded length and script, it belongs to a rule the reader is not looking at, and the card
+              that owns it renders it in full. */}
+          {suppressed
+            ? rule.provisionForumCount > 0 && (
+                <p className="text-xs text-muted-foreground flex items-start gap-1">
+                  <Info className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+                  {stillLiveSiblings === 0
+                    ? t("suppressionForumScopeAll", { count: rule.provisionForumCount + 1 })
+                    : t("suppressionForumScope", { count: stillLiveSiblings })}
+                </p>
+              )
+            : rule.provisionSuppressedSiblingCount > 0 && (
+                <p className="text-xs text-amber-800 dark:text-amber-300 flex items-start gap-1">
+                  <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+                  {rule.provisionSuppressedSiblingCount === rule.provisionForumCount
+                    ? t("suppressedInOtherForumOnly")
+                    : t("suppressedInOtherForum", { count: rule.provisionSuppressedSiblingCount })}
+                </p>
+              )}
           {/* WHO PUT THIS HERE, AND WHEN WAS IT LAST TOUCHED. On a shared 500-rule catalogue whose periods
               drive filing dates, that is the difference between a correction somebody can chase and an
               anonymous number nobody dares change. Page-locale commentary, so it is NOT routed through
@@ -1960,6 +2874,19 @@ const RuleCard = memo(function RuleCard({
           {rule.period && (
             <Badge variant="outline" className="text-xs">
               {t(`periodUnits.${rule.period.unit}`, { count: rule.period.value })}
+            </Badge>
+          )}
+          {/* WHICH DIVISION OF THE COURT THIS PERIOD BELONGS TO.
+
+              The badge exists because ADGM has five response periods and DIFC four acknowledgment periods,
+              and before the track field a lawyer reading any one of them had nothing to tell them it was not
+              the only one. It is NOT the whole fix, and must not be treated as one: the division is also
+              written into the rule's own title, because a badge lives on a screen while
+              `case_deadlines.title`/`title_ar` (00044) outlive every screen that made them. Provenance has to
+              survive to the point of commitment. */}
+          {rule.track && (
+            <Badge variant="secondary" className="text-xs font-normal">
+              {t(`tracks.${rule.track}`)}
             </Badge>
           )}
           {/* Beside where the firm badge now renders, and only for a rule that CAN be updated. A built-in has
@@ -2031,15 +2958,21 @@ const RuleCard = memo(function RuleCard({
             size="sm"
             variant="ghost"
             className="h-7 text-xs"
-            onClick={() => (suppressed ? onRestore(rule) : onSuppress(rule))}
-            aria-label={`${suppressed ? t("unsuppressRule") : t("suppressRule")}: ${primary}`}
+            aria-disabled={restoring}
+            onClick={() => {
+              if (restoring) return;
+              return suppressed ? onRestore(rule) : onSuppress(rule);
+            }}
+            aria-label={`${suppressed ? restoreLabel : t("suppressRule")}: ${primary}`}
           >
-            {suppressed ? (
+            {restoring ? (
+              <Loader2 className="w-3 h-3 me-1 animate-spin" aria-hidden="true" />
+            ) : suppressed ? (
               <Undo2 className="w-3 h-3 me-1" aria-hidden="true" />
             ) : (
               <EyeOff className="w-3 h-3 me-1" aria-hidden="true" />
             )}
-            {suppressed ? t("unsuppressRule") : t("suppressRule")}
+            {suppressed ? restoreLabel : t("suppressRule")}
           </Button>
         )}
       </div>
@@ -2145,7 +3078,12 @@ function DeadlineReadout({
 function CalcRow({ calc, authorLine }: { calc: CourtRuleCalcListRow; authorLine: string | null }) {
   const t = useTranslations("courtRules");
   const locale = useLocale();
-  const title = locale === "ar" ? calc.rule_title_ar || calc.rule_title : calc.rule_title;
+  // ONE RULE, ONE ENFORCEMENT POINT. This used to restate the fallback inline while
+  // `localizedDeadlineTitle`'s docblock asserted the two were byte-for-byte identical — a claim nothing
+  // checked, on the branch whose own canon forbids exactly this. The column names differ between the two
+  // durable tables (`court_rule_calcs` calls them rule_title/rule_title_ar), so the row is mapped to the
+  // helper's shape rather than the helper being duplicated for it.
+  const title = localizedDeadlineTitle({ title: calc.rule_title, title_ar: calc.rule_title_ar }, locale);
   const remaining = daysUntil(calc.due_date);
   const urgency = urgencyOf(remaining);
   // ALL of them, re-derived from the columns the row already holds. This panel used to show exactly one of
@@ -2270,6 +3208,7 @@ function AttachToCaseDialog({
   defaultEventDate,
   supabase,
   revalidate,
+  checkSuppressedNow,
   onRuleRefreshed,
   onRuleDeleted,
   onClose,
@@ -2283,6 +3222,9 @@ function AttachToCaseDialog({
   defaultEventDate: string;
   supabase: SupabaseClient;
   revalidate: (rule: PageRule) => Promise<RuleRevalidation>;
+  /** Re-reads the firm's suppressions and answers whether THIS rule is retired as of now. Built-ins only —
+   *  a firm rule cannot be suppressed at all (00037's key-shape CHECK refuses a UUID). */
+  checkSuppressedNow: (rule: PageRule) => Promise<boolean>;
   onRuleRefreshed: (row: CourtRuleListRow) => void;
   onRuleDeleted: (rowId: string) => void;
   onClose: () => void;
@@ -2441,6 +3383,27 @@ function AttachToCaseDialog({
      * shown beside the one the lawyer was reading, `rule` adopts the current version, and a second press
      * writes THAT — an explicit decision, made with both numbers visible.
      */
+    /**
+     * A BUILT-IN GETS NO `revalidate`, SO IT GOT NO CHECK AT ALL.
+     *
+     * The branch below is gated on `rule.rowId`, which only a FIRM rule has — its whole purpose is to catch a
+     * colleague editing the row. A built-in has no row to re-read, so the handler fell straight through to
+     * the insert, and the one thing that CAN change about a built-in mid-dialog is the very thing this
+     * feature added: the firm retiring it. The card's "Add to case" button is hidden once a rule is
+     * suppressed, but the button is not the gate here — the dialog was already open, and closing it is not
+     * something a colleague's write can do. So a lawyer could commit a `case_deadlines` row, on a real
+     * matter, from a rule their firm had just recorded as WRONG, which is the exact outcome suppression
+     * exists to prevent.
+     *
+     * Refuses only on a POSITIVE answer: a re-read that could not be performed leaves the write alone, the
+     * same "not asked, so not claimed" default the rest of this page takes. Losing a filing date to a flaky
+     * network is the worse error.
+     */
+    if (!rule.rowId && (await checkSuppressedNow(rule))) {
+      setSaving(false);
+      setFormError(t("errorRuleSuppressed"));
+      return;
+    }
     if (rule.rowId && !changedWarning) {
       const check = await revalidate(rule);
       if (check.kind === "deleted") {
@@ -2481,38 +3444,154 @@ function AttachToCaseDialog({
       }
     }
 
-    const title = localizedRuleTitle(rule, locale) || rule.titleEn || rule.titleAr;
-    const sourceKey = deadlineSourceKey(rule.key, eventDate);
-    // The caveats travel with the deadline. `case_deadlines` stores a bare date, and a date cannot say that
-    // the limit runs from the TIME of the event, or that it expires at midday because the court's Friday
-    // counter shuts early. The dialog warns about both; the durable row a colleague reads weeks later did
-    // not, so the least certain results reached the case tab looking exactly like the most certain ones.
-    // The sibling history table stores `holidays_complete` for precisely this reason.
-    const caveatText = computed.caveats
-      .map((c) =>
-        c === "rolled_forward"
-          ? t("caveatRolledForward", { raw: formatIsoDay(computed.rawDueDate, locale) })
-          : t(`caveat_${c}`)
-      )
-      .join(" ");
-    const description = [
-      t("deadlineDescription", {
-        // The rule in the READER'S language, and the date in the reader's format. This interpolated the raw
-        // English title and a bare `YYYY-MM-DD` into a sentence written in whichever locale the attaching
-        // lawyer was working in, so an Arabic description carried an English rule name and an ISO date that
-        // no other date on the product is rendered as. `localizedRuleTitle` is the same fallback every other
-        // surface uses, and `formatIsoDay` the same formatter.
-        //
-        // Neither touches `source_key`. That value is the deduplication identity, it is built from the raw
-        // event date, and localizing it would make the same obligation added from /en and from /ar two
-        // different rows — the §9 cross-language identity trap, in a feature with no model call in it.
-        rule: localizedRuleTitle(rule, locale) || rule.titleEn || rule.titleAr,
-        event: formatIsoDay(eventDate, locale) || eventDate,
-      }),
-      caveatText,
-    ]
-      .filter(Boolean)
-      .join(" ");
+    // `deadlineIdentity(rule)`, NOT `rule.key` and NOT `ruleIdentity(rule)`. `expandOnshore` fans one federal
+    // personal-status provision into five per-forum entries with identical text, so keying the deadline on
+    // the card's key let the same obligation be attached once from each tab: five `case_deadlines` rows with
+    // the same title, the same citation and the same due date, which the 00031 D unique index could not
+    // refuse because it dedupes on `source_key`. Keying on the PROVISION makes the second attach collide, and
+    // the repair branch below then does the honest thing with it.
+    //
+    // ⚠️ AND THE JURISDICTION ON THE RULE IS LOAD-BEARING, which is why the whole rule is passed rather than
+    // `rule.provisionId`. The provision alone is too broad a key: Sharjah's four-day week genuinely computes a
+    // different date from Dubai's for the same provision and event date, and merging those two answers would
+    // hand the repair branch below a difference it cannot attribute — which it resolves by overwriting a
+    // stored filing date. Qualified by the forum GROUP, a collision can only mean the rule itself changed.
+    // See `deadlineIdentity`.
+    //
+    // ⚠️ AND THIS IS THE THIRD SHAPE THIS VALUE HAS HAD ON THIS BRANCH — `<forum>/<localId>@<date>`, then
+    // `provision/<localId>@<date>`, now `provision/<localId>#<forumGroup>@<date>`. A row written under either
+    // older shape carries a DIFFERENT `source_key`, so the 00031 D unique index cannot see it as a duplicate
+    // and the insert below will happily add a second copy of one obligation. A collision is therefore no
+    // longer the only way an existing row is found, which is why `supersededDeadlineIdentities` runs BEFORE
+    // the insert rather than the 23505 branch being left to catch everything: the index cannot refuse what it
+    // cannot recognise.
+    const sourceKey = deadlineSourceKey(deadlineIdentity(rule), eventDate);
+
+    /**
+     * THE TEXT COLUMNS, IN BOTH LANGUAGES (00044) — and the fallback that must still write ONE language when
+     * the database has not got the columns yet.
+     *
+     * WHAT WAS WRONG. `case_deadlines.title` stored one string and the FIRST LOCALE TO ATTACH WON PERMANENTLY.
+     * Observed live: attach `difc/f12` from /en, then again from /ar at the same event date. Round 2's
+     * canonical source key correctly refuses the duplicate, so ONE row exists — carrying the ENGLISH title —
+     * and the case Deadlines tab on /ar then shows an English statement of law to an Arabic reader. Not a
+     * regression: the column has always been single-valued. But the dedup fix FROZE it, because before that a
+     * second attach from /ar at least produced its own row with the Arabic title. This feature's own canon is
+     * that a rule TITLE is SOURCE CONTENT and follows the DOCUMENT's language, not the UI's and not the
+     * attacher's — and the sibling durable copy in this same feature, `court_rule_calcs`, has carried
+     * `rule_title`/`rule_title_ar` since 00031. `case_deadlines` was the one that was missed.
+     *
+     * NOTHING HERE IS NEW ARABIC. `title_ar` is the corpus's own verified `titleAr`, or the firm's own
+     * `court_rules.title_ar`. `description_ar` is composed from `courtRules.*` message keys that already ship
+     * and already pass EN/AR parity. What IS new is that the composed Arabic paragraph — forum sentence, rule
+     * sentence, caveats — is now produced from /en attaches as well, where before it only existed when an
+     * Arabic-working lawyer attached. That reading order is flagged for a native check; the words are not new.
+     *
+     * TWO PAYLOADS, BECAUSE THE FALLBACK IS NOT COSMETIC. `bilingualText` is the 00044 shape. `legacyText` is
+     * BYTE-IDENTICAL TO WHAT THIS HANDLER WROTE BEFORE 00044 — the title and the description in the attaching
+     * lawyer's own locale. Dropping only the two `_ar` columns on an un-migrated database would write
+     * `bilingualText.title`, which is always English, and so silently REGRESS an Arabic-working firm from
+     * storing Arabic to storing English: a regression caused by the fix, invisible to every gate we have.
+     *
+     * THE OTHER LOCALE'S TRANSLATOR IS LOADED LAZILY, and the import is DYNAMIC on purpose — a static one puts
+     * the whole 82KB message bundle into the initial /court-rules payload for a string used only on save.
+     * `createTranslator` is next-intl's non-React entry point (re-exported from use-intl/core) and is
+     * client-safe. If the import REJECTS — a chunk that 404s after a redeploy is the realistic way — the
+     * handler does NOT abandon the write: it keeps the bilingual TITLE (which needs no messages at all,
+     * coming straight off the rule) and falls back to the single description in the attacher's locale, which
+     * is exactly today's behaviour and never null. Losing the commentary in one language is a smaller loss
+     * than losing the filing date, which is the same argument the provenance fallback below already makes.
+     */
+    const otherLocale = locale === "ar" ? "en" : "ar";
+    let otherT: Translator | null = null;
+    try {
+      // Two literal specifiers rather than one templated path: a variable specifier makes the bundler emit a
+      // context module over the whole directory, and there are exactly two locales.
+      const otherMessages = (
+        locale === "ar"
+          ? await import("@/i18n/messages/en.json")
+          : await import("@/i18n/messages/ar.json")
+      ).default;
+      otherT = createTranslator({
+        locale: otherLocale,
+        messages: otherMessages,
+        namespace: "courtRules",
+      }) as unknown as Translator;
+    } catch (importErr) {
+      otherT = null;
+      // Beaconed, not swallowed: the row that results is a legitimate degraded row and the lawyer must not be
+      // stopped, but a message bundle that will not load is an operator fault nothing else on this page
+      // reports. `attach_deadline` rather than a new action name — `ERROR_ACTIONS` lives in a file this change
+      // does not own, and the action is honest: this IS the attach, degrading. The message carries the
+      // specific cause, and the `code` is whatever the loader threw (a chunk 404 after a redeploy is the
+      // realistic one), so the log line is still distinguishable from a database failure on the same action.
+      reportClientError(FEATURE, "attach_deadline", {
+        code: (importErr as { code?: string } | null)?.code ?? null,
+        message: `could not load ${otherLocale}.json for the bilingual deadline description: ${
+          importErr instanceof Error ? importErr.message : String(importErr)
+        }`,
+      });
+    }
+
+    // ONE composition, called twice. Writing the two out separately is how the forum sentence, or a caveat, or
+    // the date format ends up in one language and not the other — a divergence nothing on screen could show,
+    // because no reader ever sees both columns at once. See `composeDeadlineDescription` in court-rules.ts for
+    // what the sentence is made of, why the forum goes in this field and not on the title, and the length
+    // bound it has to respect.
+    const localeDescription = composeDeadlineDescription({ t, locale, rule, computed, eventDate });
+    const otherDescription = otherT
+      ? composeDeadlineDescription({ t: otherT, locale: otherLocale, rule, computed, eventDate })
+      : null;
+
+    const bilingualText = {
+      // English is `title` and Arabic is `title_ar` REGARDLESS of the attaching locale — that is the whole
+      // point. A firm rule with only one language falls back so the NOT NULL column is never empty: an
+      // Arabic-only firm rule stores Arabic in both, and an English-only one leaves `title_ar` null, which
+      // the reader's fallback resolves to the English. Never an empty string.
+      title: rule.titleEn || rule.titleAr,
+      title_ar: rule.titleAr || null,
+      description: locale === "ar" ? otherDescription : localeDescription,
+      description_ar: locale === "ar" ? localeDescription : otherDescription,
+    };
+    // ⚠️ If the other locale's bundle failed to load, the English side of an /ar attach would be null, and the
+    // /en reader would lose a description the row used to carry. Fall back to the attacher's own text in that
+    // one column — worse than bilingual, identical to yesterday.
+    if (bilingualText.description === null) bilingualText.description = localeDescription;
+
+    /**
+     * THE SAME FOUR COLUMNS AS A REPAIR WRITES THEM — which is NOT the same payload, because a repair is
+     * writing over text that is already there.
+     *
+     * ⚠️ AN /en RE-ATTACH USED TO ERASE A STORED ARABIC DESCRIPTION. `description_ar` is null whenever the
+     * OTHER locale's message bundle could not be loaded (a chunk 404 after a redeploy is the realistic
+     * cause), and the repair spread `bilingualText` wholesale — so the row's Arabic commentary, composed
+     * correctly by whoever attached from /ar, was overwritten with NULL because a JSON file failed to fetch
+     * in someone else's browser. On a FRESH insert a null there is an accepted trade: the column has nothing
+     * in it and one language is better than none. On a REPAIR it is data loss caused by a transient client
+     * fault, which is a different thing wearing the same shape.
+     *
+     * So a description column whose composition FAILED is omitted from the repair rather than nulled, and the
+     * stored text survives untouched. Symmetric by construction: `otherDescription === null` means exactly
+     * one column — the other locale's — was never composed, and which one that is depends only on the
+     * attacher's locale. One rule, both directions, so the /ar case cannot be fixed while the /en case is
+     * left, which is how these two have diverged before.
+     *
+     * `title_ar` is DELIBERATELY still written, null included. That null is a fact about the RULE (a firm
+     * rule with no Arabic text), not about a fetch that failed, and the deadline's title is supposed to track
+     * the rule it names. The distinction is the whole point: omit what could not be COMPUTED, write what was
+     * computed to be empty.
+     */
+    const repairText: Record<string, unknown> = { ...bilingualText };
+    if (otherDescription === null) {
+      delete repairText[locale === "ar" ? "description" : "description_ar"];
+    }
+
+    /** Exactly what this handler wrote before 00044. Kept as its own object so the fallback below cannot
+     *  drift from it: a reviewer can diff these five lines against the previous revision. */
+    const legacyText = {
+      title: localizedRuleTitle(rule, locale) || rule.titleEn || rule.titleAr,
+      description: localeDescription,
+    };
 
     /**
      * PROVENANCE TRAVELS WITH THE DEADLINE (00036).
@@ -2532,10 +3611,10 @@ function AttachToCaseDialog({
       source_url: isSafeSourceUrl(rule.sourceUrl) ? rule.sourceUrl : null,
       source_verification: rule.verification,
     };
+    /** Everything that is NOT text. The two text payloads above are spread in separately so the ladder below
+     *  can step them down one at a time without ever touching the date. */
     const base = {
       case_id: caseId,
-      title,
-      description,
       due_date: computed.dueDate,
       deadline_type: rule.category,
       source: rule.citation || null,
@@ -2544,13 +3623,241 @@ function AttachToCaseDialog({
       source_key: sourceKey,
     };
 
-    // 00036 IS NOT APPLIED EVERYWHERE. Migrations here are applied by hand, so a database one behind would
-    // reject this insert outright with 42703/PGRST204 and the lawyer would lose the deadline over a field
-    // that only enriches it. Retry without the three columns: losing the provenance is a real loss, losing
-    // the filing date is a worse one. The same fallback guards the repair below — see the note there.
-    let { error } = await supabase.from("case_deadlines").insert({ ...base, ...provenance });
+    /**
+     * EVERYTHING A REPAIR REWRITES THAT IS NOT TEXT — hoisted here, beside `base`, because THREE writers now
+     * share it: the 23505 repair below, the adoption of a superseded row below that, and (through `base`) the
+     * insert. It was declared inside the 23505 branch, which was correct while that branch was the only place
+     * an existing row could be found; a second finder means a second copy, and two copies of this object is
+     * the one-rule-several-paths shape this branch has now paid for nine times.
+     *
+     * ⚠️ `status` IS DELIBERATELY NOT IN HERE, and that is the one thing the two writers must not copy from
+     * each other by hand. A completion refers to an OBLIGATION, not to a row: once the due date MOVES, "done"
+     * was ticked against a date that no longer exists, so the tick has to go. When the date does NOT move,
+     * nothing about the obligation has changed and resetting it would destroy a lawyer's record of their own
+     * work to accomplish a bookkeeping rewrite.
+     *
+     * The 23505 repair only ever runs when the date moved — that IS its branch condition — so it read as
+     * unconditional there and would have been copied as unconditional into the adoption path, where the date
+     * very often has not moved (the two onshore calendars agree on 313 of the 365 event dates in 2026). One
+     * rule expressed twice is how it comes to be applied under two different conditions, so it is expressed
+     * ONCE, below, and both writers spread it.
+     */
+    const repairRest = {
+      due_date: computed.dueDate,
+      deadline_type: rule.category,
+      source: rule.citation || null,
+    };
+
+    /** THE STATUS RULE, in one place, applied by both writers of an existing row: reset a completion if and
+     *  only if the date this attach computes differs from the one already stored. 'cancelled' is treated
+     *  exactly like 'done' — it is the same claim about the same superseded obligation, and re-attaching the
+     *  rule is an affirmative act of putting this deadline back on the matter. */
+    const statusReset = (storedDate: string) =>
+      storedDate !== computed.dueDate ? { status: "pending" } : {};
+
+    /** Superseded rows found on this matter that are NOT adopted, and therefore survive as duplicates the
+     *  lawyer has to resolve by hand. Disclosed rather than hidden — see `finish`. */
+    let leftover: { id: string; source_key: string | null }[] = [];
+    /** The lookup itself failed, so we do not know whether this matter carries an older copy. A different
+     *  claim from "there is one", and it gets its own sentence. */
+    let legacyUnchecked = false;
+
+    /**
+     * IS THERE ALREADY A ROW FOR THIS OBLIGATION UNDER A KEY THIS BUILD NO LONGER WRITES?
+     *
+     * ⚠️ A COLLISION IS NO LONGER THE ONLY WAY AN EXISTING ROW IS FOUND, and this lookup exists precisely
+     * because a superseded key means THE INDEX CANNOT REFUSE THE DUPLICATE. The 00031 D unique index dedupes
+     * on `(case_id, source_feature, source_key)`; a row written under an older shape of the identity has a
+     * different `source_key`, so the insert below succeeds and the matter quietly acquires a second copy of
+     * one obligation — same title, same citation, usually the same date. The 23505 repair cannot help,
+     * because 23505 never fires.
+     *
+     * THREE FORMATS HAVE EXISTED ON THIS BRANCH, and `supersededDeadlineIdentities` is the one place that
+     * knows which of them can be attributed to a court calendar — generated FORWARD from the catalogue, never
+     * parsed back out of a stored key. It returns nothing at all for a rule with no `provisionId`, which is
+     * every firm rule and the 75 non-expanded built-ins, so this whole block costs them nothing.
+     *
+     * DECLARED ABOVE `finish` RATHER THAN BESIDE THE QUERY IT DRIVES, because `finish` reads `adoptableKeys`
+     * too: it is the set that decides WHICH of the two disclosure sentences a leftover has earned, and a
+     * second expression of "can this key be attributed" is the one-rule-two-places shape this handler has
+     * already paid for. Relying on the declarations merely being hoisted past `finish`'s body would work and
+     * would leave the next reader to prove it; the order states it.
+     */
+    const superseded = supersededDeadlineIdentities(rule);
+    const adoptableKeys = superseded.adoptable.map((id) => deadlineSourceKey(id, eventDate));
+    const legacyKeys = [...adoptableKeys, ...superseded.unattributable.map((id) => deadlineSourceKey(id, eventDate))]
+      .filter((k) => k !== sourceKey);
+
+    /**
+     * EVERY SUCCESS RETURN GOES THROUGH HERE — the one enforcement point for the disclosure below.
+     *
+     * There are four ways this handler succeeds (inserted, adopted, date repaired, already there) and the
+     * sentence about a superseded copy is true on all of them. Appending it at each return is four places to
+     * keep in step, which on this branch means three that stay in step and one that does not; a helper is one
+     * place. The ERROR returns deliberately do NOT come through here: a failed attach does not need a second
+     * sentence about bookkeeping it never got to do.
+     *
+     * The notice is composed at CALL time rather than captured, because the adoption path below runs after
+     * this is declared and can add to `leftover` on its own failure arm.
+     *
+     * WHY THE DISCLOSURE IS NEEDED AT ALL. A superseded row that could not be adopted lives on the matter
+     * permanently: the intermediate `provision/<localId>@<date>` shape records no forum in the key and no
+     * column on `case_deadlines` carries one, so nothing can ever attribute it, and two adoptable rows cannot
+     * be merged without destroying one. This feature's own words are that a duplicate a reader cannot
+     * attribute is not meaningfully more visible than a silent overwrite — so it is said out loud, here to
+     * the person attaching and again as a per-row warning on the case's Deadlines tab, which is where a
+     * colleague meets it and where Delete is. (`supersededDeadlineIds` in cases/[id]/page.tsx is that warning.
+     * This sentence described it for several revisions before it existed, which is the failure mode this
+     * branch keeps producing: prose that asserts a mitigation nothing implements.)
+     *
+     * ⚠️ WHICH SENTENCE, AND WHY IT IS NOT ONE SENTENCE. `legacyDeadlineSuperseded` states as FACT that "an
+     * earlier copy of this deadline is still on this matter" and tells the lawyer to remove the one that no
+     * longer applies. That is only ever true of a leftover whose stored key NAMES A FORUM in this rule's own
+     * calendar group — `adoptableKeys`, built forward from the catalogue — because only then are the
+     * provision, the event date AND the calendar all pinned, which is the same argument that licenses
+     * adoption in the first place. The bare `provision/<localId>@<date>` shape pins no calendar, so the row
+     * may be a Sharjah answer that legitimately differs, and this sentence would be instructing a lawyer to
+     * delete a stored legal deadline that nothing can attribute. It was doing exactly that: BOTH partitions
+     * took the unhedged string while `deadlineMaybeSuperseded`, written for this case, was used nowhere at
+     * all. Each partition now takes the string it was written for.
+     *
+     * WHEN BOTH KINDS ARE PRESENT the certain sentence wins rather than the two being concatenated. It is the
+     * stronger true claim, both end in the same instruction, and the tab it sends the reader to now marks
+     * every row in both partitions — so nothing is lost by saying the shorter true thing here.
+     */
+    const finish = (msg: string) => {
+      setSaving(false);
+      // Membership against the SAME generated set the partition above used, by exact string equality —
+      // never a prefix test, a split or a pattern. See `supersededDeadlineIdentities`.
+      const certain = leftover.some(
+        (r) => r.source_key !== null && adoptableKeys.includes(r.source_key)
+      );
+      const notice = legacyUnchecked
+        ? t("legacyDeadlineUnchecked")
+        : certain
+          ? t("legacyDeadlineSuperseded")
+          : leftover.length > 0
+            ? t("deadlineMaybeSuperseded")
+            : null;
+      onDone(notice ? `${msg} ${notice}` : msg, verifyLink());
+    };
+
+    if (legacyKeys.length > 0) {
+      const { data: legacyRows, error: legacyErr } = await supabase
+        .from("case_deadlines")
+        // Equality on the two leading columns of the 00031 D unique index with an IN on its trailing column,
+        // so this is index-served rather than a scan of the matter's deadlines.
+        .select("id, due_date, status, source_key")
+        .eq("case_id", caseId)
+        .eq("source_feature", DEADLINE_SOURCE_FEATURE)
+        .in("source_key", legacyKeys);
+      if (legacyErr) {
+        // DOES NOT BLOCK THE ATTACH. A lawyer must not lose a filing date because a bookkeeping lookup
+        // failed; the deadline they came here for is worth more than the tidiness of the one that may or may
+        // not already be there. Beaconed so an operator sees it, and disclosed to the user as an unchecked
+        // matter rather than silently assumed clean.
+        reportClientError(FEATURE, "attach_deadline", legacyErr);
+        legacyUnchecked = true;
+      } else {
+        const rows = (legacyRows ?? []) as { id: string; due_date: string; status: string; source_key: string | null }[];
+        // Partitioned against the SAME generated set, by exact string membership. Nothing is parsed out of a
+        // stored key: `adoptableKeys` was built forward from the catalogue, so a row matching one of them has
+        // its forum known with certainty, which is exactly what the repair's soundness argument needs.
+        const adoptRows = rows.filter((r) => r.source_key !== null && adoptableKeys.includes(r.source_key));
+        leftover = rows.filter((r) => !adoptRows.includes(r));
+
+        if (adoptRows.length === 1) {
+          const row = adoptRows[0];
+          /**
+           * ADOPTION: one UPDATE rewrites the row's `source_key` to today's canonical shape and applies the
+           * same repair the 23505 branch applies. From the lawyer's side this is the same event as a repair —
+           * the deadline they already had, now carrying the date the current rule computes — so it is
+           * announced in the same words.
+           *
+           * SAFE BECAUSE THE FORUM IS RECORDED IN THE KEY IT MATCHED. `<forum>/<localId>@<date>` names the
+           * court system, so case, provision, event date and court calendar are all pinned, and a difference
+           * in the stored date can only come from the rule having changed. That is the repair branch's own
+           * argument, unchanged.
+           *
+           * `.select("id").single()` for the reason the repair branch gives: supabase-js reports no error for
+           * an UPDATE that matched no row, so without it a row deleted between the SELECT and this write
+           * would be announced as updated while nothing was stored.
+           *
+           * ⚠️ `statusReset(row.due_date)` AND NOT A BARE `status: "pending"`. Adoption very often finds a row
+           * whose date is already right — the whole reason it is safe is that the key pins the calendar, and
+           * two attaches under the same calendar agree unless the RULE changed. Resetting a completed
+           * deadline to pending because its `source_key` was rewritten would destroy a lawyer's record of
+           * their own work for a piece of bookkeeping they never asked for. See `statusReset`.
+           */
+          const write = (extra: Record<string, unknown>) =>
+            supabase
+              .from("case_deadlines")
+              .update({ ...repairRest, ...statusReset(row.due_date), source_key: sourceKey, ...extra })
+              .eq("id", row.id)
+              .select("id")
+              .single();
+          // The SAME three-level ladder as the insert, in the same forced order and for the same reason.
+          let adoptErr: { code?: string; message?: string } | null = null;
+          const first = await write({ ...repairText, ...provenance });
+          adoptErr = first.error;
+          if (isMissingColumn(adoptErr)) {
+            const second = await write({ ...legacyText, ...provenance });
+            adoptErr = second.error;
+            if (isMissingColumn(adoptErr)) {
+              const third = await write({ ...legacyText });
+              adoptErr = third.error;
+            }
+          }
+          if (!adoptErr) {
+            // WHAT THE LAWYER IS TOLD FOLLOWS WHAT ACTUALLY CHANGED, which is why this is not one message.
+            // Adoption with a moved date is, from their side, exactly the repair the 23505 branch performs,
+            // so it says the same thing in the same words. Adoption with an unchanged date changed nothing
+            // they can see — only which key the row is filed under — and announcing a date "update" for it
+            // would be a claim about their matter that is not true.
+            if (row.due_date !== computed.dueDate) {
+              const updated = t("announceDeadlineUpdated", { date: formatIsoDay(computed.dueDate, locale) });
+              // Same reopened notice as the repair: re-opening work a colleague had ticked off is a change to
+              // THEIR record and is announced, not done quietly. Guarded on the same condition that DID the
+              // reset, so the sentence cannot appear beside a status nothing touched.
+              finish(row.status !== "pending" ? `${updated} ${t("announceDeadlineReopened")}` : updated);
+            } else {
+              finish(t("announceDeadlineAlreadyThere"));
+            }
+            return;
+          }
+          // 23505 (today's canonical row already exists), PGRST116 (the row vanished under us) or anything
+          // else: beacon it, treat the row as a leftover so it is DISCLOSED rather than hidden, and fall
+          // through to the normal insert. A lawyer with a failing bookkeeping UPDATE still gets their
+          // deadline; what they must not get is a silent second copy.
+          reportClientError(FEATURE, "attach_deadline", adoptErr);
+          leftover = [...leftover, row];
+        } else if (adoptRows.length > 1) {
+          // ADOPT NONE OF THEM. Two superseded rows on one matter map onto ONE canonical key — `dubai/ps2@D`
+          // and `federal/ps2@D` are both `provision/ps2#onshore5@D` today — so adopting either one forces a
+          // choice of which is the survivor, and merging them destroys a stored legal deadline. That choice
+          // is a human's. The visible duplicate is the safe failure, and it is the same trade `deadlineIdentity`
+          // makes when it refuses to key two genuinely different answers onto one row.
+          leftover = rows;
+        }
+      }
+    }
+
+    // NEITHER 00036 NOR 00044 IS APPLIED EVERYWHERE. Migrations here are applied by hand, so a database one or
+    // two behind would reject this insert outright with 42703/PGRST204 and the lawyer would lose the deadline
+    // over columns that only enrich it. THREE LEVELS, and the ORDER IS FORCED rather than chosen: 00044 comes
+    // after 00036 in the chain, so a database missing 00036 is necessarily also missing 00044, and dropping
+    // the NEWEST columns first is the only ordering that terminates. Dropping provenance first would leave the
+    // `_ar` pair in the payload and the second attempt would fail for the same reason as the first.
+    //
+    // Level 2 swaps in `legacyText`, it does not merely delete the `_ar` keys — see the note on that constant.
+    // The same three-level ladder guards the repair below; two writers of these four columns is the shape this
+    // branch has already paid for five times, so they are kept deliberately identical.
+    let { error } = await supabase.from("case_deadlines").insert({ ...base, ...bilingualText, ...provenance });
     if (isMissingColumn(error)) {
-      ({ error } = await supabase.from("case_deadlines").insert(base));
+      ({ error } = await supabase.from("case_deadlines").insert({ ...base, ...legacyText, ...provenance }));
+      if (isMissingColumn(error)) {
+        ({ error } = await supabase.from("case_deadlines").insert({ ...base, ...legacyText }));
+      }
     }
 
     if (error) {
@@ -2568,14 +3875,51 @@ function AttachToCaseDialog({
       //
       // Read the stored row and compare. Same date: it really was a duplicate, say so. Different date: the
       // obligation moved, so update it and say THAT instead. Two round trips only on the collision path.
+      //
+      // ⚠️ THAT INFERENCE IS ONLY SOUND BECAUSE OF WHAT THE KEY CARRIES. "The date differs, therefore the rule
+      // was corrected" holds only if everything else the date is computed from is pinned by the key: the case,
+      // the provision and the event date are, and — since the key became `deadlineIdentity`, which carries the
+      // forum group — so is the court calendar. Without that last part a colleague attaching the same provision from the
+      // Sharjah tab reached this branch with a legitimately different date and had it overwritten, which is
+      // this feature's own canon in reverse: a stored legal deadline may not be rewritten on a guess.
+      //
+      // ⚠️ THIS IS NO LONGER THE ONLY WAY AN EXISTING ROW IS FOUND, and the distinction matters to the
+      // argument above rather than only to the control flow. 23505 fires when the stored row carries TODAY'S
+      // key, which is what pins the court calendar and licenses "the date differs, therefore the rule
+      // changed". A row under a SUPERSEDED key never reaches here at all — the index cannot refuse it — so it
+      // is looked for before the insert, and only adopted where its key records the forum. Everything below
+      // is about rows this build itself wrote.
       if (error.code === "23505") {
-        const { data: existing, error: readErr } = await supabase
+        /**
+         * THE STORED ROW'S TEXT IS READ TOO, NOT ONLY ITS DATE — see the fill below for why.
+         *
+         * Its own two-rung ladder, for the same reason the insert has a three-rung one: `title_ar` and
+         * `description_ar` are 00044 columns and naming them on a database that has not got them would fail
+         * the whole verification read with 42703, turning a repair into `errorDuplicateUnverified`. Taking the
+         * lower rung is not merely survivable here, it is the ANSWER: if the columns do not exist there is no
+         * Arabic to be missing, so the fill has nothing to do and correctly does nothing.
+         *
+         * `isMissingColumn` matches only the two schema codes, so a 42501 or a timeout still falls through to
+         * the unverified branch rather than being retried into a narrower question.
+         */
+        let existingText = true;
+        let { data: existing, error: readErr } = await supabase
           .from("case_deadlines")
-          .select("id, due_date, status")
+          .select("id, due_date, status, title, title_ar, description, description_ar")
           .eq("case_id", caseId)
           .eq("source_feature", DEADLINE_SOURCE_FEATURE)
           .eq("source_key", sourceKey)
           .maybeSingle();
+        if (isMissingColumn(readErr)) {
+          existingText = false;
+          ({ data: existing, error: readErr } = await supabase
+            .from("case_deadlines")
+            .select("id, due_date, status, title, description")
+            .eq("case_id", caseId)
+            .eq("source_feature", DEADLINE_SOURCE_FEATURE)
+            .eq("source_key", sourceKey)
+            .maybeSingle());
+        }
 
         // THREE outcomes, not two: repaired, genuinely already correct, and COULD NOT TELL.
         //
@@ -2609,10 +3953,14 @@ function AttachToCaseDialog({
           // A completion refers to an obligation, not to a row. Once the due date moves, "done" was ticked
           // against a date that no longer exists — so leaving `status` alone made a corrected deadline
           // reappear as Done against the NEW, later, still-unmet date, with the urgency countdown on the
-          // case tab suppressed because the case page renders a done deadline as settled. The status is
-          // reset unconditionally rather than only when it reads 'done': 'cancelled' is the same claim about
-          // the same superseded obligation, and re-attaching the rule is an affirmative act of putting this
-          // deadline back on the matter. One write, one enforcement point, no second path to keep in step.
+          // case tab suppressed because the case page renders a done deadline as settled. The reset covers
+          // 'cancelled' as well as 'done': the same claim about the same superseded obligation.
+          //
+          // Written through `statusReset` rather than as a literal in the payload, so the condition is stated
+          // ONCE for both writers of an existing row. Here it is redundant — this whole branch is the
+          // date-moved case — and that redundancy is the point: the adoption path calls the same function
+          // with a date that has often NOT moved, and a literal copied across would have reset a completion
+          // there too.
           const wasSettled = existing.status !== "pending";
           // `.select().single()` is not decoration. supabase-js reports `{ error: null }` for an UPDATE that
           // matched NO row, so between the read above and this write the deadline could be deleted — directly,
@@ -2633,39 +3981,46 @@ function AttachToCaseDialog({
           // ORIGINAL rule's origin and verification — and this is precisely the path a corrected rule takes,
           // so the stalest possible provenance would sit on the freshest possible date. That is the same
           // one-object-two-writers shape the note above records for `deadline_type`, one field along.
-          const repair = {
-            title,
-            description,
-            due_date: computed.dueDate,
-            deadline_type: rule.category,
-            source: rule.citation || null,
-            status: "pending",
-          };
+          //
+          // AND THE FOUR TEXT COLUMNS GO THROUGH THE SAME TWO PAYLOADS AND THE SAME THREE-LEVEL LADDER as the
+          // insert. This is the second writer of `title`/`title_ar`/`description`/`description_ar`, and it is
+          // the path a CORRECTED rule takes — so a repair that wrote only the single-language pair would leave
+          // the freshest possible date beside a title frozen in the language of whoever attached it first,
+          // which is the defect 00044 exists to remove, surviving on the one path that matters most.
+          //
+          // `repairText`, NOT `bilingualText`: a description column whose composition failed is OMITTED here
+          // rather than written as null, because this write lands on text that already exists. See that
+          // constant — an /en re-attach used to erase a stored Arabic description over a chunk 404.
+          //
+          // `repairRest` is now declared beside `base`, shared with the adoption path above. It was declared
+          // here, which was right while this was the only writer of it and is exactly how the second copy
+          // gets made.
           let updErr: { code?: string; message?: string } | null = null;
           {
-            const first = await supabase
-              .from("case_deadlines")
-              .update({ ...repair, ...provenance })
-              .eq("id", existing.id)
-              .select("id")
-              .single();
-            updErr = first.error;
-            // Same fallback as the insert, and needed for the same reason — plus one specific to this path:
-            // PGRST116 (no row matched) must NOT be retried, because retrying a write that legitimately
-            // matched nothing would turn a race we detect into one we hide. `isMissingColumn` matches only
-            // the two schema codes.
-            if (isMissingColumn(updErr)) {
-              const retry = await supabase
+            const write = (extra: Record<string, unknown>) =>
+              supabase
                 .from("case_deadlines")
-                .update(repair)
+                .update({ ...repairRest, ...statusReset(existing.due_date), ...extra })
                 .eq("id", existing.id)
                 .select("id")
                 .single();
-              updErr = retry.error;
+            const first = await write({ ...repairText, ...provenance });
+            updErr = first.error;
+            // Same ladder as the insert, in the same forced order, and needed for the same reason — plus one
+            // specific to this path: PGRST116 (no row matched) must NOT be retried, because retrying a write
+            // that legitimately matched nothing would turn a race we detect into one we hide.
+            // `isMissingColumn` matches only the two schema codes.
+            if (isMissingColumn(updErr)) {
+              const second = await write({ ...legacyText, ...provenance });
+              updErr = second.error;
+              if (isMissingColumn(updErr)) {
+                const third = await write({ ...legacyText });
+                updErr = third.error;
+              }
             }
           }
-          setSaving(false);
           if (updErr) {
+            setSaving(false);
             const msg = friendlyRuleError(updErr, t);
             setFormError(msg);
             onError(msg, updErr);
@@ -2674,12 +4029,160 @@ function AttachToCaseDialog({
           const updated = t("announceDeadlineUpdated", { date: formatIsoDay(computed.dueDate, locale) });
           // Reopening a deadline someone had closed is a change to THEIR work, so it is announced rather
           // than done quietly — a lawyer who ticked this off needs to know it is outstanding again.
-          onDone(wasSettled ? `${updated} ${t("announceDeadlineReopened")}` : updated, verifyLink());
+          finish(wasSettled ? `${updated} ${t("announceDeadlineReopened")}` : updated);
           return;
         }
 
-        setSaving(false);
-        onDone(t("announceDeadlineAlreadyThere"), verifyLink());
+        /**
+         * THE DATE IS UNCHANGED — AND THAT USED TO MEAN NOTHING WAS WRITTEN, WHICH LEFT A ROW THAT COULD NEVER
+         * ACQUIRE ITS ARABIC TITLE.
+         *
+         * Every text write in this handler hung off `existing.due_date !== computed.dueDate`. So the exact
+         * case 00044 was written for could not be repaired: a deadline attached from /en BEFORE 00044 stores
+         * an English title and a NULL `title_ar`, a colleague opens /ar to fix it and re-attaches the same
+         * rule at the same event date, the date matches because the rule has not changed, and the handler
+         * fell through to "That deadline is already on this case" without issuing an UPDATE at all. The row
+         * stayed English permanently. The only escape was deleting the deadline and attaching it again, which
+         * discards its done/cancelled status — a lawyer would have to destroy the record of their own work to
+         * fix a missing translation.
+         *
+         * FILL, DO NOT OVERWRITE. Only columns that are MISSING on the stored row are written, and only from
+         * text this attach composed. A column that already holds something is left exactly as it is: the date
+         * has not moved, so nothing about this attach is evidence that the stored wording is wrong, and
+         * rewriting it would be the silent-overwrite direction this branch refuses everywhere else.
+         *
+         * ⚠️ "MISSING" WAS TOO NARROW A TEST, AND IT LEFT THE HALF OF THE DEFECT 00044 CARES MOST ABOUT
+         * UNREPAIRABLE. A deadline attached FROM THE ARABIC LOCALE before 00044 has `title` POPULATED — with Arabic,
+         * because the single column held whatever language the attacher was working in. It is not missing, it
+         * is the wrong language in the English column, so a fill keyed on emptiness could never touch it: the
+         * row acquired its `title_ar` on the next re-attach and then sat with Arabic in BOTH columns, and
+         * every /en reader saw Arabic on that matter forever. The /en-attached row repaired fine, which is
+         * exactly why the gap survived — the direction that worked was the one anybody testing from /en would
+         * try. TWO writers produce this state, not one: a pre-00044 attach, and an /ar attach on a 00044
+         * database whose schema cache was stale enough to force the ladder down to `legacyText`.
+         *
+         * WHAT DISTINGUISHES THE TWO CASES, given that nothing on the row records which locale wrote it. Not
+         * the script of the stored string — guessing a language by counting letters is what `contentDir`'s
+         * own docstring warns against, and it would misfire on an Arabic-only firm rule whose title BELONGS
+         * in `title`. What is available instead is an exact identity: the stored value byte-equals the ARABIC
+         * text OF THIS VERY RULE, which is the string this attach is about to write into `title_ar`. That is
+         * not an inference about a locale, it is an observation that one specific known string is sitting in
+         * the wrong column. A title a colleague or a later correction legitimately put there does not byte-
+         * equal `titleAr`, so it is never touched — which is the constraint that made the original "fill
+         * only" instruction sensible, kept intact.
+         *
+         * GUARDED ON `existingText`, AND THAT GUARD IS NOT COSMETIC. Where the 00044 columns do NOT exist,
+         * `title` is the ONLY text column there is, and an Arabic value in it is not misfiled — it is the
+         * whole of what the row says. Rewriting it to English there would DESTROY the Arabic with nowhere to
+         * put it: a repair that is data loss on any database one migration behind. The repair may only run
+         * where there is a column for the Arabic to move to.
+         *
+         * ONE-DIRECTIONAL ON PURPOSE: there is no matching check for English sitting in `title_ar`, because
+         * nothing has ever written one there. `title_ar` did not exist before 00044 and has only ever been
+         * assigned `rule.titleAr || null` since. A symmetric-looking check for a state no writer can produce
+         * would be a guard nothing can ever trip — this branch's own recurring defect, wearing the shape of
+         * thoroughness.
+         *
+         * WHAT IT STILL CANNOT REPAIR, stated because the failure is silent. `description` is COMPOSED rather
+         * than copied, so the stored Arabic paragraph only byte-equals today's Arabic composition while the
+         * `courtRules` message strings, the rule's own title and the date rendering all remain as they were
+         * when it was written. A copy edit to any caveat breaks the equality and that row keeps Arabic in its
+         * English column. Equality can never produce a FALSE positive — the English column holding today's
+         * Arabic paragraph is the broken state and nothing else — so the failure is under-repair, which is
+         * the safe direction: the row reads exactly as it does today rather than being rewritten on a guess.
+         *
+         * AND NEITHER `status` NOR `due_date` IS TOUCHED. The obligation has not moved, so there is nothing to
+         * reopen and nothing to recompute; resetting a colleague's completion to fix a translation would be
+         * the same destruction of a record that `statusReset` exists to prevent. That is why this writes its
+         * own narrow object instead of spreading `repairRest` — the two payloads answer different questions,
+         * and the only thing they may share is the text, which they do.
+         *
+         * `existingText` false means the read had to drop the 00044 columns, so they do not exist and there is
+         * no Arabic to be missing — the fill is empty and no round trip happens. The common case is also
+         * empty: a row written by this build already carries everything.
+         */
+        const fill: Record<string, unknown> = {};
+        // `title` is NOT NULL but '' is storable, so "missing" is falsy rather than null.
+        if (!existing.title && bilingualText.title) fill.title = bilingualText.title;
+        if (existing.description == null && bilingualText.description != null) {
+          fill.description = bilingualText.description;
+        }
+        if (existingText) {
+          const row = existing as { title_ar?: string | null; description_ar?: string | null };
+          /**
+           * ⚠️ ONLY FILL THE ARABIC ONTO A ROW WHOSE ENGLISH IS STILL TODAY'S. Without the equality test
+           * below, this writes the CURRENT rule's Arabic beside an English sentence a PREVIOUS corpus wrote
+           * — and this branch has corrected five rules that stated the law wrongly, four of them
+           * overstating the time available. The result would be one `case_deadlines` row saying different
+           * things in its two languages, with nothing on the card to show which half is current: strictly
+           * worse than the monolingual row it was trying to improve, because a monolingual row is at least
+           * consistent with itself, and worse than leaving it alone, because it manufactures a
+           * disagreement no reader can adjudicate.
+           *
+           * So the discriminator is the same one the wrong-language repair below uses, for the same reason:
+           * byte-equality against the string this attach is about to write. `existing.title` equalling
+           * `bilingualText.title` is an OBSERVATION that the row was written from the corpus now in hand —
+           * not an inference from a locale nobody recorded or a date nobody stored.
+           *
+           * WHAT IT COSTS: a row written before a title correction is never bilingualised, and stays
+           * English-only. That is the safe failure. The lawyer sees one language rather than two languages
+           * that contradict each other, and re-attaching after the correction repairs date AND text
+           * together through the branch above, which is the path built for exactly that case.
+           */
+          const englishIsCurrent = existing.title === bilingualText.title;
+          if (englishIsCurrent && row.title_ar == null && bilingualText.title_ar != null) {
+            fill.title_ar = bilingualText.title_ar;
+          }
+          if (
+            englishIsCurrent &&
+            existing.description === bilingualText.description &&
+            row.description_ar == null &&
+            bilingualText.description_ar != null
+          ) {
+            fill.description_ar = bilingualText.description_ar;
+          }
+          // THE OTHER DIRECTION — the English column holding this rule's own Arabic. See the block above for
+          // why byte-equality against `bilingualText`'s Arabic side is the discriminator, why it may only run
+          // under `existingText`, and what it cannot reach.
+          //
+          // The `title !== title_ar` clause is not redundant: an Arabic-only firm rule falls both columns
+          // back to the same string, so without it the test would fire on a row that is entirely correct and
+          // write the value it already holds. Same clause on the description covers the /ar attach whose
+          // English composition could not be built (the other locale's bundle failed to load), where
+          // `description` was filled back from the Arabic — there is no English to repair towards, and
+          // rewriting Arabic with Arabic would be a round trip that changes nothing.
+          if (
+            bilingualText.title_ar !== null &&
+            bilingualText.title !== bilingualText.title_ar &&
+            existing.title === bilingualText.title_ar
+          ) {
+            fill.title = bilingualText.title;
+          }
+          if (
+            bilingualText.description_ar != null &&
+            bilingualText.description !== bilingualText.description_ar &&
+            existing.description === bilingualText.description_ar
+          ) {
+            fill.description = bilingualText.description;
+          }
+        }
+        if (Object.keys(fill).length > 0) {
+          const { error: fillErr } = await supabase
+            .from("case_deadlines")
+            .update(fill)
+            .eq("id", existing.id)
+            .select("id")
+            .single();
+          // A FAILED BACKFILL DOES NOT FAIL THE ATTACH. The deadline is on the matter and its date is
+          // correct, which is the claim the message below makes and which stays true whatever happened here;
+          // turning a missing translation into a red error would teach a lawyer to distrust a correct result.
+          // Beaconed so an operator sees it — including the PGRST116 that means the row was deleted under us,
+          // which is a race this path has always carried and which `announceDeadlineAlreadyThere` has always
+          // been exposed to.
+          if (fillErr) reportClientError(FEATURE, "attach_deadline", fillErr);
+        }
+
+        finish(t("announceDeadlineAlreadyThere"));
         return;
       }
       setSaving(false);
@@ -2688,13 +4191,19 @@ function AttachToCaseDialog({
       onError(msg, error);
       return;
     }
-    setSaving(false);
-    onDone(t("announceDeadlineAdded", { date: formatIsoDay(computed.dueDate, locale) }), verifyLink());
+    finish(t("announceDeadlineAdded", { date: formatIsoDay(computed.dueDate, locale) }));
   };
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-lg">
+      {/* ⚠️ NOT A SUPPRESSION CHANGE — a pre-existing defect this feature's browser run happened to surface.
+          Measured at 1280x720: this dialog renders 801px tall, and because `DialogContent` is `fixed` and
+          `-translate-y-1/2` with `max-height: none` / `overflow-y: visible`, it overflows off BOTH edges with
+          no internal scroll. "Add to case" and Cancel landed at y=717 with three pixels showing and the X
+          close at y=-37, so every way out of the dialog except Escape was unclickable — on the control that
+          writes the `case_deadlines` row this whole feature exists to produce. Same one-line house pattern
+          as clients, buildings, tasks, financials and opposing-counsel. */}
+      <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("addToCaseTitle")}</DialogTitle>
         </DialogHeader>
@@ -2707,10 +4216,15 @@ function AttachToCaseDialog({
                 less about it than the screen where it is merely browsed. */}
             <RuleProvenance rule={rule} />
             {/* And the provenance of the WORDS, here as well as in the page header, because `handleSave`
-                writes the localized rule title straight into `case_deadlines.title` — a durable row a
-                colleague reads weeks later, stripped of the citation that qualified it. The person choosing
-                to create that row is the person who needs to know the English is an unofficial rendering and
-                the Arabic was written for this product. */}
+                copies the rule's title straight into `case_deadlines` — a durable row a colleague reads weeks
+                later, stripped of the citation that qualified it. The person choosing to create that row is
+                the person who needs to know the English is an unofficial rendering and the Arabic was written
+                for this product.
+
+                SINCE 00044 IT COPIES BOTH LANGUAGES, `title` and `title_ar`, so this notice now covers text
+                this lawyer is not reading on this screen: an /en attach durably stores the Arabic rendering
+                too, and vice versa. That is more reason to show it here, not less — the row will be read in
+                whichever language the next colleague works in. */}
             <p className="text-xs text-muted-foreground">{t("textProvenance")}</p>
           </div>
 
@@ -2873,6 +4387,8 @@ function RuleEditorDialog({
   mode,
   rule,
   defaultJurisdiction,
+  defaultSubject,
+  subjectAxis,
   supabase,
   onRuleRefreshed,
   onRuleDeleted,
@@ -2883,6 +4399,16 @@ function RuleEditorDialog({
   mode: "create" | "edit";
   rule: PageRule | null;
   defaultJurisdiction: Jurisdiction;
+  /** The matter type a CREATED rule starts on — the filter the list is currently narrowed to, exactly as
+   *  `defaultJurisdiction` is the tab it is currently on. Never "all": that is a state of the filter, not a
+   *  kind of matter, which is why the parent resolves it before it gets here. */
+  defaultSubject: Subject;
+  /** What the last read established about the 00040 column — see the page's `subjectAxis`. Passed as the
+   *  three-state answer rather than as a boolean so this dialog applies the SAME rule the list does, from the
+   *  same value, instead of a caller's summary of it: on `absent` the control comes off the form and the
+   *  column comes out of the payload, because a Select over a column that is not there is a field whose only
+   *  possible outcome is 42703. `unknown` is not that evidence and does not disarm the write. */
+  subjectAxis: SubjectAxisState;
   supabase: SupabaseClient;
   onRuleRefreshed: (row: CourtRuleListRow) => void;
   onRuleDeleted: (rowId: string) => void;
@@ -2898,6 +4424,46 @@ function RuleEditorDialog({
 
   const [jurisdiction, setJurisdiction] = useState<Jurisdiction>(rule?.jurisdiction ?? defaultJurisdiction);
   const [category, setCategory] = useState<RuleCategory>(rule?.category ?? "filing");
+  // Seeded from the rule being edited, and on create from the ACTIVE FILTER — never from a literal, and
+  // never from "all", which is a filter state and not a subject. The literal is what made a rule added while
+  // "Personal status" was selected save straight out of view: the insert succeeded, the row went into state,
+  // the filter dropped it, and the lawyer saw a success message with no card anywhere on screen — then
+  // retried, spending the firm-rule cap on a rule that was already there. `defaultJurisdiction` has been
+  // threaded in for exactly this reason since the tab strip existed; this is its counterpart.
+  //
+  // A firm row written before 00040 arrives here already defaulted by `subjectOf` in `projectFirmRule`, so
+  // the form shows what the filter shows rather than an empty control — and `subjectStated` below is what
+  // stops that display default being mistaken for the firm's answer.
+  const [subject, setSubject] = useState<Subject>(rule?.subject ?? defaultSubject);
+  /**
+   * Does the ROW state a subject, or is the value above only the default a renderer applied?
+   *
+   * 00040 adds the column bare and deliberately does NOT backfill, on the stated grounds that a stamped
+   * `civil_commercial` "looks exactly like a fact somebody checked". The editor then wrote `subject`
+   * unconditionally on every UPDATE — so the first person to fix a typo in a pre-00040 rule's citation
+   * performed that backfill one row at a time, converting "the firm never said" into a stated classification
+   * with no way back, because the Select has no null option. An edit to an unrelated field must not make a
+   * claim the user did not make.
+   *
+   * True on create: the control is on the form, seeded from a filter the user can see, so a created row does
+   * have an answer. True the moment the user touches the Select, whatever they pick — choosing a value IS
+   * the statement, including when they choose the one already displayed.
+   */
+  const [subjectStated, setSubjectStated] = useState(
+    mode === "create" ? true : rule?.subjectStated ?? false
+  );
+  /** MAY A STATEMENT ABOUT `court_rules` NAME THE 00040 COLUMN? Recomputed here from the same three-state
+   *  value the page holds rather than passed as a boolean — one rule, read off one fact, in both places. See
+   *  the page's `subjectColumnReadable`, whose docblock carries the whole argument.
+   *
+   *  ⚠️ IT GOVERNS FOUR THINGS IN THIS DIALOG, AND IT USED TO GOVERN TWO. The Select control and the payload
+   *  key were always gated on it; the four `court_rules` STATEMENTS below — the open-time re-read, the
+   *  insert, the guarded update and the PGRST116 re-read — hard-coded the full column list. PostgREST uses
+   *  the select list as the statement's RETURNING clause, so on a database without the column the insert and
+   *  the update did not write a short row, they wrote NOTHING and returned 42703. A firm on
+   *  00039-without-00040 could not create or edit a single rule, which is precisely the dead end the
+   *  three-state axis was introduced to remove. */
+  const subjectColumnReadable = subjectAxis !== "absent";
   const [titleEn, setTitleEn] = useState(rule?.titleEn ?? "");
   const [titleAr, setTitleAr] = useState(rule?.titleAr ?? "");
   const [citation, setCitation] = useState(rule?.citation ?? "");
@@ -2926,12 +4492,43 @@ function RuleEditorDialog({
    * The live form values, mirrored into a ref.
    *
    * `applyCurrent` below has to compare what is on screen against the baseline it was seeded from, and it is
-   * called from an effect. Reading the state variables directly would put all eight in that callback's
+   * called from an effect. Reading the state variables directly would put all nine in that callback's
    * dependency array, so the effect would re-run — and re-fetch — on every keystroke. A ref updated during
    * render keeps the callback stable while still letting it see what the user has actually typed.
+   *
+   * ⚠️ EVERY FIELD THE PAYLOAD SENDS MUST BE HERE. `subject` was not, and the merge below therefore could not
+   * reconcile it while it happily adopted the colleague's concurrency token — so a lawyer fixing a typo in
+   * the citation silently reverted a colleague's reclassification and was told the save succeeded. That is
+   * the exact lost update the three-way merge exists to prevent, and it is the second time this feature has
+   * shipped it: a token must travel with the values it vouches for, and a value the token vouches for that
+   * nobody is watching is a value nobody is vouching for.
+   *
+   * ⚠️ AND IT SHIPPED A THIRD TIME, ONE FIELD LATER: `subjectStated` decides whether the payload carries
+   * `subject` AT ALL, so it is as much a part of the write as the value it gates — and it was not here
+   * either. The route through it is narrower than the one above and lands in the same place. A rule written
+   * before 00040 arrives with `subject` NULL and `subjectStated` false, and the Select shows `subjectOf`'s
+   * display default; the ONLY way a lawyer can turn "the firm never said" into "the firm says civil &
+   * commercial" is to open that Select and confirm the value already displayed, which is why choosing the
+   * displayed value counts as the statement. Do that, and then let the open-time re-read land: the form's
+   * `subject` still equals the baseline's, so `reconcile` saw no user edit, took the server's side, and —
+   * inside the same setter — reset `subjectStated` to false. The payload then omitted the column, the row
+   * stayed NULL, and the save reported success. The one deliberate act by which that field can ever be set
+   * was the one act the merge undid.
+   *
+   * So the pair travels as ONE VALUE (see `applyCurrent`): a classification and whether it was stated are
+   * two halves of a single statement, and reconciling them separately is what let one half be adopted
+   * without the other.
+   *
+   * THE ENUMERATION, because a rule enforced at one of several paths is this branch's recurring defect.
+   * Payload keys and where each comes from: `title`←titleEn, `title_ar`←titleAr, `citation`←citation,
+   * `source_url`←sourceUrl (through `normalizeSourceUrl`), `jurisdiction`, `category`, `period_value` and
+   * `period_unit`←periodValue/periodUnit, `subject`←subject GATED BY subjectStated, `is_official`. All ten
+   * are accounted for: nine are in this ref, and the two that are not are not form state at all —
+   * `is_official` is the constant `false`, and `subjectColumnReadable` is a fact about the SCHEMA read off a
+   * prop, which no colleague's save can change and no merge can lose.
    */
   const formRef = useRef({
-    jurisdiction, category, titleEn, titleAr, citation, sourceUrl, periodValue, periodUnit,
+    jurisdiction, category, subject, subjectStated, titleEn, titleAr, citation, sourceUrl, periodValue, periodUnit,
   });
   // Synced in an effect, not during render: writing a ref while rendering is what `react-hooks/refs`
   // forbids, and under concurrent rendering a render that is thrown away would otherwise leave the ref
@@ -2939,7 +4536,7 @@ function RuleEditorDialog({
   // reads this after an awaited round trip, so it always sees a committed value.
   useEffect(() => {
     formRef.current = {
-      jurisdiction, category, titleEn, titleAr, citation, sourceUrl, periodValue, periodUnit,
+      jurisdiction, category, subject, subjectStated, titleEn, titleAr, citation, sourceUrl, periodValue, periodUnit,
     };
   });
 
@@ -2977,12 +4574,16 @@ function RuleEditorDialog({
     if (!editRowId) return null;
     const { data, error } = await supabase
       .from("court_rules")
-      .select(COURT_RULE_COLS)
+      // The tier the LIST read resolved — see `subjectColumnReadable`. This one degrades gracefully on its
+      // own (`error` falls back to the cached values), so it was the least damaging of the four hard-coded
+      // full-list statements; it still cost the whole open-time re-seed on a 00039-without-00040 database,
+      // which is the mechanism that shrinks the conflict window to the dialog's lifetime.
+      .select(courtRuleCols(subjectColumnReadable))
       .eq("id", editRowId)
       .maybeSingle();
     if (error || !data) return null;
     return data as CourtRuleListRow;
-  }, [supabase, editRowId]);
+  }, [supabase, editRowId, subjectColumnReadable]);
 
   /**
    * Adopt a colleague's version of the rule, FIELD BY FIELD.
@@ -3030,6 +4631,35 @@ function RuleEditorDialog({
 
         reconcile("jurisdiction", form.jurisdiction, prev.jurisdiction, fresh.jurisdiction, setJurisdiction);
         reconcile("category", form.category, prev.category, fresh.category, setCategory);
+        // THE SUBJECT AND WHETHER IT WAS STATED RECONCILE AS ONE VALUE, because they are one statement.
+        //
+        // Both `subject` sides are read through `subjectOf`, so that comparison is between two DISPLAY values
+        // and an unstated row compares EQUAL to a stated `civil_commercial` one. That equality is right for
+        // deciding who edited the classification — and on its own it made this the one field whose edit the
+        // merge could not see. Confirming the displayed default is the only way a lawyer can ever set
+        // `subject` on a pre-00040 row (the Select has no null option, so "the firm never said" becomes "the
+        // firm says civil & commercial" by choosing the value already on screen). Under a comparison of
+        // display values that act leaves `form.subject === prev.subject`, so `userEdited` was false, the
+        // server's side was taken, and the setter — which adopted `fresh.subjectStated` unconditionally,
+        // precisely so a colleague's statement would not be dropped — reset the user's own statement to
+        // false. The guard against losing THEIR statement was the thing that lost the USER'S.
+        //
+        // Comparing the pair as one string fixes both directions at once: `false|civil_commercial` and
+        // `true|civil_commercial` are different statements about the same value, so confirming the default is
+        // now a user edit that is kept, and a colleague who classified the row is still adopted wholesale
+        // when the user has not touched the control. The setter ignores its argument and reads `fresh`
+        // directly rather than parsing the encoding back apart — the encoding exists to be COMPARED, not to
+        // be stored, and re-splitting it would be a second place that knows its shape.
+        reconcile(
+          "subject",
+          `${form.subjectStated}|${form.subject}`,
+          `${prev.subjectStated}|${prev.subject}`,
+          `${fresh.subjectStated}|${fresh.subject}`,
+          () => {
+            setSubject(fresh.subject);
+            setSubjectStated(fresh.subjectStated);
+          }
+        );
         reconcile("titleEn", form.titleEn, prev.titleEn, fresh.titleEn, setTitleEn);
         reconcile("titleAr", form.titleAr, prev.titleAr, fresh.titleAr, setTitleAr);
         reconcile("citation", form.citation, prev.citation, fresh.citation, setCitation);
@@ -3053,6 +4683,8 @@ function RuleEditorDialog({
         // No baseline to measure against (a create, or a first seed): take the server's version wholesale.
         setJurisdiction(fresh.jurisdiction);
         setCategory(fresh.category);
+        setSubject(fresh.subject);
+        setSubjectStated(fresh.subjectStated);
         setTitleEn(fresh.titleEn);
         setTitleAr(fresh.titleAr);
         setCitation(fresh.citation);
@@ -3080,6 +4712,7 @@ function RuleEditorDialog({
 
   const jurisdictionItems = Object.fromEntries(JURISDICTIONS.map((j) => [j, t(`jurisdictions.${j}`)]));
   const categoryItems = Object.fromEntries(RULE_CATEGORIES.map((c) => [c, t(`categories.${c}`)]));
+  const subjectItems = Object.fromEntries(SUBJECTS.map((s) => [s, t(`subjects.${s}`)]));
   const unitItems: Record<string, string> = {
     "": t("periodNone"),
     ...Object.fromEntries(PERIOD_UNITS.map((u) => [u, t(`periodUnitNames.${u}`)])),
@@ -3141,6 +4774,22 @@ function RuleEditorDialog({
       source_url: normalizedUrl,
       jurisdiction,
       category,
+      // WRITTEN ONLY WHEN THERE IS SOMETHING TO WRITE — see `subjectStated`.
+      //
+      // This was unconditional, with the reasoning that "a row this dialog DID create has an answer". That
+      // is true of a CREATE and false of an EDIT: a rule written before 00040 carries NULL because the
+      // migration deliberately refused to backfill it, and the display default `projectFirmRule` applies for
+      // the card is not the firm's answer. Sending it back on an unrelated edit performed that refused
+      // backfill one row at a time and left no route to undo it. Omitting the key leaves the column exactly
+      // as it was, which is the only honest thing an edit that never touched the control can do.
+      //
+      // Also omitted when a read has come back WITHOUT the column (`subjectAxis === "absent"`) — on that
+      // database `subjectStated` is false for every row read back anyway, but a CREATED rule seeds it true,
+      // so without this the firm's very first rule would send `subject` and fail with 42703, permanently:
+      // they can never get past zero rules, which is the state the axis is most often evaluated in. Dropping
+      // a field silently is only defensible against positive evidence that the column is gone; `unknown`
+      // leaves the write strict, and its 42703 visible, exactly as `getFirmCourtRules` says writes must be.
+      ...(subjectColumnReadable && subjectStated ? { subject } : {}),
       period_value: value,
       period_unit: periodUnit === "" ? null : periodUnit,
       // Never TRUE from this dialog: "official" means the verified built-in corpus, and a firm marking its
@@ -3163,10 +4812,27 @@ function RuleEditorDialog({
       return baseUpdatedAt === null ? q.is("updated_at", null) : q.eq("updated_at", baseUpdatedAt);
     };
 
+    /**
+     * ⚠️ THE SELECT LIST ON A WRITE IS NOT A READ-BACK, IT IS THE STATEMENT'S `RETURNING` CLAUSE.
+     *
+     * Both of these hard-coded the full column list while `getFirmCourtRules` degraded past `subject`, on the
+     * documented reasoning that writes should "stay strict" so a half-migrated database cannot silently
+     * accept a half-row. That reasoning is about a READ whose row comes back short. Here PostgREST puts the
+     * list into `RETURNING`, so on a database without the column the insert does not write a row and then
+     * fail to describe it — THE WHOLE STATEMENT ABORTS WITH 42703/PGRST204 AND NO ROW IS WRITTEN. A firm at
+     * 00039-without-00040 could not create or edit any rule at all, while its rule list rendered perfectly:
+     * the exact dead end the three-state axis was introduced to remove, moved one layer along into the thing
+     * that removed it.
+     *
+     * The strictness worth keeping lives in the PAYLOAD above, which still omits `subject` only against
+     * positive evidence that the column is gone. What comes back is bookkeeping — the row spliced into the
+     * list with no refetch — and asking for a column the schema does not have is not a check on anything.
+     */
+    const cols = courtRuleCols(subjectColumnReadable);
     const { data, error } =
       mode === "create"
-        ? await supabase.from("court_rules").insert(payload).select(COURT_RULE_COLS).single()
-        : await guarded().select(COURT_RULE_COLS).single();
+        ? await supabase.from("court_rules").insert(payload).select(cols).single()
+        : await guarded().select(cols).single();
 
     if (error) {
       /**
@@ -3182,7 +4848,12 @@ function RuleEditorDialog({
       if (mode === "edit" && error.code === "PGRST116") {
         const { data: current, error: readErr } = await supabase
           .from("court_rules")
-          .select(COURT_RULE_COLS)
+          // Same tier as the write above and as the list read — `cols`, not the full list. This one is a
+          // genuine read rather than a RETURNING clause, so it would only have failed rather than lost a
+          // write; but it is the branch that decides between "a colleague saved" and "a colleague deleted",
+          // and a 42703 here collapses that distinction back into the generic message the branch exists to
+          // replace.
+          .select(cols)
           .eq("id", rule!.rowId!)
           .maybeSingle();
 
@@ -3242,7 +4913,11 @@ function RuleEditorDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-xl">
+      {/* Measured at 681px against a 720px viewport — it fits, but only just, and a 1366x768 laptop with
+          browser chrome has about 660px. Given the failure mode next door (see AttachToCaseDialog: no
+          max-height means no scroll, which means unreachable rather than merely below the fold), the bound
+          goes on before the editor gains its next field. */}
+      <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{mode === "create" ? t("addRule") : t("editRule")}</DialogTitle>
         </DialogHeader>
@@ -3292,6 +4967,48 @@ function RuleEditorDialog({
                 </SelectContent>
               </Select>
             </div>
+            {/* WITHOUT THIS FIELD THE SUBJECT FILTER WOULD BE HALF A FEATURE. A firm could see that the
+                built-in corpus separates personal status from civil and commercial, and could never file its
+                own rule as anything but the default — so its rules would sit under "Civil & commercial"
+                whatever they were about, and the filter would quietly lie about them. A control that reads a
+                column nobody can write is the same defect as a button that does nothing.
+
+                Hidden when a read has come back without the column itself — see `subjectColumnReadable`. That
+                is the same argument one step further: a control whose value cannot be stored is a button that
+                does nothing, wearing a Select.
+
+                ⚠️ NOT the same decision as the page's matter-type FILTER, which is now always on screen. That
+                one runs over the built-in corpus as well, whose subjects are catalogue literals no migration
+                touches; this one writes to a column that may not exist. Same fact, two different questions. */}
+            {subjectColumnReadable && (
+            <div className="space-y-2">
+              <Label htmlFor="cr-subject-edit">{t("subjectFilterLabel")}</Label>
+              <Select
+                items={subjectItems}
+                value={subject}
+                onValueChange={(v) => {
+                  markDirty();
+                  setSubject((v as Subject) ?? "civil_commercial");
+                  // Touching the control IS the statement, whichever value comes out of it — including the
+                  // one already on screen, which for a pre-00040 row is a default nobody chose. This is the
+                  // only place "the firm never said" can become "the firm says civil & commercial", and it
+                  // is the only place that should be able to.
+                  setSubjectStated(true);
+                }}
+              >
+                <SelectTrigger id="cr-subject-edit">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SUBJECTS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {t(`subjects.${s}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            )}
           </div>
 
           {/* Paired EN/AR inputs, each pinned to its own direction — the §5 template-editor pattern. A firm
@@ -3426,6 +5143,7 @@ function RuleEditorDialog({
                         {
                           jurisdiction: "jurisdictionLabel",
                           category: "categoryLabel",
+                          subject: "subjectFilterLabel",
                           titleEn: "ruleTextEn",
                           titleAr: "ruleTextAr",
                           citation: "citationLabel",
@@ -3436,7 +5154,7 @@ function RuleEditorDialog({
                       )[f] ?? f
                     )
                   )
-                  .join(tCommon("listSeparator")),
+                  .join(t("listSeparator")),
               })}
             </p>
           )}
@@ -3594,15 +5312,22 @@ function CorpusFreshness({ stale }: { stale: boolean }) {
 /**
  * The event date a `case_deadlines` row was computed from, recovered from its `source_key`.
  *
- * The key is `<ruleKey>@<eventDate>` by construction, and it is built by `deadlineSourceKey` — so the prefix
+ * The key is `<identity>@<eventDate>` by construction, and it is built by `deadlineSourceKey` — so the prefix
  * is rebuilt with that same function here rather than by writing "@", for the reason `getDeadlinesFromRule`
  * gives: the separator has exactly one definition, and a change to the key format must not leave this
  * quietly returning null forever. The `YYYY-MM-DD` test is not paranoia either; this value is about to be
  * used to pre-fill a date input whose result gets written to a matter.
+ *
+ * The second argument is an IDENTITY from `deadlineIdentity`, not a `rule.key` — the same distinction
+ * `deadlineSourceKey` draws, named here so the caller cannot quietly reintroduce the other one. It makes no
+ * difference to any row that exists: this panel is only ever fed FIRM rules (`readImpact` is called from the
+ * delete path, guarded on `rowId`, and from the editor's save), and a firm rule has no `provisionId`, so the
+ * prefix is byte-identical to the one every already-written row was keyed under — the forum-group qualifier
+ * a built-in would carry never reaches this path.
  */
-function eventDateFromSourceKey(sourceKey: string | null, ruleKey: string): string | null {
+function eventDateFromSourceKey(sourceKey: string | null, identity: string): string | null {
   if (!sourceKey) return null;
-  const prefix = deadlineSourceKey(ruleKey, "");
+  const prefix = deadlineSourceKey(identity, "");
   if (!sourceKey.startsWith(prefix)) return null;
   const rest = sourceKey.slice(prefix.length);
   return /^\d{4}-\d{2}-\d{2}$/.test(rest) ? rest : null;
@@ -3664,7 +5389,7 @@ function ImpactPanel({
         <ul className="flex flex-wrap gap-2">
           {impact.rows.map((ref) => {
             const c = impact.cases.get(ref.case_id) ?? null;
-            const eventDate = eventDateFromSourceKey(ref.source_key, impact.rule.key);
+            const eventDate = eventDateFromSourceKey(ref.source_key, deadlineIdentity(impact.rule));
             // The file number is DATA, so it is the label — no invented UI string, and nothing to translate.
             // A matter whose row could not be read keeps its due date as the label rather than showing a raw
             // UUID, which would name nothing a lawyer recognises.
@@ -3719,7 +5444,7 @@ function SuppressRuleDialog({
   locale: string;
   onClose: () => void;
   /** Resolves with a message when the write failed, or null when it succeeded. */
-  onSuppress: (rule: PageRule, reason: string) => Promise<string | null>;
+  onSuppress: (rule: PageRule, reason: string, scope: SuppressionScope) => Promise<string | null>;
   onDone: () => void;
 }) {
   const t = useTranslations("courtRules");
@@ -3727,6 +5452,38 @@ function SuppressRuleDialog({
   const [reason, setReason] = useState("");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  /**
+   * OFF BY DEFAULT, and the default is the decision. Ticking this retires the rule in four court systems the
+   * admin is not looking at, so it has to be an act rather than an omission — a firm may find a provision
+   * correctly stated in four forums and wrong in the fifth, which is the exact case a per-card key exists to
+   * express and the exact case an automatic cascade would get wrong.
+   */
+  const [wholeProvision, setWholeProvision] = useState(false);
+  const canWiden = rule.provisionForumCount > 0;
+  /** Sibling cards still attachable. The notice above the checkbox is about what retiring THIS card leaves
+   *  behind, so it has to count what is actually left — it read "the same provision is also listed under 4
+   *  other court systems… retiring this card leaves those copies active" even when the card behind the
+   *  dialog was already saying the firm had retired all four. */
+  const stillLiveSiblings = rule.provisionForumCount - rule.provisionSuppressedSiblingCount;
+  /**
+   * THE RULE WAS RETIRED WHILE THIS DIALOG WAS OPEN — by a colleague, or by this user in another tab.
+   *
+   * Reachable only because `rule` now resolves against live state: the dialog opens from a card that is not
+   * retired, and the only thing that can change that underneath it is the 23505 branch re-reading the map.
+   * Leaving Save live at that point offers a control whose sole possible outcome is another unique violation
+   * and another round trip, so the scope choice and the write both go away and what remains is the reason it
+   * went away plus a way out. Absent rather than disabled, as everywhere else on this page.
+   */
+  const alreadyRetired = rule.suppression !== null;
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  // The Save button unmounts under the reader's own focus when this flips, which drops them to <body> — the
+  // same failure the delete flow already moves focus to avoid. Cancel is the only control left, so it is
+  // where focus belongs.
+  useEffect(() => {
+    if (!alreadyRetired) return;
+    const id = requestAnimationFrame(() => cancelRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, [alreadyRetired]);
 
   const handleSave = async () => {
     if (saving) return;
@@ -3736,7 +5493,9 @@ function SuppressRuleDialog({
     }
     setSaving(true);
     setFormError(null);
-    const failure = await onSuppress(rule, reason);
+    // `canWiden &&` and not the checkbox alone: the box is only rendered when there are siblings, but the
+    // state outlives a re-render that removes it, and the scope decides which KEY gets written.
+    const failure = await onSuppress(rule, reason, canWiden && wholeProvision ? "provision" : "rule");
     setSaving(false);
     if (failure) {
       setFormError(failure);
@@ -3747,33 +5506,103 @@ function SuppressRuleDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-lg">
+      {/* `max-h` + `overflow-y-auto`, the pattern six other dialogs in this app already use, because
+          `DialogContent` is `fixed` and `-translate-y-1/2` with NO height bound of its own: a dialog taller
+          than the viewport overflows off BOTH edges and has no internal scroll, so its footer is not merely
+          below the fold but unreachable. The scope block pushed this one past 720px, which is a laptop with
+          browser chrome — the Suppress button was genuinely unclickable, and no static check could see it. */}
+      <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{t("suppressRuleTitle")}</DialogTitle>
+          <DialogTitle>{alreadyRetired ? t("suppressAlreadyRetiredTitle") : t("suppressRuleTitle")}</DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
           <div className="p-3 bg-muted/50 rounded-md space-y-1">
             <BidiText className="text-sm text-foreground" text={localizedRuleTitle(rule, locale)} />
             <RuleProvenance rule={rule} />
           </div>
-          <p className="text-sm text-muted-foreground">{t("suppressRuleBody")}</p>
-          <div className="space-y-2">
-            <Label htmlFor="cr-suppress-reason">{t("suppressReasonLabel")}</Label>
-            {/* `dir="auto"`, like the citation field: the reason is prose a firm writes in whichever language
-                it works in, and it is rendered back to colleagues on the muted card. */}
-            <Textarea
-              id="cr-suppress-reason"
-              dir="auto"
-              rows={3}
-              maxLength={500}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              aria-describedby="cr-suppress-hint"
-            />
-            <p id="cr-suppress-hint" className="text-xs text-muted-foreground">
-              {t("suppressReasonHint")}
+          {/* THE REASON, WHERE THE READER ACTUALLY IS. `errorSuppressAlreadyRetired` says the list behind
+              this dialog now shows the rule as retired with the reason that was given — true, and useless
+              while a modal is covering that list and marking it inert. The dialog is holding the row; it can
+              simply show it, the same content the card renders. */}
+          {alreadyRetired && rule.suppression ? (
+            <p className="text-sm text-amber-800 dark:text-amber-300 flex items-start gap-1">
+              <EyeOff className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+              {t("suppressedBadge", { reason: rule.suppression.reason })}
             </p>
-          </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">{t("suppressRuleBody")}</p>
+          )}
+          {/* BEFORE THE WRITE, NOT ONLY AFTER IT. `suppressRuleBody` above describes what suppression does to
+              THIS rule and is silent on the four other cards stating the same provision, so on an expanded
+              provision it reads as a complete account of the effect and is not one. The card carries the same
+              sentence once the row exists; this is the copy that reaches the person while the decision is
+              still theirs to make. Absent — not greyed — where there are no siblings, which is every firm
+              rule and the 75 built-ins `expandOnshore` never touched: a scope caveat about a scope nothing
+              exceeds is noise that teaches people to skip the next one. */}
+          {canWiden && !alreadyRetired && (
+            <div className="space-y-2 rounded-md border border-amber-300/60 dark:border-amber-700/60 p-3">
+              <p className="text-sm text-amber-800 dark:text-amber-300 flex items-start gap-1">
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+                {stillLiveSiblings > 0
+                  ? t("suppressScopeNotice", { count: stillLiveSiblings })
+                  : t("suppressScopeNoticeNoneLive")}
+              </p>
+              {/* The count here is honest without needing to be filtered, which the five-row alternative could
+                  not manage: a provision row covers every card stating the provision whether or not a
+                  colleague already retired one of them individually, so there is no "writable" subset for the
+                  label to disagree with. */}
+              <div className="flex items-start gap-2">
+                <Checkbox
+                  id="cr-suppress-whole-provision"
+                  checked={wholeProvision}
+                  onCheckedChange={(checked) => setWholeProvision(checked === true)}
+                  className="mt-0.5"
+                  aria-describedby="cr-suppress-scope-hint"
+                />
+                <div className="flex-1 min-w-0 space-y-1">
+                  <label
+                    htmlFor="cr-suppress-whole-provision"
+                    className="text-sm block cursor-pointer text-foreground"
+                  >
+                    {t("suppressScopeChoiceLabel", { count: rule.provisionForumCount })}
+                  </label>
+                  {/* SAID BEFORE THE WRITE BECAUSE IT CANNOT BE SAID AFTER. 00037 revokes UPDATE and raises
+                      CR007 on any change, so the reason typed below is immutable — an admin who writes a
+                      Dubai-specific sentence and ticks this box has recorded it as the firm's ground for
+                      retiring the provision everywhere, with no way to amend it short of restoring and
+                      starting again. */}
+                  {/* The default hint's promise — "restoring it later brings back every copy at once" — is
+                      what makes ticking the box feel safe, and it is FALSE where a sibling holds a row of its
+                      own: that copy survives the provision restore under its colleague's reason. Said here
+                      because this is the last moment before an immutable write. */}
+                  <p id="cr-suppress-scope-hint" className="text-xs text-muted-foreground">
+                    {rule.ownSuppressedSiblingCount > 0
+                      ? t("suppressScopeChoiceHintPartial", { count: rule.ownSuppressedSiblingCount })
+                      : t("suppressScopeChoiceHint")}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+          {!alreadyRetired && (
+            <div className="space-y-2">
+              <Label htmlFor="cr-suppress-reason">{t("suppressReasonLabel")}</Label>
+              {/* `dir="auto"`, like the citation field: the reason is prose a firm writes in whichever language
+                  it works in, and it is rendered back to colleagues on the muted card. */}
+              <Textarea
+                id="cr-suppress-reason"
+                dir="auto"
+                rows={3}
+                maxLength={500}
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                aria-describedby="cr-suppress-hint"
+              />
+              <p id="cr-suppress-hint" className="text-xs text-muted-foreground">
+                {t("suppressReasonHint")}
+              </p>
+            </div>
+          )}
 
           {formError && (
             <p className="text-sm text-red-700 dark:text-red-300" role="alert">
@@ -3782,19 +5611,26 @@ function SuppressRuleDialog({
           )}
 
           <DialogFooter className="gap-3 sm:gap-3">
-            <Button
-              className={`flex-1 ${saving ? "opacity-50" : ""}`}
-              aria-disabled={saving}
-              onClick={handleSave}
-            >
-              {saving ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                t("suppressRule")
-              )}
-            </Button>
-            <Button variant="outline" onClick={onClose}>
-              {tCommon("cancel")}
+            {!alreadyRetired && (
+              <Button
+                className={`flex-1 ${saving ? "opacity-50" : ""}`}
+                aria-disabled={saving}
+                onClick={handleSave}
+              >
+                {/* THE BUTTON RESTATES THE SCOPE. Ticking a box two lines above must change the sentence on
+                    the control that commits the act — the last thing read before a five-card write should not
+                    say "this rule". */}
+                {saving ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : canWiden && wholeProvision ? (
+                  t("suppressProvisionConfirm", { count: rule.provisionForumCount + 1 })
+                ) : (
+                  t("suppressRule")
+                )}
+              </Button>
+            )}
+            <Button ref={cancelRef} variant="outline" onClick={onClose}>
+              {alreadyRetired ? tCommon("close") : tCommon("cancel")}
             </Button>
           </DialogFooter>
         </div>
